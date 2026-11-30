@@ -33,6 +33,11 @@ inline constexpr char kTargetKey[] = "esp32-riscv32";
 // string into every manifest it builds against this firmware).
 const char *firmwareAbi();
 
+// The crash or hang this boot reported for the app that was running ("" with
+// none). Home shows and forgets Launcher::lastError at once; tools read this
+// until the next app starts.
+const char *previousCrash();
+
 // Where the running program's image is loaded (0 with none): what a crash
 // or heap-trace address inside it is symbolized against.
 unsigned long loadedProgramBase();

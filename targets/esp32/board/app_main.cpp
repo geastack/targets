@@ -1,6 +1,8 @@
 #include "gea_embedded_app_config.h"
 
+#if GEA_GEAOS
 #include "apps/app_manager.h"
+#endif
 #include "connectivity/ble_hid.h"
 #include "display.h"
 #if GEA_EMBEDDED_DISPLAY_SOFTWARE_LANDSCAPE_PRIMARY
@@ -147,7 +149,9 @@ extern "C" void app_main(void)
 	// and Launcher::home()
 	// / ... all become silent no-ops. Result: the BOOT button task is never
 	// created and no `launcher_button` log lines are ever emitted.
+#if GEA_GEAOS  // only GeaOS (Home) has an app host to register
 	(void)gea::platform::esp32::apps::launcherPlatform();
+#endif
 
 	// Same static-archive trap as `launcherPlatform()` above. Three different
 	// `wifi.cpp` files all archive as `wifi.cpp.obj` in `libmain.a`; symbol-

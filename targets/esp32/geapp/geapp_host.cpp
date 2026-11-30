@@ -12,12 +12,16 @@
 #ifndef GEA_EMBEDDED_WIFI_DISABLED
 #include "wifi.h"
 #endif
+#ifndef GEA_EMBEDDED_BLE_DISABLED
+#include "ble.h"
+#endif
 #include "program.h"
 #include "services/frame_scheduler.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <sys/time.h>
 #include <time.h>
@@ -126,8 +130,11 @@ constexpr std::uint32_t kBreadcrumbMagic = 0x47454132;  // "GEA2"
 constexpr std::uint32_t kPanicMagic = 0x50414e43;       // "PANC"
 RTC_NOINIT_ATTR Breadcrumb g_breadcrumb;
 
+std::string g_previousCrash;
+
 void markRunning(const char *id)
 {
+	g_previousCrash.clear();
 	std::snprintf(g_breadcrumb.id, sizeof(g_breadcrumb.id), "%s", id ? id : "");
 	g_breadcrumb.base = 0;
 	g_breadcrumb.size = 0;
@@ -191,13 +198,23 @@ void reportPreviousCrash()
 		detail = " (pc " + describeAddress(g_breadcrumb.pc) + ", from " + describeAddress(g_breadcrumb.ra) + cause + ")";
 	}
 	ESP_LOGW(kTag, "%s %s%s; the device restarted into Home", id, what, detail.c_str());
-	gea::geaos::Launcher::setLastError(std::string(id) + " " + what + " and was closed" + detail);
+	g_previousCrash = std::string(id) + " " + what + " and was closed" + detail;
+	gea::geaos::Launcher::setLastError(g_previousCrash);
 }
 
 struct LoadedProgram {
 	program::Hooks hooks;
 	Module *module = nullptr;
 };
+
+// abi/<target>: what a program was compiled against (checkProgramAbi).
+const std::string &programAbiEntryName()
+{
+	static const std::string name = std::string("abi/") + kTargetKey;
+	return name;
+}
+// The largest record read from an app folder: 12 bytes a type or import.
+constexpr std::size_t kMaxAbiRecordBytes = 2 * 1024 * 1024;
 
 class Host final : public program::Host {
 public:
@@ -310,6 +327,7 @@ private:
 			return false;
 		}
 		image = Image{};
+		std::string record;
 		if (app->layout == gea::geaos::AppLayout::Package) {
 			gea::geaos::PackageReader reader;
 			if (!reader.open(gea::geaos::posixFs().open(app->location), reason)) {
@@ -324,12 +342,25 @@ private:
 			image.path = app->location;
 			image.offset = entry->offset;
 			image.length = entry->size;
+			if (reader.find(programAbiEntryName()) && !reader.read(programAbiEntryName(), record, reason)) {
+				std::snprintf(error, errorSize, "%s: %s", id, reason.c_str());
+				return false;
+			}
 		} else {
 			image.path = gea::geaos::folderProgramPath(gea::geaos::posixFs(), app->location, kTargetKey);
 			if (image.path.empty()) {
 				std::snprintf(error, errorSize, "%s has no program for %s", id, kTargetKey);
 				return false;
 			}
+			const std::string recordPath = app->location + "/" + programAbiEntryName();
+			if (gea::geaos::posixFs().exists(recordPath)) gea::geaos::posixFs().readFile(recordPath, record, kMaxAbiRecordBytes);
+		}
+		// What the program was compiled against must still be what this
+		// firmware has: a Home update that moved a type it uses refuses it
+		// here rather than letting it corrupt memory.
+		if (!checkProgramAbi(record.data(), record.size(), reason)) {
+			std::snprintf(error, errorSize, "%s cannot run here: %s", app->manifest.name.c_str(), reason.c_str());
+			return false;
 		}
 		asyncPresent_ = app->manifest.present == gea::geaos::PresentMode::Async;
 		ESP_LOGI(kTag, "launching %s from %s: psram_free=%u internal_free=%u", id, app->location.c_str(),
@@ -416,6 +447,19 @@ public:
 	const char *firmwareId() const override { return "home"; }
 	const char *runningAppId() const override { return program::runningId(); }
 
+	bool checkProgram(gea::geaos::PackageReader &reader, const gea::geaos::Manifest &manifest, std::string &error) const override
+	{
+		std::string record;
+		std::string reason;
+		if (reader.find(programAbiEntryName()) && !reader.read(programAbiEntryName(), record, reason)) {
+			error = manifest.name + ": " + reason;
+			return false;
+		}
+		if (checkProgramAbi(record.data(), record.size(), reason)) return true;
+		error = manifest.name + " cannot run here: " + reason;
+		return false;
+	}
+
 	bool launch(const gea::geaos::InstalledApp &app, std::string &error) override
 	{
 		(void)error;
@@ -468,6 +512,34 @@ public:
 		gea::framework::network::wifi().setEnabled(on);
 		return true;
 	}
+	bool wifiEnabled() const override { return hasWifi() && gea::framework::network::wifi().enabled(); }
+	std::string wifiSsid() const override
+	{
+		if (!hasWifi()) return {};
+		auto wifi = gea::framework::network::wifi();
+		return wifi.connected() ? wifi.ssid() : std::string();
+	}
+	bool startWifiScan() override
+	{
+		if (!hasWifi()) return false;
+		gea::framework::network::wifi().scan();
+		return true;
+	}
+	bool wifiScanning() const override { return hasWifi() && gea::framework::network::wifi().scanning(); }
+	std::vector<gea::geaos::WifiNetworkInfo> wifiNetworks() const override
+	{
+		std::vector<gea::geaos::WifiNetworkInfo> out;
+		if (!hasWifi()) return out;
+		for (const auto &network : gea::framework::network::wifi().scanResults()) {
+			if (network.ssid.empty()) continue;  // hidden networks
+			gea::geaos::WifiNetworkInfo info;
+			info.ssid = network.ssid;
+			info.rssi = network.rssi;
+			info.secured = network.secured;
+			out.push_back(std::move(info));
+		}
+		return out;
+	}
 	bool connectWifi(const std::string &ssid, const std::string &password) override
 	{
 		if (!hasWifi() || ssid.empty()) return false;
@@ -482,6 +554,36 @@ public:
 		if (wifi.connected()) return "connected to " + wifi.ssid() + " (" + wifi.ip() + ")";
 		return wifi.enabled() ? "connecting" : "off";
 	}
+#endif
+	// The wall clock is the C library's: time.zone (a POSIX TZ string such as
+	// "CET-1CEST,M3.5.0,M10.5.0/3") becomes TZ, which localtime() reads.
+	bool hasClock() const override { return true; }
+	bool setTimeZone(const std::string &tz) override
+	{
+		if (tz.empty()) return false;
+		setenv("TZ", tz.c_str(), 1);
+		tzset();
+		return true;
+	}
+#ifndef GEA_EMBEDDED_BLE_DISABLED
+	// Bluetooth is there when the firmware was built with it (gea.targets.
+	// esp32.geapp.ble on Home) and has a controller to drive: the chip's own,
+	// or a co-processor's through esp_hosted (a P4 has no radio). A host stack
+	// with neither is no Bluetooth at all; the null driver ignores every call.
+#if defined(CONFIG_BT_ENABLED) && CONFIG_BT_ENABLED &&                                             \
+	(!defined(CONFIG_BT_CONTROLLER_DISABLED) || defined(CONFIG_ESP_HOSTED_ENABLE_BT_NIMBLE) ||     \
+	 defined(CONFIG_ESP_HOSTED_ENABLE_BT_BLUEDROID))
+	bool hasBle() const override { return true; }
+#else
+	bool hasBle() const override { return false; }
+#endif
+	bool setBleEnabled(bool on) override
+	{
+		if (!hasBle()) return false;
+		gea::framework::bluetooth::bluetooth().hid().setEnabled(on);
+		return true;
+	}
+	bool bleEnabled() const override { return hasBle() && gea::framework::bluetooth::bluetooth().hid().enabled(); }
 #endif
 	gea::geaos::About about() const override
 	{
@@ -561,6 +663,8 @@ std::string iconPath(const gea::geaos::InstalledApp &app)
 	}
 	return path;
 }
+
+const char *previousCrash() { return g_previousCrash.c_str(); }
 
 unsigned long loadedProgramBase() { return g_loadedBase; }
 

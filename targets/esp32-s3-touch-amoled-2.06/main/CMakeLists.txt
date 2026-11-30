@@ -508,9 +508,9 @@ if(NOT GEA_APP_CANVAS_ONLY)
     # `chips.touch` takes the no-op Touchscreen instead.
     list(APPEND GEA_EMBEDDED_BOARD_SOURCES
         "${GEA_EMBEDDED_ROOT}/targets/esp32/board/i2c.cpp"
-        "launcher_button.cpp"
+        ${GEA_BOARD_LAUNCHER_BUTTON_SOURCES}
         "sdcard_mount.cpp"
-        "${GEA_EMBEDDED_ROOT}/targets/esp32/apps/app_manager.cpp"
+        ${GEA_EMBEDDED_GEAOS_APP_HOST_SOURCES}
     )
     # touch.cpp routes Touchscreen to the FT3168 controller. A board with no
     # `chips.touch` gets touch_absent.cpp through the peripheral sources instead,
@@ -674,6 +674,10 @@ endif()
 if(NOT GEA_CUSTOM_QSPI_PCLK_HZ)
     set(GEA_CUSTOM_QSPI_PCLK_HZ 80000000)
 endif()
+
+# The BOOT launcher button exists only in a GeaOS build.
+set(GEA_BOARD_LAUNCHER_BUTTON_SOURCES "launcher_button.cpp")
+gea_geaos_board_sources(GEA_BOARD_LAUNCHER_BUTTON_SOURCES)
 
 idf_component_register(
     SRCS
@@ -979,6 +983,10 @@ add_custom_command(
             --pixel-panel-endian ${GEA_EMBEDDED_TARGET_PIXEL_PANEL_ENDIAN}
             ${GEA_EMBEDDED_FONT_VIEWPORT_ARGS}
             --gea-ir-backend
+            # Stylesheet registration as a function app_main calls at boot and the
+            # runtime calls again when an installed app exits back to Home; as a
+            # static constructor it ran once, and Home came back unstyled.
+            --cpp-prelude-symbol gea_plugin_cpp_register_prelude
             # gea.compilerPlugins: an app's own geatsc plugins, e.g. the one that
             # declares its native host-function boundary. Empty for most apps.
             ${GEA_EMBEDDED_APP_GEATSC_PLUGIN_ARGS}

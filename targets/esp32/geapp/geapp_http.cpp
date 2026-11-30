@@ -2,15 +2,24 @@
 // Remote install over Wi-Fi: routes on the device's HTTP server (services/ota.cpp,
 // port 8080) that list, install and remove apps.
 //
-//   GET    /apps                          installed apps and volumes, as JSON
+//   GET    /apps                          installed apps and volumes (with free bytes), as JSON
 //   POST   /apps/install[?volume=<id>]    body: a .geapp package
 //   GET    /apps/install/status           progress of the install in flight
 //   DELETE /apps/<id>                      uninstall
+//   POST   /trust/revocations             body: a signed revocation list (gea app revoke)
 //
 // An upload streams to a hidden staging name in the target volume's apps
 // folder and is committed by the same verified install as a USB push
 // (Launcher::installStaged): a dropped connection, a full volume or a
 // package for another device leaves nothing behind and the old app in place.
+// A package larger than the volume's free space is refused (507) before its
+// body is read.
+//
+// The revocation list: Home fetches it from gea.targets.esp32.geapp.revocationUrl
+// when the network comes up and once a day after, and takes it only if a root
+// it trusts signed it and it is no older than the list it holds
+// (geaos acceptRevocations). A revoked developer's apps show as revoked and
+// do not launch.
 #include "geapp_host.h"
 
 #include <atomic>
@@ -21,15 +30,26 @@
 #include <optional>
 #include <string>
 
+#include "esp_http_client.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
 #if __has_include("mdns.h")
 #include "esp_mac.h"
+#include "esp_netif.h"
 #include "mdns.h"
 #define GEA_GEAPP_MDNS 1
 #endif
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
+#if __has_include("esp_crt_bundle.h")
+#include "esp_crt_bundle.h"
+#define GEA_GEAPP_CRT_BUNDLE 1
+#endif
+
+#ifndef GEA_GEAPP_REVOCATION_URL
+#define GEA_GEAPP_REVOCATION_URL ""
+#endif
 
 namespace gea::platform::geapp {
 
@@ -117,6 +137,10 @@ esp_err_t handleList(httpd_req_t *req)
 		body += volume.readOnly ? "true" : "false";
 		body += ",\"install\":";
 		body += install && install->id == volume.id ? "true" : "false";
+		if (const auto free = gea::geaos::posixFs().freeBytes(gea::geaos::appsDirectory(volume))) {
+			body += ",\"freeBytes\":";
+			body += std::to_string(*free);
+		}
 		body += '}';
 	}
 	body += "],\"apps\":[";
@@ -228,6 +252,15 @@ esp_err_t handleInstall(httpd_req_t *req)
 
 	const std::string apps = gea::geaos::appsDirectory(*volume);
 	gea::geaos::posixFs().makeDir(apps);
+	// Refuse a package that cannot fit before taking its body: the installer
+	// checks again once it is staged, but by then the whole upload was spent.
+	if (const auto free = gea::geaos::posixFs().freeBytes(apps); free && *free < req->content_len) {
+		httpd_resp_set_hdr(req, "Connection", "close");
+		const std::string name = volume->label.empty() ? volume->id : volume->label;
+		return sendError(req, "507 Insufficient Storage",
+		                 "not enough space on " + name + ": the package needs " + std::to_string((req->content_len + 1023) / 1024) +
+		                     " KB, " + std::to_string(*free / 1024) + " KB free");
+	}
 	const std::string staged = apps + "/.http-" + std::to_string(g_sequence.fetch_add(1)) + ".geapp.partial";
 	std::string error;
 	if (!receiveTo(req, staged, error)) {
@@ -268,6 +301,113 @@ esp_err_t handleRemove(httpd_req_t *req)
 	return sendJson(req, "200 OK", body);
 }
 
+// A revocation list is a few hundred bytes per entry; anything this large is
+// not one.
+constexpr std::size_t kMaxRevocationBytes = 64 * 1024;
+
+// Takes a revocation list into the device settings and the trust policy,
+// then rescans so Home relabels (and refuses) a revoked developer's apps.
+bool takeRevocations(const std::string &text, std::string &error)
+{
+	auto &settings = gea::geaos::deviceSettings();
+	if (!gea::geaos::acceptRevocations(text, settings, error)) return false;
+	if (!settings.path().empty() && !settings.save(gea::geaos::posixFs())) ESP_LOGW(kTag, "revocation list taken but not saved");
+	Launcher::rescan();
+	ESP_LOGI(kTag, "revocation list issued %.0f taken: %u revoked", settings.getNumber(gea::geaos::settingKeys::kTrustRevokedIssued, 0),
+	         static_cast<unsigned>(gea::geaos::trustPolicy().revoked.size()));
+	return true;
+}
+
+esp_err_t handleRevocations(httpd_req_t *req)
+{
+	if (req->content_len == 0 || req->content_len > kMaxRevocationBytes) return sendError(req, "413 Payload Too Large", "not a revocation list");
+	std::string text(req->content_len, '\0');
+	std::size_t total = 0;
+	int timeouts = 0;
+	while (total < text.size()) {
+		const int got = httpd_req_recv(req, text.data() + total, text.size() - total);
+		if (got == HTTPD_SOCK_ERR_TIMEOUT && ++timeouts < kMaxTimeouts) continue;
+		if (got <= 0) return sendError(req, "400 Bad Request", "connection lost");
+		total += static_cast<std::size_t>(got);
+	}
+	std::string error;
+	if (!takeRevocations(text, error)) return sendError(req, "422 Unprocessable Entity", error);
+	char body[96];
+	std::snprintf(body, sizeof(body), "{\"ok\":true,\"revoked\":%u}\n", static_cast<unsigned>(gea::geaos::trustPolicy().revoked.size()));
+	return sendJson(req, "200 OK", body);
+}
+
+// GET `url` into `out`; false with the reason.
+bool fetchText(const char *url, std::string &out, std::string &error)
+{
+	esp_http_client_config_t config = {};
+	config.url = url;
+	config.timeout_ms = 15000;
+#if GEA_GEAPP_CRT_BUNDLE
+	config.crt_bundle_attach = esp_crt_bundle_attach;
+#endif
+	esp_http_client_handle_t client = esp_http_client_init(&config);
+	if (!client) {
+		error = "cannot start an HTTP client";
+		return false;
+	}
+	bool ok = false;
+	if (esp_http_client_open(client, 0) != ESP_OK) {
+		error = "cannot connect";
+	} else if (esp_http_client_fetch_headers(client) < 0) {
+		error = "no response";
+	} else if (const int status = esp_http_client_get_status_code(client); status != 200) {
+		error = "HTTP " + std::to_string(status);
+	} else {
+		char buffer[512];
+		ok = true;
+		for (;;) {
+			const int got = esp_http_client_read(client, buffer, sizeof(buffer));
+			if (got < 0) {
+				error = "connection lost";
+				ok = false;
+				break;
+			}
+			if (got == 0) break;
+			out.append(buffer, static_cast<std::size_t>(got));
+			if (out.size() > kMaxRevocationBytes) {
+				error = "larger than a revocation list";
+				ok = false;
+				break;
+			}
+		}
+	}
+	esp_http_client_cleanup(client);
+	return ok;
+}
+
+// Fetches the revocation list now and once a day after; a failed fetch tries
+// again in ten minutes.
+void revocationTask(void *)
+{
+	for (;;) {
+		std::string text, error;
+		const bool fetched = fetchText(GEA_GEAPP_REVOCATION_URL, text, error);
+		if (fetched && takeRevocations(text, error)) {
+			vTaskDelay(pdMS_TO_TICKS(24ull * 60 * 60 * 1000));
+			continue;
+		}
+		ESP_LOGW(kTag, "revocation list from %s: %s", GEA_GEAPP_REVOCATION_URL, error.c_str());
+		vTaskDelay(pdMS_TO_TICKS(10ull * 60 * 1000));
+	}
+}
+
+void startRevocationChecks()
+{
+	static TaskHandle_t task = nullptr;
+	if (task || GEA_GEAPP_REVOCATION_URL[0] == '\0') return;
+	// TLS needs the room.
+	if (xTaskCreate(&revocationTask, "geapp_revoke", 8192, nullptr, 3, &task) != pdPASS) {
+		task = nullptr;
+		ESP_LOGW(kTag, "cannot start the revocation check");
+	}
+}
+
 // Announces Home on the local network as _geaos._tcp (port 8080), named
 // geaos-<board>-<last 2 MAC bytes>, with the board, target and ABI in TXT:
 // what `gea app ... --wifi` and a companion app look for.
@@ -281,8 +421,15 @@ void advertise()
 		return;
 	}
 	started = true;
+	// Named after the station's MAC, the address the network sees. A P4 has
+	// no radio of its own and no Wi-Fi MAC to read: its station is the
+	// co-processor's, which the netif carries. The chip's base MAC is the
+	// fallback, so two boards never both advertise geaos-0000.
 	std::uint8_t mac[6] = {};
-	esp_read_mac(mac, ESP_MAC_WIFI_STA);
+	auto unset = [&] { return (mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5]) == 0; };
+	if (esp_netif_t *sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF")) esp_netif_get_mac(sta, mac);
+	if (unset()) esp_read_mac(mac, ESP_MAC_WIFI_STA);
+	if (unset()) esp_efuse_mac_get_default(mac);
 	char host[48];
 #ifdef GEA_EMBEDDED_BOARD_ID
 	const char *board = GEA_EMBEDDED_BOARD_ID;
@@ -303,6 +450,7 @@ void advertise()
 int registerHttpRoutes(void *server)
 {
 	advertise();
+	startRevocationChecks();
 	auto *handle = static_cast<httpd_handle_t>(server);
 	struct Route {
 		const char *uri;
@@ -314,6 +462,7 @@ int registerHttpRoutes(void *server)
 		{"/apps/install", HTTP_POST, handleInstall},
 		{"/apps/install/status", HTTP_GET, handleStatus},
 		{"/apps/*", HTTP_DELETE, handleRemove},
+		{"/trust/revocations", HTTP_POST, handleRevocations},
 	};
 	int registered = 0;
 	for (const Route &route : routes) {

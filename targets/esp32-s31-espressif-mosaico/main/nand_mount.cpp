@@ -11,7 +11,9 @@
 // opens first. A blank chip has no filesystem: the first mount formats it.
 #include "platform/file_cache.h"
 #include "board.h"
+#if GEA_GEAOS
 #include "geaos.h"
+#endif
 
 #include <cinttypes>
 #include <cstring>
@@ -121,12 +123,14 @@ bool mountNand()
 	std::uint64_t free = 0;
 	esp_vfs_fat_info(kMountPoint, &total, &free);
 	ESP_LOGI(kTag, "mounted %s: %" PRIu64 " KB, %" PRIu64 " KB free", kMountPoint, total / 1024, free / 1024);
+#if GEA_GEAOS
 	// The board's app storage: GeaOS finds installed apps in /nand/apps, and
 	// installs new ones there.
 	const gea::geaos::Volume volume{"nand", kMountPoint, false, true, "Internal storage"};
 	// Settle what an install cut short by a reset before anything lists it.
 	gea::geaos::recoverInstalls(gea::geaos::posixFs(), volume);
 	gea::geaos::Launcher::addVolume(volume);
+#endif
 	return true;
 }
 
@@ -168,6 +172,7 @@ extern "C" int gea_board_storage_format(const char *mount)
 	return err != ESP_OK ? -5 : (mounted ? 0 : -6);
 }
 
+#if GEA_GEAOS
 // The installer's free-space check (geaos_fs_posix.cpp): FAT answers for
 // the NAND. Anything else (no other volume here) is unknown.
 extern "C" bool gea_geaos_free_bytes(const char *path, unsigned long long *out)
@@ -181,6 +186,7 @@ extern "C" bool gea_geaos_free_bytes(const char *path, unsigned long long *out)
 	*out = free;
 	return true;
 }
+#endif
 
 namespace gea::platform::storage {
 

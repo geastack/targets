@@ -360,16 +360,20 @@ else()
     )
 endif()
 
+# The BOOT launcher button exists only in a GeaOS build.
+set(GEA_BOARD_LAUNCHER_BUTTON_SOURCES "launcher_button.cpp")
+gea_geaos_board_sources(GEA_BOARD_LAUNCHER_BUTTON_SOURCES)
+
 idf_component_register(
     SRCS
         "app_main.cpp"
         # The MIPI-CSI camera; it declines to start when the board has none.
         "camera.cpp"
         "${GEA_EMBEDDED_ROOT}/targets/esp32/board/i2c.cpp"
-        "launcher_button.cpp"
+        ${GEA_BOARD_LAUNCHER_BUTTON_SOURCES}
         "sdcard_mount.cpp"
         ${GEA_P4_BOARD_SOURCES}
-        "${GEA_EMBEDDED_ROOT}/targets/esp32/apps/app_manager.cpp"
+        ${GEA_EMBEDDED_GEAOS_APP_HOST_SOURCES}
         "${GEA_EMBEDDED_ROOT}/targets/esp32/connectivity/diagnostics_transport.cpp"
         # WiFi station driver (registerDriver / WifiStation). On P4 its esp_wifi_*
         # calls resolve to esp_wifi_remote (C6 over esp_hosted SDIO). Native-only
@@ -563,6 +567,10 @@ add_custom_command(
             --pixel-panel-endian ${GEA_EMBEDDED_TARGET_PIXEL_PANEL_ENDIAN}
             ${GEA_EMBEDDED_FONT_VIEWPORT_ARGS}
             --gea-ir-backend
+            # Stylesheet registration as a function app_main calls at boot and the
+            # runtime calls again when an installed app exits back to Home; as a
+            # static constructor it ran once, and Home came back unstyled.
+            --cpp-prelude-symbol gea_plugin_cpp_register_prelude
             # gea.compilerPlugins: an app's own geatsc plugins, e.g. the one that
             # declares its native host-function boundary. Empty for most apps.
             ${GEA_EMBEDDED_APP_GEATSC_PLUGIN_ARGS}
