@@ -419,6 +419,10 @@ if(_GEA_EMBEDDED_ENABLE_HTTPS)
     list(APPEND GEA_EMBEDDED_HTTPS_REQUIRES mbedtls)
 endif()
 
+# The BOOT launcher button exists only in a GeaOS build.
+set(GEA_EMBEDDED_TARGET_LAUNCHER_BUTTON_SOURCES "${GEA_EMBEDDED_TARGET_LAUNCHER_BUTTON_SOURCE}")
+gea_geaos_board_sources(GEA_EMBEDDED_TARGET_LAUNCHER_BUTTON_SOURCES)
+
 idf_component_register(
     SRCS
         "app_main.cpp"
@@ -426,13 +430,13 @@ idf_component_register(
         "${GEA_EMBEDDED_TARGET_DISPLAY_SOURCE}"
         "${GEA_EMBEDDED_TARGET_I2C_SOURCE}"
         "${GEA_EMBEDDED_TARGET_IMU_SOURCE}"
-        "${GEA_EMBEDDED_TARGET_LAUNCHER_BUTTON_SOURCE}"
+        ${GEA_EMBEDDED_TARGET_LAUNCHER_BUTTON_SOURCES}
         "${GEA_EMBEDDED_TARGET_POWER_SOURCE}"
         "${GEA_EMBEDDED_TARGET_SDCARD_SOURCE}"
         "${GEA_EMBEDDED_TARGET_TOUCH_SOURCE}"
         ${GEA_EMBEDDED_AUDIO_SOURCES}
         ${GEA_EMBEDDED_TARGET_EXTRA_SOURCES}
-        "${GEA_EMBEDDED_ROOT}/targets/esp32/apps/app_manager.cpp"
+        ${GEA_EMBEDDED_GEAOS_APP_HOST_SOURCES}
         ${GEA_EMBEDDED_NETWORK_SOURCES}
         ${GEA_EMBEDDED_OTA_IMAGE_SOURCES}
         # @geastack framework C/C++ sources — single source of truth: @geastack/core/gea_sources.sh
@@ -590,6 +594,10 @@ add_custom_command(
             --font-device-pixel-ratio ${GEA_EMBEDDED_CSS_DEVICE_PIXEL_RATIO}
             --pixel-panel-endian ${GEA_EMBEDDED_TARGET_PIXEL_PANEL_ENDIAN}
             --gea-ir-backend
+            # Stylesheet registration as a function app_main calls at boot (and the
+            # runtime again when an installed app exits back to Home), not a static
+            # constructor that runs once.
+            --cpp-prelude-symbol gea_plugin_cpp_register_prelude
             # gea.compilerPlugins: an app's own geatsc plugins, e.g. the one that
             # declares its native host-function boundary. Empty for most apps.
             ${GEA_EMBEDDED_APP_GEATSC_PLUGIN_ARGS}

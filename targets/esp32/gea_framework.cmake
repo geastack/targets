@@ -70,7 +70,21 @@ if(GEA_EMBEDDED_APP)
     endif()
 endif()
 
-foreach(_GEA_REQUIRED_ENV GEA_CORE_DIR GEA_COMPILER_DIR GEA_PLUGIN_DIR GEA_ENGINE_DIR GEA_HOST_DIR GEA_CHIPS_DIR GEA_ELEMENTS_DIR GEA_GEAOS_PACKAGE_DIR)
+# GeaOS is its own build. On ESP32 it is Home, the firmware that loads
+# installed .geapp programs: the CLI sets GEA_EMBEDDED_GEAPP_HOST=1 for an app
+# declaring gea.targets.esp32.geapp.host. Only that build compiles the GeaOS app
+# model, the launcher button, the OTA-slot app host and the .geapp loader, and
+# only it defines GEA_GEAOS=1. A single app has none of them and does not need
+# @geastack/geaos at all.
+set(GEA_EMBEDDED_GEAOS_BUILD NO)
+if(";${GEA_EMBEDDED_APP_DEFINES};" MATCHES ";GEA_EMBEDDED_GEAPP_HOST=1;")
+    set(GEA_EMBEDDED_GEAOS_BUILD YES)
+endif()
+set(_GEA_REQUIRED_ENVS GEA_CORE_DIR GEA_COMPILER_DIR GEA_PLUGIN_DIR GEA_ENGINE_DIR GEA_HOST_DIR GEA_CHIPS_DIR GEA_ELEMENTS_DIR)
+if(GEA_EMBEDDED_GEAOS_BUILD)
+    list(APPEND _GEA_REQUIRED_ENVS GEA_GEAOS_PACKAGE_DIR)
+endif()
+foreach(_GEA_REQUIRED_ENV IN LISTS _GEA_REQUIRED_ENVS)
     if(NOT DEFINED ENV{${_GEA_REQUIRED_ENV}} OR "$ENV{${_GEA_REQUIRED_ENV}}" STREQUAL "")
         message(FATAL_ERROR "${_GEA_REQUIRED_ENV} is unset. Run this target through the gea CLI so npm packages are resolved first.")
     endif()
@@ -82,7 +96,9 @@ get_filename_component(GEA_ENGINE "$ENV{GEA_ENGINE_DIR}" REALPATH)
 get_filename_component(GEA_HOST "$ENV{GEA_HOST_DIR}" REALPATH)
 get_filename_component(GEA_CHIPS "$ENV{GEA_CHIPS_DIR}" REALPATH)
 get_filename_component(GEA_ELEMENTS "$ENV{GEA_ELEMENTS_DIR}" REALPATH)
-get_filename_component(GEA_GEAOS_PACKAGE "$ENV{GEA_GEAOS_PACKAGE_DIR}" REALPATH)
+if(GEA_EMBEDDED_GEAOS_BUILD)
+    get_filename_component(GEA_GEAOS_PACKAGE "$ENV{GEA_GEAOS_PACKAGE_DIR}" REALPATH)
+endif()
 # gea_app_entry.cpp is an app-mode source exported by @geastack/core.
 set(GEA_APP_ENTRY_SRC "${GEA_CORE}/gea_app_entry.cpp")
 if(NOT EXISTS "${GEA_APP_ENTRY_SRC}")
@@ -103,7 +119,10 @@ endif()
 # this file, and gea_sources.sh is now a thin wrapper over the same manifest.
 set(_GEA_FW_ENV
     "GEA_CORE=${GEA_CORE}" "GEA_ENGINE_DIR=${GEA_ENGINE}" "GEA_HOST_DIR=${GEA_HOST}"
-    "GEA_ELEMENTS_DIR=${GEA_ELEMENTS}" "GEA_GEAOS_PACKAGE_DIR=${GEA_GEAOS_PACKAGE}")
+    "GEA_ELEMENTS_DIR=${GEA_ELEMENTS}")
+if(GEA_EMBEDDED_GEAOS_BUILD)
+    list(APPEND _GEA_FW_ENV "GEA_GEAOS_PACKAGE_DIR=${GEA_GEAOS_PACKAGE}")
+endif()
 set(_GEA_FW_MANIFEST "${GEA_CORE}/gea_sources.mjs")
 execute_process(COMMAND ${CMAKE_COMMAND} -E env ${_GEA_FW_ENV} node "${_GEA_FW_MANIFEST}" cxx-sources
     OUTPUT_VARIABLE _GEA_FW_CXX OUTPUT_STRIP_TRAILING_WHITESPACE RESULT_VARIABLE _GEA_FW_RC1)
@@ -113,6 +132,17 @@ execute_process(COMMAND ${CMAKE_COMMAND} -E env ${_GEA_FW_ENV} node "${_GEA_FW_M
     OUTPUT_VARIABLE _GEA_FW_INC OUTPUT_STRIP_TRAILING_WHITESPACE RESULT_VARIABLE _GEA_FW_RC3)
 if(_GEA_FW_RC1 OR _GEA_FW_RC2 OR _GEA_FW_RC3)
     message(FATAL_ERROR "gea_sources.mjs framework manifest failed (rc ${_GEA_FW_RC1}/${_GEA_FW_RC2}/${_GEA_FW_RC3})")
+endif()
+if(GEA_EMBEDDED_GEAOS_BUILD)
+    execute_process(COMMAND ${CMAKE_COMMAND} -E env ${_GEA_FW_ENV} node "${_GEA_FW_MANIFEST}" geaos-cxx-sources
+        OUTPUT_VARIABLE _GEA_GEAOS_CXX OUTPUT_STRIP_TRAILING_WHITESPACE RESULT_VARIABLE _GEA_GEAOS_RC1)
+    execute_process(COMMAND ${CMAKE_COMMAND} -E env ${_GEA_FW_ENV} node "${_GEA_FW_MANIFEST}" geaos-include-flags
+        OUTPUT_VARIABLE _GEA_GEAOS_INC OUTPUT_STRIP_TRAILING_WHITESPACE RESULT_VARIABLE _GEA_GEAOS_RC2)
+    if(_GEA_GEAOS_RC1 OR _GEA_GEAOS_RC2)
+        message(FATAL_ERROR "gea_sources.mjs GeaOS manifest failed (rc ${_GEA_GEAOS_RC1}/${_GEA_GEAOS_RC2})")
+    endif()
+    string(APPEND _GEA_FW_CXX "\n${_GEA_GEAOS_CXX}")
+    string(APPEND _GEA_FW_INC "\n${_GEA_GEAOS_INC}")
 endif()
 # -mtext-section-literals is XTENSA-ONLY (esp32, esp32-s3). The decomposed
 # framework TUs each instantiate large gea_cpp_value COMDATs whose literal pools
@@ -140,6 +170,9 @@ if(COMMAND idf_build_set_property)
     # file is a board, and the runtime only tests that the macro is defined, so it is set here for
     # the whole build: the app, main and the framework must agree on the pool layout.
     idf_build_set_property(COMPILE_DEFINITIONS "GEA_EMBEDDED_CPP_BOARD" APPEND)
+    if(GEA_EMBEDDED_GEAOS_BUILD)
+        idf_build_set_property(COMPILE_DEFINITIONS "GEA_GEAOS=1" APPEND)
+    endif()
     # App native code (Diagnostics' device info) reads the board's target id
     # from this string. Defining it here gives every board the same name the
     # CLI selected instead of "unknown" on boards that never set it.
@@ -271,9 +304,23 @@ list(APPEND GEA_FW_CXX_SOURCES
 # The CLI sets GEA_EMBEDDED_GEAPP_HOST=1 for an app declaring
 # gea.targets.esp32.geapp.host; the loader, its export table and the program
 # host compile into the framework only then.
-set(GEA_EMBEDDED_GEAPP_HOST_BUILD NO)
-if(";${GEA_EMBEDDED_APP_DEFINES};" MATCHES ";GEA_EMBEDDED_GEAPP_HOST=1;")
-    set(GEA_EMBEDDED_GEAPP_HOST_BUILD YES)
+# GeaOS-only board pieces: the OTA-slot app host and the BOOT launcher button
+# (home / settings). gea_geaos_board_sources(<list>) removes them from a board's
+# source list in a single-app build, where nothing launches another app.
+set(GEA_EMBEDDED_GEAOS_APP_HOST_SOURCES "")
+if(GEA_EMBEDDED_GEAOS_BUILD)
+    set(GEA_EMBEDDED_GEAOS_APP_HOST_SOURCES "${GEA_EMBEDDED_ROOT}/targets/esp32/apps/app_manager.cpp")
+endif()
+function(gea_geaos_board_sources _gea_list)
+    if(NOT GEA_EMBEDDED_GEAOS_BUILD)
+        set(_gea_sources ${${_gea_list}})
+        list(FILTER _gea_sources EXCLUDE REGEX "(^|/)(launcher_button|app_manager)\\.cpp$")
+        set(${_gea_list} ${_gea_sources} PARENT_SCOPE)
+    endif()
+endfunction()
+
+set(GEA_EMBEDDED_GEAPP_HOST_BUILD ${GEA_EMBEDDED_GEAOS_BUILD})
+if(GEA_EMBEDDED_GEAPP_HOST_BUILD)
     list(APPEND GEA_FW_CXX_SOURCES
         "${GEA_EMBEDDED_ROOT}/targets/esp32/geapp/geapp_loader.cpp"
         "${GEA_EMBEDDED_ROOT}/targets/esp32/geapp/geapp_exports.cpp"

@@ -97,9 +97,15 @@ file(GLOB _GEA_FONT_ASSETS
 # GEA_EMBEDDED_APP_DIR/ENTRY/RUNTIME/NATIVE_SOURCE_RELS variables come from there.
 
 set(GEA_EMBEDDED_APP_NATIVE_SOURCES "")
+set(GEA_EMBEDDED_APP_NATIVE_INCLUDE_DIRS "")
 foreach(_GEA_EMBEDDED_APP_NATIVE_SOURCE_REL IN LISTS GEA_EMBEDDED_APP_NATIVE_SOURCE_RELS)
-    list(APPEND GEA_EMBEDDED_APP_NATIVE_SOURCES "${GEA_EMBEDDED_APP_DIR}/${_GEA_EMBEDDED_APP_NATIVE_SOURCE_REL}")
+    set(_GEA_EMBEDDED_APP_NATIVE_SOURCE "${GEA_EMBEDDED_APP_DIR}/${_GEA_EMBEDDED_APP_NATIVE_SOURCE_REL}")
+    list(APPEND GEA_EMBEDDED_APP_NATIVE_SOURCES "${_GEA_EMBEDDED_APP_NATIVE_SOURCE}")
+    # The generated code includes the app's native headers by name.
+    get_filename_component(_GEA_EMBEDDED_APP_NATIVE_INCLUDE_DIR "${_GEA_EMBEDDED_APP_NATIVE_SOURCE}" DIRECTORY)
+    list(APPEND GEA_EMBEDDED_APP_NATIVE_INCLUDE_DIRS "${_GEA_EMBEDDED_APP_NATIVE_INCLUDE_DIR}")
 endforeach()
+list(REMOVE_DUPLICATES GEA_EMBEDDED_APP_NATIVE_INCLUDE_DIRS)
 
 set(JS_APP_SRC "${GEA_EMBEDDED_APP_DIR}/${GEA_EMBEDDED_APP_ENTRY}")
 
@@ -277,20 +283,29 @@ if(_GEA_EMBEDDED_ENABLE_HTTPS)
     list(APPEND GEA_EMBEDDED_HTTPS_REQUIRES mbedtls)
 endif()
 
+# The BOOT launcher button exists only in a GeaOS build.
+set(GEA_BOARD_LAUNCHER_BUTTON_SOURCES "${GEA_EMBEDDED_ROOT}/targets/esp32/board/launcher_button.cpp")
+gea_geaos_board_sources(GEA_BOARD_LAUNCHER_BUTTON_SOURCES)
+
 idf_component_register(
     SRCS
         "app_main.cpp"
         "camera.cpp"
         "display.cpp"
         "${GEA_EMBEDDED_ROOT}/targets/esp32/board/i2c.cpp"
-        "${GEA_EMBEDDED_ROOT}/targets/esp32/board/launcher_button.cpp"
-        "${GEA_EMBEDDED_ROOT}/targets/esp32/power_absent.cpp"
+        ${GEA_BOARD_LAUNCHER_BUTTON_SOURCES}
+        # AXP2101 PMU on the shared I2C bus (0x34): battery level and charging.
+        "${GEA_CHIPS}/power/axp2101/axp2101.cpp"
+        "${GEA_EMBEDDED_ROOT}/targets/esp32/chip_bindings/power/axp2101.cpp"
         "touch.cpp"
         "${GEA_CHIPS}/imu/qmi8658/qmi8658.cpp"
         "${GEA_EMBEDDED_ROOT}/targets/esp32/chip_bindings/audio/es8311.cpp"
         "${GEA_EMBEDDED_ROOT}/targets/esp32/chip_bindings/imu/qmi8658.cpp"
-        "${GEA_EMBEDDED_ROOT}/targets/esp32/apps/app_manager.cpp"
+        ${GEA_EMBEDDED_GEAOS_APP_HOST_SOURCES}
         "${GEA_EMBEDDED_ROOT}/targets/esp32/connectivity/diagnostics_transport.cpp"
+        # WiFi station driver. The P4 has no radio: its esp_wifi_* calls resolve
+        # to esp_wifi_remote, the onboard ESP32-C6 over esp_hosted SDIO.
+        "${GEA_EMBEDDED_ROOT}/targets/esp32/connectivity/wifi.cpp"
         # @geastack framework C/C++ sources — single source of truth: @geastack/core/gea_sources.sh
         # (resolved via node_modules, shared with the web build).
         ${GEA_FW_APP_SENSITIVE_SOURCES}
@@ -315,6 +330,7 @@ idf_component_register(
         ${GEA_FW_INCLUDE_DIRS}
         "${GEA_CHIPS}"
         ${GENERATED_APP_DIR}
+        ${GEA_EMBEDDED_APP_NATIVE_INCLUDE_DIRS}
         ${CMAKE_BINARY_DIR}
     REQUIRES
         gea_framework
@@ -322,6 +338,9 @@ idf_component_register(
         esp_timer
         freertos
         lwip
+        esp_wifi
+        esp_wifi_remote
+        esp_hosted
         esp_http_server
         esp_http_client
         ${GEA_EMBEDDED_HTTPS_REQUIRES}
@@ -373,6 +392,8 @@ endif()
 
 target_compile_definitions(${COMPONENT_LIB} PRIVATE
     GEA_EMBEDDED_PIXEL_PANEL_ENDIAN=0
+    # The ST7796 panel's corners are square: nothing on screen needs to keep clear of them.
+    GEA_EMBEDDED_DISPLAY_SQUARE_CORNERS=1
     GEA_CPP_ENABLE_REGEX=0
     GEA_CPP_USE_TO_CHARS_DOUBLE=0
     GEA_EMBEDDED_HEAP_DIAGNOSTICS_LOG=${GEA_EMBEDDED_HEAP_DIAGNOSTICS_LOG_VALUE}
@@ -382,7 +403,6 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE
     GEA_EMBEDDED_DISPLAY_HEIGHT=${GEA_EMBEDDED_DISPLAY_HEIGHT}
     GEA_EMBEDDED_DISPLAY_NATIVE_WIDTH=320
     GEA_EMBEDDED_DISPLAY_NATIVE_HEIGHT=480
-    GEA_EMBEDDED_WIFI_DISABLED=1
     GEA_EMBEDDED_BLE_DISABLED=1
     GEA_EMBEDDED_AUDIO_DISABLED=0
     GEA_EMBEDDED_DEFAULT_FRAME_INTERVAL_US=16000
@@ -460,6 +480,10 @@ add_custom_command(
             --font-device-pixel-ratio ${GEA_EMBEDDED_CSS_DEVICE_PIXEL_RATIO}
             --pixel-panel-endian 0
             --gea-ir-backend
+            # Stylesheet registration as a function app_main calls at boot and the
+            # runtime calls again when an installed app exits back to Home; as a
+            # static constructor it ran once, and Home came back unstyled.
+            --cpp-prelude-symbol gea_plugin_cpp_register_prelude
             # gea.compilerPlugins: an app's own geatsc plugins, e.g. the one that
             # declares its native host-function boundary. Empty for most apps.
             ${GEA_EMBEDDED_APP_GEATSC_PLUGIN_ARGS}
@@ -499,4 +523,7 @@ gea_geatsc_add_generated_archive(
 )
 add_dependencies(geatsc_active_archive geatsc_build)
 
+# BOOT is GPIO35 (active low) on this board, as in Waveshare's board_button.c;
+# set before the framework inherits main's definitions (its geapp host watches it).
+target_compile_definitions(${COMPONENT_LIB} PRIVATE GEA_BOARD_LAUNCHER_BUTTON_GPIO=35)
 gea_framework_inherit_build_settings()

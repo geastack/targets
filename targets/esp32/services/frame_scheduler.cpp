@@ -31,6 +31,10 @@
 #include "freertos/task.h"
 #include "freertos/idf_additions.h"
 
+// A display whose panel link is slower than drawing can collect every flush
+// the app frame makes and send them once, merged, at the trailing flush.
+extern "C" void gea_display_frame_collect(bool collect) __attribute__((weak));
+
 #if GEA_EMBEDDED_COMPARISON_BENCHMARK
 #include <sys/time.h>
 extern "C" std::uint32_t gea_display_completed_chunks() __attribute__((weak));
@@ -420,6 +424,7 @@ public:
 		setFrameStage(FrameStage::WaitAppLock);
 		AppState::lock();
 		setFrameStage(FrameStage::AppFrame);
+		if (gea_display_frame_collect) gea_display_frame_collect(true);
 #if GEA_EMBEDDED_COMPARISON_BENCHMARK
 		const auto frozenEpoch = gea::platform::comparison::frozenEpochSeconds.load(std::memory_order_relaxed);
 		if (frozenEpoch > 0) {
@@ -613,6 +618,7 @@ public:
 
 		gea::platform::display::Display::flushStatsReset();
 		setFrameStage(FrameStage::TrailFlush);
+		if (gea_display_frame_collect) gea_display_frame_collect(false);
 		const int64_t trailStartUs = esp_timer_get_time();
 		gea::platform::display::Display::flush();
 		perf_.trailFlushUs += esp_timer_get_time() - trailStartUs;

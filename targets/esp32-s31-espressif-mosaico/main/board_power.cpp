@@ -181,8 +181,8 @@ namespace
       "ESP-Mosaico Console", // 4: CDC interface
   };
 
-  // What became of the USB console, shown on the launcher's error line while
-  // no host has it: with nothing on USB there is no other way to see it.
+  // Why the USB console failed to start, shown on the launcher's error line:
+  // with no console there is no other way to see it.
   char usbStatus[96] = "";
 
   // Logging falls back to UART0 when the USB console is not up; nothing reads
@@ -193,39 +193,6 @@ namespace
     std::snprintf(usbStatus, sizeof(usbStatus), "USB console: %s", why);
     gea::framework::program::setLastError(usbStatus);
     esp_log_level_set("*", ESP_LOG_ERROR);
-  }
-
-  // Until a host enumerates the console, the launcher's error line shows the
-  // USB state each second: the PHY control register, the controller's OTG
-  // control (session valid bits), device control (soft disconnect) and status.
-  void usbWatchTask(void *)
-  {
-    constexpr std::uint32_t kOtg = DR_REG_USB_OTGHS_BASE;
-    bool shown = false;
-    for (;;)
-    {
-      vTaskDelay(pdMS_TO_TICKS(1000));
-      if (tud_mounted())
-      {
-        // Once a host has the console it reports for itself; the task's stack
-        // is internal RAM the programs need.
-        if (shown && std::strcmp(gea::framework::program::lastError(), usbStatus) == 0)
-          gea::framework::program::setLastError("");
-        break;
-      }
-      std::snprintf(usbStatus, sizeof(usbStatus), "USB not enumerated: phy=%03lx otg=%08lx dcfg=%08lx dsts=%08lx",
-                    static_cast<unsigned long>(REG_READ(HP_ALIVE_SYS_USB_OTGHS_CTRL_REG) & 0xfff),
-                    static_cast<unsigned long>(REG_READ(kOtg + 0x000)),
-                    static_cast<unsigned long>(REG_READ(kOtg + 0x800)),
-                    static_cast<unsigned long>(REG_READ(kOtg + 0x808)));
-      const char *current = gea::framework::program::lastError();
-      if (current[0] == '\0' || shown)
-      {
-        gea::framework::program::setLastError(usbStatus);
-        shown = true;
-      }
-    }
-    vTaskDelete(nullptr);
   }
 
   void startUsbConsole()
@@ -284,7 +251,6 @@ namespace
     // OTA/PUSH stream raw binary that the conversion would corrupt.
     esp_vfs_tusb_cdc_set_rx_line_endings(ESP_LINE_ENDINGS_LF);
     ESP_LOGI(kTag, "USB CDC console up (serial %s)", usbSerial);
-    xTaskCreatePinnedToCore(usbWatchTask, "mosaico_usbw", 3072, nullptr, 3, nullptr, 0);
   }
 #endif
 

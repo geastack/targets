@@ -33,6 +33,9 @@ set(GEA_BOARD_EXTRA_REQUIRES
     fatfs
     espressif__spi_nand_flash
     espressif__spi_nand_flash_fatfs
+    # battery.cpp: the BQ27220 fuel gauge.
+    espressif__bq27220
+    espressif__i2c_bus
 )
 
 set(GEA_BOARD_EXTRA_COMPILE_DEFINITIONS
@@ -48,6 +51,9 @@ set(GEA_BOARD_EXTRA_COMPILE_DEFINITIONS
     # The side "AI" button; GPIO0 is the expansion I2C bus on this board.
     GEA_BOARD_LAUNCHER_BUTTON_GPIO=7
     GEA_BOARD_TOUCH_CST9220=1
+    # The BSP's onboard bus port; battery.cpp wraps this bus for the BQ27220
+    # driver, and the camera BSP takes the other controller for expansion I2C.
+    GEA_BOARD_PRIMARY_I2C_PORT=0
 )
 
 # Canvas rotation changes its native storage layout, so it must be enabled
@@ -74,9 +80,8 @@ set(GEA_BOARD_PLATFORM_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/../../esp32/chip_bindings/audio/es8311.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../../esp32/chip_bindings/imu/bmi270.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../../esp32/chip_bindings/magnetometer/bmm150.cpp"
-    # The BQ27220 fuel gauge has no binding yet; report "no battery reading"
-    # rather than a number nobody measured.
-    "${CMAKE_CURRENT_LIST_DIR}/../../esp32/power_absent.cpp"
+    # The BQ27220 fuel gauge, through Espressif's driver as the BSP does.
+    "${CMAKE_CURRENT_LIST_DIR}/battery.cpp"
 )
 
 # The CLI exposes the analyzed camera binding to both CMake passes and the

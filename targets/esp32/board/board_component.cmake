@@ -451,10 +451,12 @@ if(GEA_APP_CAPABILITY_DEPENDENCIES)
     list(APPEND GEA_BOARD_EXTRA_REQUIRES gea_app_dependencies)
 endif()
 
+gea_geaos_board_sources(GEA_BOARD_PLATFORM_SOURCES)
+
 idf_component_register(
     SRCS
         ${GEA_BOARD_PLATFORM_SOURCES}
-        "${GEA_EMBEDDED_ROOT}/targets/esp32/apps/app_manager.cpp"
+        ${GEA_EMBEDDED_GEAOS_APP_HOST_SOURCES}
         ${GEA_BOARD_CONNECTIVITY_SOURCES}
         # @geastack framework C/C++ sources — single source of truth: @geastack/core/gea_sources.sh
         # (resolved via node_modules, shared with the web build).

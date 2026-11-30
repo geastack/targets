@@ -357,9 +357,21 @@ static void doInfo(Call *c)
 }
 
 static bool s_mounted = false;
-static char s_status[96] = "not mounted yet";
+static char s_status[192] = "not mounted yet";
+static char s_label[17];
 
-const char *gea_geapp_flash_vfs_status(void) { return s_status; }
+// Free space is read now, not at mount: apps installed or removed since then
+// change it, and the CLI refuses an install that would not fit by it.
+const char *gea_geapp_flash_vfs_status(void)
+{
+	if (s_mounted) {
+		MountCall m = {0};
+		Call c = {.fn = doInfo, .out = &m};
+		if (run(&c) == 0)
+			snprintf(s_status, sizeof(s_status), "mounted %s at %s: %llu KB, %llu KB free", s_label, s_base, m.total / 1024, m.free / 1024);
+	}
+	return s_status;
+}
 
 bool gea_geapp_flash_vfs_mount(const char *base, const char *label)
 {
@@ -398,6 +410,7 @@ bool gea_geapp_flash_vfs_mount(const char *base, const char *label)
 		return false;
 	}
 	s_mounted = true;
+	snprintf(s_label, sizeof(s_label), "%s", label);
 	snprintf(s_status, sizeof(s_status), "mounted %s at %s: %llu KB, %llu KB free", label, s_base, m.total / 1024, m.free / 1024);
 	ESP_LOGI(TAG, "%s", s_status);
 	return true;

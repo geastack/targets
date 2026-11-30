@@ -38,7 +38,8 @@ endif()
 
 # The .geapp loader syncs the caches over the program images it writes.
 if(GEA_EMBEDDED_GEAPP_HOST_BUILD)
-    list(APPEND GEA_EMBEDDED_APP_COMPONENT_REQUIRES esp_mm)
+    # esp_http_client: Home fetches the revocation list (geapp_http.cpp).
+    list(APPEND GEA_EMBEDDED_APP_COMPONENT_REQUIRES esp_mm esp_http_client)
 endif()
 
 if(GEA_APP_CAPABILITY_DEPENDENCIES)

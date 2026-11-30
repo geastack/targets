@@ -13,16 +13,30 @@
 //    program must bind its own, never the firmware program's;
 //  - the runtime's per-program registries (PROGRAM_STATE_REGISTRIES).
 // The table is keyed by the 64-bit FNV-1a hash of the name, sorted by hash; a
-// collision between two exported names fails the build.
+// collision between two exported names fails the build. Each entry also
+// carries 32 bits of the export's signature digest (its type, or its return
+// and parameter types), read from the ELF's DWARF (dwarf-abi.mjs).
+//
+// The same pass fills the layout table (gea_home_layouts): a digest of every
+// named type's layout. A program records the layouts and signatures it was
+// compiled against (its abi/<target> entry) and the device refuses it when
+// any of them differs here. <firmware.elf>.abi.json keeps both tables for
+// program builds and SDKs.
 
 import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import { pathToFileURL } from 'node:url'
 
+import { abiFacts, fnv1a64, homeAbiTables, writeHomeAbi } from './dwarf-abi.mjs'
+
+export { fnv1a64 }
+
 const MAGIC = 'GEAXPORT'
 const VERSION = 1
 const HEADER_BYTES = 24
 const ENTRY_BYTES = 16
+const LAYOUTS_MAGIC = 'GEALAYOT'
+const LAYOUT_BYTES = 12
 
 // Names a program defines and the runtime calls (gea_app_entry.cpp,
 // app_main.cpp, the asset and font registries).
@@ -74,15 +88,6 @@ export function isExportable(name) {
   return !PROGRAM_HOOK_PREFIXES.some((prefix) => name.startsWith(prefix))
 }
 
-export function fnv1a64(name) {
-  let hash = 0xcbf29ce484222325n
-  for (const byte of Buffer.from(name, 'utf8')) {
-    hash ^= BigInt(byte)
-    hash = (hash * 0x100000001b3n) & 0xffffffffffffffffn
-  }
-  return hash
-}
-
 // readelf -sW: Num: Value Size Type Bind Vis Ndx Name
 export function readSymbols(elf, readelf) {
   const output = execFileSync(readelf, ['-sW', elf], { encoding: 'utf8', maxBuffer: 1 << 28 })
@@ -121,15 +126,22 @@ export function exportedSymbols(symbols) {
   return byName
 }
 
-export function fillExports(elf, readelf, { list } = {}) {
-  const symbols = readSymbols(elf, readelf)
-  const table = symbols.find((symbol) => symbol.name === 'gea_home_exports' && symbol.ndx !== 'UND')
-  if (!table) throw new Error(`${elf} has no gea_home_exports table (is geapp_exports.cpp linked?)`)
-  const section = readSections(elf, readelf).find(
+// Where the reserved table `name` sits in the ELF file.
+function tableOffset(elf, symbols, sections, name) {
+  const table = symbols.find((symbol) => symbol.name === name && symbol.ndx !== 'UND')
+  if (!table) throw new Error(`${elf} has no ${name} table (is geapp_exports.cpp linked?)`)
+  const section = sections.find(
     (candidate) => candidate.type === 'PROGBITS' && table.value >= candidate.address && table.value + table.size <= candidate.address + candidate.size
   )
-  if (!section) throw new Error(`gea_home_exports at 0x${table.value.toString(16)} is in no loadable section`)
-  const fileOffset = section.offset + (table.value - section.address)
+  if (!section) throw new Error(`${name} at 0x${table.value.toString(16)} is in no loadable section`)
+  return { fileOffset: section.offset + (table.value - section.address), size: table.size }
+}
+
+export function fillExports(elf, readelf, { list } = {}) {
+  const symbols = readSymbols(elf, readelf)
+  const sections = readSections(elf, readelf)
+  const { fileOffset, size: tableBytes } = tableOffset(elf, symbols, sections, 'gea_home_exports')
+  const layoutsTable = tableOffset(elf, symbols, sections, 'gea_home_layouts')
 
   const fd = fs.openSync(elf, 'r+')
   try {
@@ -137,7 +149,7 @@ export function fillExports(elf, readelf, { list } = {}) {
     fs.readSync(fd, header, 0, HEADER_BYTES, fileOffset)
     if (header.toString('latin1', 0, 8) !== MAGIC) throw new Error(`gea_home_exports in ${elf} does not start with ${MAGIC}`)
     const capacity = header.readUInt32LE(16)
-    if (HEADER_BYTES + capacity * ENTRY_BYTES > table.size) throw new Error(`gea_home_exports capacity ${capacity} exceeds its ${table.size} bytes`)
+    if (HEADER_BYTES + capacity * ENTRY_BYTES > tableBytes) throw new Error(`gea_home_exports capacity ${capacity} exceeds its ${tableBytes} bytes`)
 
     const exports = exportedSymbols(symbols)
     if (exports.size > capacity) {
@@ -153,6 +165,7 @@ export function fillExports(elf, readelf, { list } = {}) {
       entries.push({ hash, address, name })
     }
     entries.sort((a, b) => (a.hash < b.hash ? -1 : a.hash > b.hash ? 1 : 0))
+    const abi = homeAbiTables(abiFacts(fs.readFileSync(elf)), exports.keys())
 
     const body = Buffer.alloc(HEADER_BYTES + entries.length * ENTRY_BYTES)
     body.write(MAGIC, 0, 'latin1')
@@ -163,10 +176,34 @@ export function fillExports(elf, readelf, { list } = {}) {
       const at = HEADER_BYTES + index * ENTRY_BYTES
       body.writeBigUInt64LE(entry.hash, at)
       body.writeUInt32LE(entry.address >>> 0, at + 8)
+      body.writeUInt32LE(abi.signatures.get(entry.hash) || 0, at + 12)
     })
     fs.writeSync(fd, body, 0, body.length, fileOffset)
+
+    const layoutHeader = Buffer.alloc(HEADER_BYTES)
+    fs.readSync(fd, layoutHeader, 0, HEADER_BYTES, layoutsTable.fileOffset)
+    if (layoutHeader.toString('latin1', 0, 8) !== LAYOUTS_MAGIC) throw new Error(`gea_home_layouts in ${elf} does not start with ${LAYOUTS_MAGIC}`)
+    const layoutCapacity = layoutHeader.readUInt32LE(16)
+    if (HEADER_BYTES + layoutCapacity * LAYOUT_BYTES > layoutsTable.size) throw new Error(`gea_home_layouts capacity ${layoutCapacity} exceeds its ${layoutsTable.size} bytes`)
+    if (abi.layouts.size > layoutCapacity) {
+      throw new Error(`the firmware has ${abi.layouts.size} type layouts but the table holds ${layoutCapacity}; raise GEA_GEAPP_LAYOUTS_CAPACITY`)
+    }
+    const layouts = [...abi.layouts].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+    const layoutBody = Buffer.alloc(HEADER_BYTES + layouts.length * LAYOUT_BYTES)
+    layoutBody.write(LAYOUTS_MAGIC, 0, 'latin1')
+    layoutBody.writeUInt32LE(VERSION, 8)
+    layoutBody.writeUInt32LE(layouts.length, 12)
+    layoutBody.writeUInt32LE(layoutCapacity, 16)
+    layouts.forEach(([hash, value], index) => {
+      const at = HEADER_BYTES + index * LAYOUT_BYTES
+      layoutBody.writeUInt32LE(Number(hash & 0xffffffffn), at)
+      layoutBody.writeUInt32LE(Number(hash >> 32n), at + 4)
+      layoutBody.writeUInt32LE(value, at + 8)
+    })
+    fs.writeSync(fd, layoutBody, 0, layoutBody.length, layoutsTable.fileOffset)
+    writeHomeAbi(`${elf}.abi.json`, abi, fs)
     if (list) fs.writeFileSync(list, entries.map((entry) => entry.name).sort().join('\n') + '\n')
-    return { count: entries.length, capacity }
+    return { count: entries.length, capacity, layouts: layouts.length, layoutCapacity, signatures: abi.signatures.size }
   } finally {
     fs.closeSync(fd)
   }
@@ -181,8 +218,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process
   const listIndex = rest.indexOf('--list')
   const list = listIndex >= 0 ? rest[listIndex + 1] : undefined
   try {
-    const { count, capacity } = fillExports(elf, readelf, { list })
-    console.log(`geapp: exported ${count} of ${capacity} firmware symbols`)
+    const { count, capacity, layouts, layoutCapacity, signatures } = fillExports(elf, readelf, { list })
+    console.log(`geapp: exported ${count} of ${capacity} firmware symbols (${signatures} with signatures), ${layouts} of ${layoutCapacity} type layouts`)
   } catch (error) {
     console.error(`geapp: ${error.message}`)
     process.exit(1)

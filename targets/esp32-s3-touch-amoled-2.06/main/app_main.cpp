@@ -8,7 +8,9 @@
 #endif
 
 #if GEA_EMBEDDED_FULL_BOOT_SERVICES
+#if GEA_GEAOS
 #include "apps/app_manager.h"
+#endif
 #if CONFIG_BT_ENABLED && defined(GEA_EMBEDDED_APP_USES_BLE)
 #include "connectivity/ble_hid.h"
 #endif
@@ -199,8 +201,13 @@ void restoreSystemTime();
 }
 #endif
 
+// The app's stylesheet registration (--cpp-prelude-symbol). Weak: a
+// canvas-only build emits none.
+void gea_plugin_cpp_register_prelude() __attribute__((weak));
+
 extern "C" void app_main(void)
 {
+	if (gea_plugin_cpp_register_prelude) gea_plugin_cpp_register_prelude();
 #if GEA_BOARD_HAS_RTC
 	// Before anything reads the wall clock: a board with a battery-backed RTC
 	// boots with the time it kept while powered off.
@@ -216,7 +223,9 @@ extern "C" void app_main(void)
 	// and Launcher::home()
 	// / ... all become silent no-ops. Result: the BOOT button task is never
 	// created and no `launcher_button` log lines are ever emitted.
+#if GEA_GEAOS  // only GeaOS (Home) has an app host to register
 	(void)gea::platform::esp32::apps::launcherPlatform();
+#endif
 
 	// Same static-archive trap as `launcherPlatform()` above. Three different
 	// `wifi.cpp` files all archive as `wifi.cpp.obj` in `libmain.a`; symbol-

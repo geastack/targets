@@ -1,6 +1,8 @@
 #include "gea_embedded_app_config.h"
 
+#if GEA_GEAOS
 #include "apps/app_manager.h"
+#endif
 #include "buttons.h"
 #ifndef GEA_EMBEDDED_BLE_DISABLED
 #include "connectivity/ble_hid.h"
@@ -78,8 +80,13 @@ void runRuntime()
 
 }  // namespace
 
+// The app's stylesheet registration (--cpp-prelude-symbol). Weak: a
+// canvas-only build emits none.
+void gea_plugin_cpp_register_prelude() __attribute__((weak));
+
 extern "C" void app_main(void)
 {
+	if (gea_plugin_cpp_register_prelude) gea_plugin_cpp_register_prelude();
 	// KEY1/KEY2 face buttons: named 'Key1'/'Key2' key events (aliases
 	// ArrowUp/ArrowDown), the board's only GPIO input.
 	gea::platform::esp32_s3_sticks3::buttons::startButtonsTask();
@@ -93,7 +100,9 @@ extern "C" void app_main(void)
 	// and Launcher::home()
 	// / ... all become silent no-ops. Result: the BOOT button task is never
 	// created and no `launcher_button` log lines are ever emitted.
+#if GEA_GEAOS  // only GeaOS (Home) has an app host to register
 	(void)gea::platform::esp32::apps::launcherPlatform();
+#endif
 
 	// Same static-archive trap as `launcherPlatform()` above: the ESP32 WiFi
 	// driver TU's only side effect is an anonymous-namespace static-init

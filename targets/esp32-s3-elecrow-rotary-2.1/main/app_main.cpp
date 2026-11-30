@@ -2,7 +2,9 @@
 
 #include "sdkconfig.h"
 
+#if GEA_GEAOS
 #include "apps/app_manager.h"
+#endif
 #if CONFIG_BT_ENABLED && defined(GEA_EMBEDDED_APP_USES_BLE)
 #include "connectivity/ble_hid.h"
 #endif
@@ -128,8 +130,13 @@ void runRuntime()
 
 }  // namespace
 
+// The app's stylesheet registration (--cpp-prelude-symbol). Weak: a
+// canvas-only build emits none.
+void gea_plugin_cpp_register_prelude() __attribute__((weak));
+
 extern "C" void app_main(void)
 {
+	if (gea_plugin_cpp_register_prelude) gea_plugin_cpp_register_prelude();
 	// Force the targets/esp32/apps/app_manager.cpp TU to be linked in. That
 	// TU's only side effect is a file-scope `PlatformRegistration` whose
 	// constructor calls Launcher::setHost(...). With -Wl,--gc-sections
@@ -139,7 +146,9 @@ extern "C" void app_main(void)
 	// and Launcher::home()
 	// / ... all become silent no-ops. Result: the BOOT button task is never
 	// created and no `launcher_button` log lines are ever emitted.
+#if GEA_GEAOS  // only GeaOS (Home) has an app host to register
 	(void)gea::platform::esp32::apps::launcherPlatform();
+#endif
 
 	// Same static-archive trap as `launcherPlatform()` above. Three different
 	// `wifi.cpp` files all archive as `wifi.cpp.obj` in `libmain.a`; symbol-

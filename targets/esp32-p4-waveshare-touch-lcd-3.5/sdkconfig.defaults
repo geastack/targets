@@ -4,7 +4,14 @@ CONFIG_IDF_TARGET_ESP32P4=y
 
 # Flash: 16 MB (Waveshare ESP32-P4-WIFI6-Touch-LCD-3.5)
 CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
-CONFIG_ESPTOOLPY_FLASHFREQ_40M=y
+# Waveshare's own examples (08_lvgl_demo_v9 et al.): QIO at the P4's default
+# 80 MHz, code executed from PSRAM, the 256 KB L2 cache with 128-byte lines.
+# DIO at 40 MHz made everything that runs from flash (Home, the UI) crawl.
+CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
+CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+CONFIG_SPIRAM_XIP_FROM_PSRAM=y
+CONFIG_CACHE_L2_CACHE_256KB=y
+CONFIG_CACHE_L2_CACHE_LINE_128B=y
 
 # The first Waveshare ESP32-P4-WIFI6-Touch-LCD-7 unit reports ESP32-P4 rev
 # v1.3. ESP-IDF defaults to rev v3.1+, whose bootloader rejects this board.
@@ -107,3 +114,12 @@ CONFIG_HEAP_TRACING_OFF=y
 # CONFIG_HEAP_TRACING_TOHOST is not set
 # CONFIG_HEAP_TRACING is not set
 # CONFIG_HEAP_TRACE_HASH_MAP is not set
+
+# WiFi runs on the onboard ESP32-C6 over esp_hosted SDIO, on Waveshare's pinout
+# (the P4 function-board default, as the vendor's wifistation example uses).
+# The SDIO mempool and esp_hosted's task stacks come from PSRAM, which the P4's
+# GDMA reaches through the cache: internal DMA RAM is what the display needs.
+CONFIG_ESP_HOSTED_P4_DEV_BOARD_FUNC_BOARD=y
+CONFIG_ESP_HOSTED_MEMPOOL_PREFER_SPIRAM=y
+CONFIG_ESP_HOSTED_DFLT_TASK_FROM_SPIRAM=y
+CONFIG_ESP_WIFI_SOFTAP_SUPPORT=n

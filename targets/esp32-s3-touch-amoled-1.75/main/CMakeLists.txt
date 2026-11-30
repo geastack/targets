@@ -288,11 +288,15 @@ if(_GEA_EMBEDDED_ENABLE_HTTPS)
     list(APPEND GEA_EMBEDDED_HTTPS_REQUIRES mbedtls)
 endif()
 
+# The BOOT launcher button exists only in a GeaOS build.
+set(GEA_BOARD_LAUNCHER_BUTTON_SOURCES "${GEA_EMBEDDED_ROOT}/targets/esp32/board/launcher_button.cpp")
+gea_geaos_board_sources(GEA_BOARD_LAUNCHER_BUTTON_SOURCES)
+
 idf_component_register(
     SRCS
         "app_main.cpp"
         "${GEA_EMBEDDED_ROOT}/targets/esp32/board/i2c.cpp"
-        "${GEA_EMBEDDED_ROOT}/targets/esp32/board/launcher_button.cpp"
+        ${GEA_BOARD_LAUNCHER_BUTTON_SOURCES}
         "${GEA_EMBEDDED_ROOT}/targets/esp32/chip_bindings/touch/cst9217_touchscreen.cpp"
         "${GEA_CHIPS}/displays/co5300/co5300.cpp"
         "${GEA_CHIPS}/power/axp2101/axp2101.cpp"
@@ -304,7 +308,7 @@ idf_component_register(
         "${GEA_EMBEDDED_ROOT}/targets/esp32/chip_bindings/gps/lc76g.cpp"
         "${GEA_EMBEDDED_ROOT}/targets/esp32/chip_bindings/audio/es8311.cpp"
         "${GEA_EMBEDDED_ROOT}/targets/esp32/chip_bindings/imu/qmi8658.cpp"
-        "${GEA_EMBEDDED_ROOT}/targets/esp32/apps/app_manager.cpp"
+        ${GEA_EMBEDDED_GEAOS_APP_HOST_SOURCES}
         "${GEA_EMBEDDED_ROOT}/targets/esp32/connectivity/diagnostics_transport.cpp"
         "${GEA_EMBEDDED_ROOT}/targets/esp32/connectivity/wifi.cpp"
         # @geastack framework C/C++ sources — single source of truth: @geastack/core/gea_sources.sh
@@ -499,6 +503,10 @@ add_custom_command(
             --font-device-pixel-ratio ${GEA_EMBEDDED_CSS_DEVICE_PIXEL_RATIO}
             --pixel-panel-endian 1
             --gea-ir-backend
+            # Stylesheet registration as a function app_main calls at boot and the
+            # runtime calls again when an installed app exits back to Home; as a
+            # static constructor it ran once, and Home came back unstyled.
+            --cpp-prelude-symbol gea_plugin_cpp_register_prelude
             # gea.compilerPlugins: an app's own geatsc plugins, e.g. the one that
             # declares its native host-function boundary. Empty for most apps.
             ${GEA_EMBEDDED_APP_GEATSC_PLUGIN_ARGS}

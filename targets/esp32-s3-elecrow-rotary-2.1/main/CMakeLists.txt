@@ -305,11 +305,15 @@ if(_GEA_EMBEDDED_ENABLE_HTTPS)
     list(APPEND GEA_EMBEDDED_HTTPS_REQUIRES mbedtls)
 endif()
 
+# The BOOT launcher button exists only in a GeaOS build.
+set(GEA_BOARD_LAUNCHER_BUTTON_SOURCES "${GEA_EMBEDDED_ROOT}/targets/esp32/board/launcher_button.cpp")
+gea_geaos_board_sources(GEA_BOARD_LAUNCHER_BUTTON_SOURCES)
+
 idf_component_register(
     SRCS
         "app_main.cpp"
         "${GEA_EMBEDDED_ROOT}/targets/esp32/board/i2c.cpp"
-        "${GEA_EMBEDDED_ROOT}/targets/esp32/board/launcher_button.cpp"
+        ${GEA_BOARD_LAUNCHER_BUTTON_SOURCES}
         "${GEA_EMBEDDED_ROOT}/targets/esp32/chip_bindings/input/rotary_encoder.cpp"
         "touch.cpp"
         "display_rgb.cpp"
@@ -317,7 +321,7 @@ idf_component_register(
         "${GEA_EMBEDDED_ROOT}/targets/esp32/power_absent.cpp"
         "${GEA_EMBEDDED_ROOT}/targets/esp32/imu_absent.cpp"
         "${GEA_EMBEDDED_ROOT}/targets/esp32/audio_absent.cpp"
-        "${GEA_EMBEDDED_ROOT}/targets/esp32/apps/app_manager.cpp"
+        ${GEA_EMBEDDED_GEAOS_APP_HOST_SOURCES}
         "${GEA_EMBEDDED_ROOT}/targets/esp32/connectivity/diagnostics_transport.cpp"
         "${GEA_EMBEDDED_ROOT}/targets/esp32/connectivity/wifi.cpp"
         # @geastack framework C/C++ sources — single source of truth: @geastack/core/gea_sources.sh
@@ -512,6 +516,10 @@ add_custom_command(
             --font-device-pixel-ratio ${GEA_EMBEDDED_CSS_DEVICE_PIXEL_RATIO}
             --pixel-panel-endian 0
             --gea-ir-backend
+            # Stylesheet registration as a function app_main calls at boot and the
+            # runtime calls again when an installed app exits back to Home; as a
+            # static constructor it ran once, and Home came back unstyled.
+            --cpp-prelude-symbol gea_plugin_cpp_register_prelude
             # gea.compilerPlugins: an app's own geatsc plugins, e.g. the one that
             # declares its native host-function boundary. Empty for most apps.
             ${GEA_EMBEDDED_APP_GEATSC_PLUGIN_ARGS}
