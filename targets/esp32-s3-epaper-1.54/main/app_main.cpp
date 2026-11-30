@@ -1,6 +1,8 @@
 #include "gea_embedded_app_config.h"
 
+#if GEA_GEAOS
 #include "apps/app_manager.h"
+#endif
 #include "board.h"
 #include "buttons.h"
 #include "connectivity/ble_hid.h"
@@ -83,8 +85,13 @@ void runRuntime()
 
 }  // namespace
 
+// The app's stylesheet registration (--cpp-prelude-symbol). Weak: a
+// canvas-only build emits none.
+void gea_plugin_cpp_register_prelude() __attribute__((weak));
+
 extern "C" void app_main(void)
 {
+	if (gea_plugin_cpp_register_prelude) gea_plugin_cpp_register_prelude();
 	// Power rails, FIRST thing at boot (vendor board_power_bsp semantics):
 	// - vbatPower (GPIO17, ACTIVE HIGH) is the battery soft-latch. On battery
 	//   the board is only powered while the PWR button is physically held until
@@ -112,14 +119,16 @@ extern "C" void app_main(void)
 
 	// Force the targets/esp32/apps/app_manager.cpp TU to be linked in. That
 	// TU's only side effect is a file-scope `PlatformRegistration` whose
-	// constructor calls AppManager::setPlatform(...). With -Wl,--gc-sections
+	// constructor calls Launcher::setHost(...). With -Wl,--gc-sections
 	// and the main component built as a static archive, nothing else
 	// references launcherPlatform(), so the linker drops the entire object
-	// file — the static ctor never runs, AppManager::platform_ stays null,
-	// and AppManager::startLauncherButtonTask() / returnRunningAppToLauncher
+	// file — the static ctor never runs, Launcher::host() stays null,
+	// and Launcher::home()
 	// / ... all become silent no-ops. Result: the BOOT button task is never
 	// created and no `launcher_button` log lines are ever emitted.
+#if GEA_GEAOS  // only GeaOS (Home) has an app host to register
 	(void)gea::platform::esp32::apps::launcherPlatform();
+#endif
 
 	// Same static-archive trap as `launcherPlatform()` above. Three different
 	// `wifi.cpp` files all archive as `wifi.cpp.obj` in `libmain.a`; symbol-
@@ -159,7 +168,9 @@ extern "C" void app_main(void)
 	// DRAM there fails (64 KB stack > 32 KB largest contiguous block at
 	// init time). So: register the driver here unconditionally, leave the
 	// macro narrow.
+#ifndef GEA_EMBEDDED_BLE_DISABLED
 	gea::targets::esp32::ble::registerHidDriver();
+#endif
 
 	vTaskPrioritySet(nullptr, kRuntimeTaskPriority);
 #if GEA_EMBEDDED_FRAME_SCHEDULER_PERF_LOG

@@ -12,5 +12,16 @@ dependencies:
   espressif/esp_lcd_touch_ft5x06: '==1.1.0~1'
   espressif/esp_websocket_client: '==1.7.0'
   espressif/esp_peer: '==1.4.1'
+  # The ESP32-P4 has no WiFi radio: WiFi runs on the onboard ESP32-C6 over SDIO
+  # through esp_hosted, and esp_wifi_remote gives the host the standard esp_wifi
+  # API. Versions as Waveshare's own IDF 6 wifistation example for this board.
+  espressif/esp_wifi_remote:
+    version: '==1.6.1'
+    rules:
+      - if: 'target in [esp32p4]'
+  espressif/esp_hosted:
+    version: '==2.12.9'
+    rules:
+      - if: 'target in [esp32p4]'
   idf:
     version: '>=5.5'

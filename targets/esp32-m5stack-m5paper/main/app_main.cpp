@@ -1,6 +1,8 @@
 #include "gea_embedded_app_config.h"
 
+#if GEA_GEAOS
 #include "apps/app_manager.h"
+#endif
 #include "board.h"
 #include "buttons.h"
 #include "connectivity/ble_hid.h"
@@ -62,7 +64,9 @@ void enablePowerRails()
 
 	// These explicit references keep registration-only translation units alive
 	// when the component archive is linked with --gc-sections.
+#if GEA_GEAOS  // only GeaOS (Home) has an app host to register
 	(void)gea::platform::esp32::apps::launcherPlatform();
+#endif
 #ifndef GEA_EMBEDDED_WIFI_DISABLED
 	gea::targets::esp32::wifi::registerDriver();
 #endif
@@ -90,8 +94,13 @@ void runtimeTask(void *)
 
 }  // namespace
 
+// The app's stylesheet registration (--cpp-prelude-symbol). Weak: a
+// canvas-only build emits none.
+void gea_plugin_cpp_register_prelude() __attribute__((weak));
+
 extern "C" void app_main(void)
 {
+	if (gea_plugin_cpp_register_prelude) gea_plugin_cpp_register_prelude();
 	// ESP-IDF creates app_main before it releases the ROM startup-stack D/IRAM
 	// region. Keep that bootstrap stack small, then allocate the real Gea stack
 	// here, after heap_caps_enable_nonos_stack_heaps() has exposed the large

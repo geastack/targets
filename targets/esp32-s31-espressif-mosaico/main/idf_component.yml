@@ -12,6 +12,10 @@ dependencies:
   espressif/esp_codec_dev: '==1.6.2'
   # Existing-bus, per-device API supports the two onboard magnetic sensors.
   espressif/bmm150: '1.1.0'
+  # battery.cpp: the BQ27220 fuel gauge, the driver the board's BSP uses. The
+  # BSP (pulled in with the camera module) asks for '^0.1.1', so 0.2.0 cannot
+  # solve beside it; 0.1.3 has every call battery.cpp makes.
+  espressif/bq27220: '==0.1.3'
   esp_lcd_panel_io_additions: '^1'
   # board_power.cpp: the USB-C port is the S31's high-speed OTG controller, so
   # the console is a TinyUSB CDC interface.

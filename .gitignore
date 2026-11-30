@@ -24,7 +24,7 @@ npm-debug.log*
 hwparam.json
 
 # ESP-IDF / target-local generated files
-managed_components/
+managed_components
 targets/**/build/
 targets/**/sdkconfig
 targets/**/sdkconfig.old

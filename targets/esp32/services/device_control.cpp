@@ -1,3 +1,10 @@
+#if GEA_EMBEDDED_GEAPP_HOST
+#include "freertos/FreeRTOS.h"
+#include "freertos/timers.h"
+#include "program.h"
+#include "geapp_host.h"
+#include "geapp_loader.h"
+#endif
 #if __has_include("esp_vfs_fat.h")
 #include "esp_vfs_fat.h"
 #define GEA_DEVICE_CONTROL_FAT_DIAGNOSTICS 1
@@ -9,7 +16,11 @@
 #include "services/debugger.h"
 #endif
 
-#include "apps.h"
+#if GEA_GEAOS
+#include "geaos.h"
+#else
+#include "esp_app_desc.h"  // the single-app firmware's id
+#endif
 #include "canvas.h"
 #include "display.h"
 #include "events.h"
@@ -53,6 +64,16 @@ extern "C" bool gea_frame_capture_boundary_ready() __attribute__((weak));
 #include "driver/uart_vfs.h"
 #else
 #define GEA_DEVICE_CONTROL_UART_CONSOLE 0
+#endif
+// The stdio reader takes commands on the primary console. With USB-JTAG as a
+// secondary console it still runs when the primary console is a real UART: a
+// board reached only through its UART bridge (the Waveshare P4 3.5's CH343)
+// has nothing plugged into its USB-JTAG port. Commands are serialized by
+// gCommandMutex, so the two readers never run one at the same time.
+#if !CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG || GEA_DEVICE_CONTROL_UART_CONSOLE
+#define GEA_DEVICE_CONTROL_STDIO_TASK 1
+#else
+#define GEA_DEVICE_CONTROL_STDIO_TASK 0
 #endif
 #if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG || CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG
 #include "driver/usb_serial_jtag.h"
@@ -128,6 +149,19 @@ extern "C" bool gea_frame_capture_boundary_ready() __attribute__((weak));
 namespace gea::platform::esp32::services {
 
 namespace {
+
+// The app this image runs, as the console reports it (`gea boards discover`,
+// screenshots). Under GeaOS the launcher knows which installed app is running;
+// a single-app firmware is the app, and its descriptor's version is the app id
+// (PROJECT_VER).
+const char *runningAppId()
+{
+#if GEA_GEAOS
+	return gea::geaos::Launcher::currentId();
+#else
+	return esp_app_get_description()->version;
+#endif
+}
 
 // The GEADEV command console is a development facility, and its task stack is
 // 8 KiB of internal SRAM -- which on an S3 is the same memory an app's DMA
@@ -315,7 +349,7 @@ bool captureSnapshotRgb565(std::uint16_t *snapshot, int pixelCapacity, int *widt
 	// Before the lock: the engine waits for the frame task to present a frame.
 	if (geaDisplayCapturePresentedFrame && geaDisplayCapturePresentedFrame(snapshot, pixelCapacity, width, height)) {
 		gea::framework::services::AppState::lock();
-		const char *presentedAppId = gea::framework::apps::AppManager::currentId();
+		const char *presentedAppId = runningAppId();
 		if (appIdBuffer && appIdBufferSize > 0)
 			std::snprintf(appIdBuffer, appIdBufferSize, "%s", presentedAppId ? presentedAppId : "");
 		gea::framework::services::AppState::unlock();
@@ -373,7 +407,7 @@ bool captureSnapshotRgb565(std::uint16_t *snapshot, int pixelCapacity, int *widt
 	{
 		copied = Display::copySnapshotRgb565(snapshot, pixelCapacity, width, height, true);
 	}
-	const char *appId = gea::framework::apps::AppManager::currentId();
+	const char *appId = runningAppId();
 	if (appIdBuffer && appIdBufferSize > 0)
 		std::snprintf(appIdBuffer, appIdBufferSize, "%s", appId ? appId : "");
 	gea::framework::services::AppState::unlock();
@@ -396,7 +430,7 @@ bool captureSnapshotPacked(std::uint8_t *snapshot, int byteCapacity, int *width,
 
 	gea::framework::services::AppState::lock();
 	const bool copied = Display::copySnapshotPacked(snapshot, byteCapacity, width, height, true);
-	const char *appId = gea::framework::apps::AppManager::currentId();
+	const char *appId = runningAppId();
 	if (appIdBuffer && appIdBufferSize > 0)
 		std::snprintf(appIdBuffer, appIdBufferSize, "%s", appId ? appId : "");
 	gea::framework::services::AppState::unlock();
@@ -508,7 +542,7 @@ void writeScreenshot()
 			return;
 		}
 		gea::framework::services::AppState::lock();
-		const char *liveAppId = gea::framework::apps::AppManager::currentId();
+		const char *liveAppId = runningAppId();
 		std::snprintf(appIdBuffer, sizeof(appIdBuffer), "%s", liveAppId ? liveAppId : "");
 		gea::framework::services::AppState::unlock();
 		std::printf("GEADEV:SCREENSHOT BEGIN width=%d height=%d encoding=rgb565-rle-v1 app=%s\n", width, height, appIdBuffer);
@@ -1382,6 +1416,57 @@ void handleLoadTest()
 	esp_mmu_unmap(dataVaddr);
 }
 
+// Reads up to `want` bytes of a binary payload (PUSH, OTA) off the console,
+// waiting at most ~50 ms; returns 0 when nothing arrived. Driver-backed
+// consoles are read through their driver, never through the stdin VFS: the
+// UART VFS fetches one byte per driver call, rewrites every \r to \n (stdin
+// is in CR line-ending mode) and blocks forever once a byte goes missing, so
+// a raw upload over a UART bridge came out corrupted or hung the console.
+#if GEA_DEVICE_CONTROL_UART_CONSOLE
+// The console UART driver's event queue: counts the bytes the hardware FIFO
+// or the driver ring dropped, reported when an upload comes up short.
+QueueHandle_t gConsoleUartEvents = nullptr;
+std::uint32_t gConsoleFifoOverflows = 0;
+std::uint32_t gConsoleRingOverflows = 0;
+void countConsoleUartDrops()
+{
+	if (!gConsoleUartEvents) return;
+	uart_event_t event;
+	while (xQueueReceive(gConsoleUartEvents, &event, 0) == pdTRUE) {
+		if (event.type == UART_FIFO_OVF) ++gConsoleFifoOverflows;
+		else if (event.type == UART_BUFFER_FULL) ++gConsoleRingOverflows;
+	}
+}
+#endif
+
+std::size_t readConsolePayload(std::uint8_t *dst, std::size_t want)
+{
+#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+	const int received = usb_serial_jtag_read_bytes(dst, want, pdMS_TO_TICKS(50));
+	return received > 0 ? static_cast<std::size_t>(received) : 0;
+#else
+#if GEA_DEVICE_CONTROL_UART_CONSOLE
+	const auto consoleUart = static_cast<uart_port_t>(CONFIG_ESP_CONSOLE_UART_NUM);
+	if (uart_is_driver_installed(consoleUart)) {
+		// uart_read_bytes waits for all of `want` or the timeout: take what is
+		// buffered, else wait for at least one byte.
+		std::size_t buffered = 0;
+		uart_get_buffered_data_len(consoleUart, &buffered);
+		const std::size_t take = buffered > 0 ? std::min(want, buffered) : 1;
+		const int received = uart_read_bytes(consoleUart, dst, take, pdMS_TO_TICKS(50));
+		countConsoleUartDrops();
+		return received > 0 ? static_cast<std::size_t>(received) : 0;
+	}
+#endif
+	const std::size_t n = std::fread(dst, 1, want, stdin);
+	if (n == 0) {
+		std::clearerr(stdin);  // an idle read sets the sticky EOF flag
+		vTaskDelay(pdMS_TO_TICKS(2));
+	}
+	return n;
+#endif
+}
+
 // ── GEADEV PUSH: stream a file from the host to the device's microSD ─────────
 // Raw-binary file upload over the same serial command channel (on the P4 this
 // IS the USB-Serial-JTAG CDC endpoint, so this is the "CDC bulk" path — no
@@ -1482,6 +1567,174 @@ void handleFormat(char *args)
 	else std::printf("GEADEV:FORMAT OK mount=%s\n", mount);
 }
 
+#if GEA_GEAOS
+// GEADEV APPS: the installed-app registry, for the CLI's install path.
+//   APPS VOLUMES            one line per mounted volume, the install target marked
+//   APPS LIST               one line per app (and per broken entry)
+//   APPS RESCAN             rescans; says whether the list changed
+//   APPS INSTALL <staged>   commits a package pushed into <volume>/apps/
+//   APPS UNINSTALL <id>     removes an app
+// Values are percent-free tokens; a name or error is the rest of the line.
+// The device's settings (gea::geaos::deviceSettings): GET key, SET key value
+// (true/false and numbers are typed, anything else is a string; saved at
+// once), DEL key, KEYS.
+void handleSettings(char *args)
+{
+	using gea::geaos::deviceSettings;
+	char *verb = nextToken(args);
+	char *key = verb ? nextToken(args) : nullptr;
+	auto &settings = deviceSettings();
+	if (verb && tokenEquals(verb, "KEYS")) {
+		std::string keys;
+		for (const auto &k : settings.keys()) keys += (keys.empty() ? "" : ",") + k;
+		std::printf("GEADEV:SETTINGS KEYS OK path=%s keys=%s\n", settings.path().c_str(), keys.c_str());
+		return;
+	}
+	if (!verb || !key) {
+		std::printf("GEADEV:SETTINGS ERR usage=GEADEV_SETTINGS_GET|SET|DEL|KEYS\n");
+		return;
+	}
+	if (tokenEquals(verb, "GET")) {
+		std::printf("GEADEV:SETTINGS GET OK key=%s present=%d value=%s\n", key, settings.has(key) ? 1 : 0, settings.valueText(key).c_str());
+		return;
+	}
+	if (tokenEquals(verb, "DEL")) {
+		settings.remove(key);
+	} else if (tokenEquals(verb, "SET")) {
+		char *value = nextToken(args);
+		if (!value) {
+			std::printf("GEADEV:SETTINGS ERR usage=GEADEV_SETTINGS_SET_key_value\n");
+			return;
+		}
+		char *end = nullptr;
+		const double number = std::strtod(value, &end);
+		if (std::strcmp(value, "true") == 0 || std::strcmp(value, "false") == 0) settings.setBool(key, value[0] == 't');
+		else if (end && *end == '\0' && end != value) settings.setNumber(key, number);
+		else settings.setString(key, value);
+		gea::geaos::applySettings(settings, gea::geaos::systemServices());
+		gea::geaos::applyTrustSettings(settings);
+	} else {
+		std::printf("GEADEV:SETTINGS ERR unknown=%s\n", verb);
+		return;
+	}
+	if (settings.save(gea::geaos::posixFs())) std::printf("GEADEV:SETTINGS %s OK key=%s\n", verb, key);
+	else std::printf("GEADEV:SETTINGS %s ERR not-saved path=%s\n", verb, settings.path().c_str());
+}
+
+void handleApps(char *args)
+{
+	char *verb = nextToken(args);
+	if (!verb) {
+		std::printf("GEADEV:APPS ERR usage=GEADEV_APPS_VOLUMES|LIST|RESCAN|INSTALL_path|UNINSTALL_id|LAUNCH_id|MOVE_id_volume|RELEASED|ERROR\n");
+		return;
+	}
+	using gea::geaos::Launcher;
+	if (tokenEquals(verb, "VOLUMES")) {
+		(void)gea::platform::storage::ensureMounted();
+		const auto install = Launcher::installVolume();
+		for (const auto &volume : Launcher::volumes()) {
+			std::printf("GEADEV:APPS VOLUME id=%s root=%s removable=%d readonly=%d install=%d\n", volume.id.c_str(), volume.root.c_str(),
+			            volume.removable ? 1 : 0, volume.readOnly ? 1 : 0, install && install->id == volume.id ? 1 : 0);
+		}
+#if GEA_EMBEDDED_GEAPP_HOST
+		std::printf("GEADEV:APPS FLASH status=%s\n", gea::platform::geapp::flashVolumeStatus());
+#endif
+		std::printf("GEADEV:APPS VOLUMES OK count=%u\n", static_cast<unsigned>(Launcher::volumes().size()));
+	} else if (tokenEquals(verb, "LIST")) {
+		(void)gea::platform::storage::ensureMounted();
+		Launcher::rescan();
+		const auto result = Launcher::apps();
+		for (const auto &app : result.apps) {
+			std::printf("GEADEV:APPS APP id=%s version=%s volume=%s abi=%s name=%s\n", app.manifest.id.c_str(),
+			            app.manifest.version.toString().c_str(), app.volumeId.c_str(), app.manifest.abi.c_str(), app.manifest.name.c_str());
+		}
+		for (const auto &broken : result.broken)
+			std::printf("GEADEV:APPS BROKEN volume=%s location=%s reason=%s\n", broken.volumeId.c_str(), broken.location.c_str(), broken.reason.c_str());
+		std::printf("GEADEV:APPS LIST OK count=%u broken=%u\n", static_cast<unsigned>(result.apps.size()),
+		            static_cast<unsigned>(result.broken.size()));
+	} else if (tokenEquals(verb, "RESCAN")) {
+		(void)gea::platform::storage::ensureMounted();
+		const bool changed = Launcher::rescan();
+		std::printf("GEADEV:APPS RESCAN OK changed=%d generation=%u\n", changed ? 1 : 0, static_cast<unsigned>(Launcher::generation()));
+	} else if (tokenEquals(verb, "INSTALL")) {
+		char *path = nextToken(args);
+		if (!path) {
+			std::printf("GEADEV:APPS ERR usage=GEADEV_APPS_INSTALL_path\n");
+			return;
+		}
+		(void)gea::platform::storage::ensureMounted();
+		// The volume the staged file is on.
+		std::string volumeId;
+		for (const auto &volume : Launcher::volumes()) {
+			const std::string apps = gea::geaos::appsDirectory(volume) + "/";
+			if (std::strncmp(path, apps.c_str(), apps.size()) == 0) volumeId = volume.id;
+		}
+		if (volumeId.empty()) {
+			std::printf("GEADEV:APPS INSTALL ERR not-on-a-volume path=%s\n", path);
+			return;
+		}
+		const auto result = Launcher::installStaged(path, volumeId);
+		if (result.ok) std::printf("GEADEV:APPS INSTALL OK id=%s location=%s\n", result.id.c_str(), result.location.c_str());
+		else std::printf("GEADEV:APPS INSTALL ERR %s\n", result.error.c_str());
+#if GEA_EMBEDDED_GEAPP_HOST
+	} else if (tokenEquals(verb, "RELEASED")) {
+		const auto &r = gea::platform::geapp::lastRelease();
+		std::printf("GEADEV:APPS RELEASED OK releases=%u tasks=%u isrs=%u esp_timers=%u rtos_timers=%u queues=%u files=%u blocks=%u block_bytes=%lu overflowed=%d\n",
+		            r.releases, r.tasks, r.isrs, r.espTimers, r.rtosTimers, r.queues, r.files, r.blocks, static_cast<unsigned long>(r.blockBytes),
+		            r.recordOverflowed ? 1 : 0);
+#endif
+	} else if (tokenEquals(verb, "MOVE")) {
+		char *id = nextToken(args);
+		char *volume = nextToken(args);
+		if (!id || !volume) {
+			std::printf("GEADEV:APPS ERR usage=GEADEV_APPS_MOVE_id_volume\n");
+			return;
+		}
+		(void)gea::platform::storage::ensureMounted();
+		if (Launcher::move(id, volume)) std::printf("GEADEV:APPS MOVE OK id=%s volume=%s\n", id, volume);
+		else std::printf("GEADEV:APPS MOVE ERR %s\n", Launcher::lastError().c_str());
+	} else if (tokenEquals(verb, "ERROR")) {
+		// The last error Home shows: a refused launch or install, or an app
+		// that crashed or stopped responding before the last restart.
+		// A load that failed on the runtime's loop is kept for tools even
+		// after Home has shown it (program::lastFailure).
+		std::string text = Launcher::lastError();
+		if (text.empty()) text = gea::framework::program::lastFailure();
+#if GEA_EMBEDDED_GEAPP_HOST
+		if (text.empty()) text = gea::platform::geapp::previousCrash();
+#endif
+		std::printf("GEADEV:APPS ERROR OK text=%s\n", text.c_str());
+	} else if (tokenEquals(verb, "LAUNCH")) {
+		// Queued between frames like a tap on Home's tile; the load itself is
+		// reported by MEM's app= and the log.
+		char *id = nextToken(args);
+		if (!id) {
+			std::printf("GEADEV:APPS ERR usage=GEADEV_APPS_LAUNCH_id\n");
+			return;
+		}
+		if (Launcher::launch(id)) std::printf("GEADEV:APPS LAUNCH OK id=%s\n", id);
+		else std::printf("GEADEV:APPS LAUNCH ERR %s\n", Launcher::lastError().c_str());
+	} else if (tokenEquals(verb, "UNINSTALL")) {
+		char *id = nextToken(args);
+		if (!id) {
+			std::printf("GEADEV:APPS ERR usage=GEADEV_APPS_UNINSTALL_id\n");
+			return;
+		}
+		if (Launcher::uninstall(id)) std::printf("GEADEV:APPS UNINSTALL OK id=%s\n", id);
+		else std::printf("GEADEV:APPS UNINSTALL ERR %s\n", Launcher::lastError().c_str());
+	} else {
+		std::printf("GEADEV:APPS ERR unknown=%s\n", verb);
+	}
+}
+#endif  // GEA_GEAOS
+
+// Boards whose console runs over TinyUSB report their RX FIFO accounting
+// here, appended to a failed transfer's reply.
+extern "C" __attribute__((weak)) void gea_usb_rx_stats(char *out, std::size_t size)
+{
+	if (size) out[0] = '\0';
+}
+
 void handlePush(char *args)
 {
 	char *pathTok = nextToken(args);
@@ -1530,39 +1783,27 @@ void handlePush(char *args)
 		return;
 	}
 	long got = 0;
-	int stalls = 0;
 	bool ioError = false;
+	std::int64_t lastByteAt = esp_timer_get_time();
 	while (got < size) {
-#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
-		// Binary payloads must bypass the text-oriented stdin VFS, just like
-		// command bytes. It can block or translate JPEG bytes in a raw upload.
-		const int received = usb_serial_jtag_read_bytes(mem + got, static_cast<std::size_t>(size - got), pdMS_TO_TICKS(50));
-		const std::size_t n = received > 0 ? static_cast<std::size_t>(received) : 0;
-#else
-		const std::size_t n = std::fread(mem + got, 1, static_cast<std::size_t>(size - got), stdin);
-#endif
+		const std::size_t n = readConsolePayload(mem + got, static_cast<std::size_t>(size - got));
 		if (n == 0) {
-			std::clearerr(stdin);  // an idle read sets the sticky EOF flag
-			if (++stalls >
-#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
-				800
-#else
-				20000
-#endif
-			) {  // ~40s of silence → abort
+			if (esp_timer_get_time() - lastByteAt > 40000000) {  // ~40s of silence → abort
 				ioError = true;
 				break;
 			}
-			vTaskDelay(pdMS_TO_TICKS(2));
 			continue;
 		}
-		stalls = 0;
+		lastByteAt = esp_timer_get_time();
 		got += static_cast<long>(n);
 	}
 	std::uint32_t finalCrc = 0;
+	// A short write is the volume filling up, not a lost transfer: it is
+	// reported as write-failed with the volume's free space below.
+	bool shortWrite = false;
 	if (!ioError) {
 		const std::size_t wrote = std::fwrite(mem, 1, static_cast<std::size_t>(size), f);
-		if (wrote != static_cast<std::size_t>(size)) ioError = true;
+		if (wrote != static_cast<std::size_t>(size)) shortWrite = true;
 		else finalCrc = crc32Stream(0xFFFFFFFFu, mem, static_cast<std::size_t>(size)) ^ 0xFFFFFFFFu;
 	}
 	// fwrite only fills the stdio buffer: the medium is written by the flush
@@ -1573,16 +1814,29 @@ void handlePush(char *args)
 	const int closed = std::fclose(f);
 	const int closeErrno = errno;
 	if (mem) heap_caps_free(mem);
+	// A failed upload leaves no partial file behind to fill the volume.
+	if (ioError || shortWrite || flushed != 0 || closed != 0) std::remove(path);
 	if (ioError) {
+#if GEA_DEVICE_CONTROL_UART_CONSOLE
+		std::printf("GEADEV:PUSH ERR transfer-failed path=%s got=%ld fifo-overflows=%u ring-overflows=%u\n", path, got,
+		            static_cast<unsigned>(gConsoleFifoOverflows), static_cast<unsigned>(gConsoleRingOverflows));
+#else
 		std::printf("GEADEV:PUSH ERR transfer-failed path=%s got=%ld\n", path, got);
+#endif
 		return;
 	}
-	if (flushed != 0 || closed != 0) {
+	if (shortWrite || flushed != 0 || closed != 0) {
 		std::uint64_t total = 0, free = 0;
 #if GEA_DEVICE_CONTROL_FAT_DIAGNOSTICS
-		if (std::strncmp(path, "/nand/", 6) == 0) esp_vfs_fat_info("/nand", &total, &free);
+		// The FAT volume the file is on: the path's first component.
+		char mount[32] = {};
+		const char *slash = path[0] == '/' ? std::strchr(path + 1, '/') : nullptr;
+		if (slash && static_cast<std::size_t>(slash - path) < sizeof(mount)) {
+			std::memcpy(mount, path, static_cast<std::size_t>(slash - path));
+			esp_vfs_fat_info(mount, &total, &free);
+		}
 #endif
-		std::printf("GEADEV:PUSH ERR write-failed path=%s flush=%d errno=%d close=%d errno=%d nandKB=%llu freeKB=%llu\n", path, flushed, flushErrno, closed, closeErrno,
+		std::printf("GEADEV:PUSH ERR write-failed path=%s short=%d flush=%d errno=%d close=%d errno=%d volumeKB=%llu freeKB=%llu\n", path, shortWrite ? 1 : 0, flushed, flushErrno, closed, closeErrno,
 		            static_cast<unsigned long long>(total / 1024), static_cast<unsigned long long>(free / 1024));
 		return;
 	}
@@ -1646,11 +1900,9 @@ static void handleOtaStreamed(const esp_partition_t *slot, long size, std::uint3
 		// The flash write below holds the read for a while; that is not host silence.
 		lastByteAt = esp_timer_get_time();
 		while (filled < want) {
-			const std::size_t n = std::fread(buffer + filled, 1, want - filled, stdin);
+			const std::size_t n = readConsolePayload(buffer + filled, want - filled);
 			if (n == 0) {
-				std::clearerr(stdin);
 				if (esp_timer_get_time() - lastByteAt > kOtaIdleTimeoutUs) break;
-				vTaskDelay(pdMS_TO_TICKS(2));
 				continue;
 			}
 			lastByteAt = esp_timer_get_time();
@@ -1738,11 +1990,9 @@ void handleOta(char *args)
 		const std::size_t piece = static_cast<std::size_t>(got) / kStage;
 		const std::size_t at = static_cast<std::size_t>(got) % kStage;
 		const std::size_t want = std::min(kStage - at, static_cast<std::size_t>(size - got));
-		const std::size_t n = std::fread(stage[piece] + at, 1, want, stdin);
+		const std::size_t n = readConsolePayload(stage[piece] + at, want);
 		if (n == 0) {
-			std::clearerr(stdin);  // an idle read sets the sticky EOF flag
 			if (esp_timer_get_time() - lastByteAt > kOtaIdleTimeoutUs) break;
-			vTaskDelay(pdMS_TO_TICKS(2));
 			continue;
 		}
 		lastByteAt = esp_timer_get_time();
@@ -1753,7 +2003,9 @@ void handleOta(char *args)
 		// want= tags the line with this transfer: a host that opens the port
 		// later can be handed it from the TX FIFO, and must not take it for
 		// the reply to its own OTA.
-		std::printf("GEADEV:OTA ERR transfer-failed got=%ld want=%ld\n", got, size);
+		char stats[96];
+		gea_usb_rx_stats(stats, sizeof(stats));
+		std::printf("GEADEV:OTA ERR transfer-failed got=%ld want=%ld%s\n", got, size, stats);
 		return;
 	}
 	std::uint32_t crc = 0xFFFFFFFFu;
@@ -1891,7 +2143,8 @@ void handleListFiles(char *args)
 {
 	const char *pathTok = nextToken(args);
 	const char *path = pathTok && pathTok[0] ? pathTok : "/sdcard";
-	if (!gea::platform::storage::ensureMounted()) {
+	// Only the SD card mounts on demand; the flash volumes are mounted at boot.
+	if (std::strncmp(path, "/sdcard", 7) == 0 && !gea::platform::storage::ensureMounted()) {
 		std::printf("GEADEV:LS ERR no-storage path=%s\n", path);
 		return;
 	}
@@ -1922,7 +2175,8 @@ void handleRemoveFile(char *args)
 		std::printf("GEADEV:RM ERR usage=GEADEV_RM_path\n");
 		return;
 	}
-	if (!gea::platform::storage::ensureMounted()) {
+	// Only the SD card mounts on demand; the flash volumes are mounted at boot.
+	if (std::strncmp(path, "/sdcard", 7) == 0 && !gea::platform::storage::ensureMounted()) {
 		std::printf("GEADEV:RM ERR no-storage path=%s\n", path);
 		return;
 	}
@@ -1941,7 +2195,8 @@ void handlePull(char *args)
 		std::printf("GEADEV:PULL ERR usage=GEADEV_PULL_path\n");
 		return;
 	}
-	if (!gea::platform::storage::ensureMounted()) {
+	// Only the SD card mounts on demand; the flash volumes are mounted at boot.
+	if (std::strncmp(path, "/sdcard", 7) == 0 && !gea::platform::storage::ensureMounted()) {
 		std::printf("GEADEV:PULL ERR no-storage path=%s\n", path);
 		return;
 	}
@@ -2483,7 +2738,7 @@ void handleCommand(char *line, CommandSource source)
 		// line: the app it runs, the address it holds (0.0.0.0 without WiFi)
 		// and the station MAC, which is also the USB serial an ESP32 board
 		// enumerates with -- so the reply confirms which alias the port is.
-		const char *appId = gea::framework::apps::AppManager::currentId();
+		const char *appId = runningAppId();
 		const std::string ip = gea::framework::network::wifi().ip();
 		const std::string mac = gea::framework::network::wifi().mac();
 		// `GEADEV PING <nonce>` echoes the nonce, so a host resynchronising the
@@ -2529,7 +2784,7 @@ void handleCommand(char *line, CommandSource source)
 		std::puts("GEADEV:ERR VP8PROFILE unavailable");
 #endif
 	} else if (tokenEquals(command, "APP")) {
-		const char *appId = gea::framework::apps::AppManager::currentId();
+		const char *appId = runningAppId();
 		std::printf("GEADEV:APP id=%s\n", appId ? appId : "");
 	} else if (tokenEquals(command, "TASKSTATS")) {
 		std::puts("GEADEV:TASKSTATS BEGIN");
@@ -2822,15 +3077,16 @@ void handleCommand(char *line, CommandSource source)
 		const unsigned psramTotal = static_cast<unsigned>(heap_caps_get_total_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
 		const unsigned psramLargest = static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
 		const unsigned psramMinFree = static_cast<unsigned>(heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-		const char *appId = gea::framework::apps::AppManager::currentId();
+		const char *appId = runningAppId();
 		std::printf(
-		    "GEADEV:MEM app=%s internal_used=%u internal_free=%u internal_total=%u internal_largest=%u internal_min_free=%u psram_used=%u psram_free=%u psram_total=%u psram_largest=%u flush_rows=%d flush_depth=%d flush_bytes=%d psram_min_free=%u\n",
+		    "GEADEV:MEM app=%s internal_used=%u internal_free=%u internal_total=%u internal_largest=%u internal_min_free=%u psram_used=%u psram_free=%u psram_total=%u psram_largest=%u flush_rows=%d flush_depth=%d flush_bytes=%d psram_min_free=%u uptime_ms=%lu\n",
 		    appId ? appId : "",
 		    intTotal - intFree, intFree, intTotal, intLargest, intMinFree,
 		    psramTotal - psramFree, psramFree, psramTotal, psramLargest,
 		    gea::platform::display::Display::flushChunkRows(),
 		    gea::platform::display::Display::flushQueueDepth(),
-		    gea::platform::display::Display::flushBufferBytes(), psramMinFree);
+		    gea::platform::display::Display::flushBufferBytes(), psramMinFree,
+		    static_cast<unsigned long>(esp_timer_get_time() / 1000));
 	} else if (tokenEquals(command, "HEAPTRACE")) {
 #if CONFIG_HEAP_TRACING_STANDALONE
 		// Allocate records only on demand, outside internal DMA RAM. Emit
@@ -2917,7 +3173,7 @@ void handleCommand(char *line, CommandSource source)
 		using gea::platform::display::Display;
 
 		gea::framework::services::AppState::lock();
-		const char *appId = gea::framework::apps::AppManager::currentId();
+		const char *appId = runningAppId();
 		char appIdBuffer[96];
 		std::snprintf(appIdBuffer, sizeof(appIdBuffer), "%s", appId ? appId : "");
 		auto &tree = gea::embedded::ui::Tree::instance();
@@ -3045,6 +3301,20 @@ void handleCommand(char *line, CommandSource source)
 		handleListFiles(cursor);
 	} else if (tokenEquals(command, "RM")) {
 		handleRemoveFile(cursor);
+	} else if (tokenEquals(command, "APPS")) {
+#if GEA_GEAOS
+		if (source == CommandSource::Stdio) handleApps(cursor);
+		else std::printf("GEADEV:APPS ERR unsupported-on-usb-direct\n");
+#else
+		std::printf("GEADEV:APPS ERR single-app firmware has no installed apps\n");
+#endif
+	} else if (tokenEquals(command, "SETTINGS")) {
+#if GEA_GEAOS
+		if (source == CommandSource::Stdio) handleSettings(cursor);
+		else std::printf("GEADEV:SETTINGS ERR unsupported-on-usb-direct\n");
+#else
+		std::printf("GEADEV:SETTINGS ERR single-app firmware has no GeaOS settings\n");
+#endif
 	} else if (tokenEquals(command, "FORMAT")) {
 		if (source == CommandSource::Stdio) handleFormat(cursor);
 		else std::printf("GEADEV:FORMAT ERR unsupported-on-usb-direct\n");
@@ -3111,7 +3381,32 @@ void handleCommand(char *line, CommandSource source)
 	} else if (tokenEquals(command, "SRTPBENCH")) {
 		benchmarkSrtp();
 	} else if (tokenEquals(command, "BACK")) {
-		const bool ok = gea::framework::apps::AppManager::returnRunningAppToLauncher("device control");
+#if GEA_EMBEDDED_GEAPP_HOST
+		// A loaded program goes back to the firmware's own (Home), exactly as the
+		// home button does it.
+		if (gea::framework::program::loaded()) {
+			const auto delay = nextToken(cursor);
+			int delayMs = 0;
+			for (const char *c = delay; c && *c >= '0' && *c <= '9'; c++) delayMs = delayMs * 10 + (*c - '0');
+			if (delayMs > 0) {
+				// Lets a serial monitor take the port before the switch runs.
+				static TimerHandle_t backTimer = xTimerCreate("back", 1, pdFALSE, nullptr, [](TimerHandle_t) { gea::framework::program::requestLaunch(""); });
+				xTimerChangePeriod(backTimer, pdMS_TO_TICKS(delayMs), 0);
+				std::printf("GEADEV:OK BACK returned=1 program=1 base=0x%lx delay=%d\n", gea::platform::geapp::loadedProgramBase(), delayMs);
+				std::fflush(stdout);
+				return;
+			}
+			gea::framework::program::requestLaunch("");
+			std::printf("GEADEV:OK BACK returned=1 program=1 base=0x%lx\n", gea::platform::geapp::loadedProgramBase());
+			std::fflush(stdout);
+			return;
+		}
+#endif
+#if GEA_GEAOS
+		const bool ok = gea::geaos::Launcher::home();
+#else
+		const bool ok = false;  // a single app has no Home to return to
+#endif
 		std::printf("GEADEV:OK BACK returned=%d\n", ok ? 1 : 0);
 	} else if (tokenEquals(command, "WIFI")) {
 		// Dev/test: WiFi is opt-in (off at boot); bring it up or down on demand.
@@ -3210,7 +3505,7 @@ private:
 	bool overflow_ = false;
 };
 
-#if !CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG
+#if GEA_DEVICE_CONTROL_STDIO_TASK
 // The console loop turns every 50 ms while idle. When it stops turning (a
 // command that never returns, a console read that never comes back), the
 // board is unreachable and only a power cycle used to recover it -- the
@@ -3251,7 +3546,17 @@ void startConsoleWatchdog()
 }
 #endif
 
-#if !CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG
+#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG || CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG || GEA_DEVICE_CONTROL_UART_CONSOLE
+// IDF's RX interrupt copies the hardware FIFO into this ring with
+// xRingbufferSendFromISR and ignores a full ring: the bytes are dropped, with
+// no flow control back to the host. A 1 KB ring lost a 64-byte packet pair
+// from every app upload on the S3 AMOLED (the host sends 2 KB bursts, PUSH
+// came up 128 bytes short) once the reader fell slightly behind. Several
+// bursts of headroom keep uploads whole.
+constexpr std::size_t kUsbRxRingBytes = 16 * 1024;
+#endif
+
+#if GEA_DEVICE_CONTROL_STDIO_TASK
 class DeviceControlTask {
 public:
 	static void run(void *)
@@ -3264,7 +3569,7 @@ public:
 		// of polling; no extra console/network task is required.
 		usb_serial_jtag_driver_config_t config = {
 		    .tx_buffer_size = 1024,
-		    .rx_buffer_size = 1024,
+		    .rx_buffer_size = kUsbRxRingBytes,
 		};
 		if (!usb_serial_jtag_is_driver_installed()) {
 			const esp_err_t err = usb_serial_jtag_driver_install(&config);
@@ -3282,9 +3587,17 @@ public:
 		// 5.0). The IDF driver queues into a TX ring and drains it by interrupt.
 		const auto consoleUart = static_cast<uart_port_t>(CONFIG_ESP_CONSOLE_UART_NUM);
 		bool uartDriver = uart_is_driver_installed(consoleUart);
-		if (!uartDriver) uartDriver = uart_driver_install(consoleUart, 4096, 8192, 0, nullptr, 0) == ESP_OK;
-		if (uartDriver) uart_vfs_dev_use_driver(consoleUart);
-		else ESP_LOGE(kTag, "Console UART driver installation failed; logs busy-wait on the FIFO");
+		// The RX ring holds an upload while storage writes stall the reader
+		// (kUsbRxRingBytes, the same headroom the USB console gets).
+		if (!uartDriver) uartDriver = uart_driver_install(consoleUart, kUsbRxRingBytes, 8192, 16, &gConsoleUartEvents, 0) == ESP_OK;
+		if (uartDriver) {
+			// IDF interrupts at 120 of the FIFO's 128 bytes: 8 bytes, 87 us at
+			// 921600 baud, before the hardware drops data. Uploads over the
+			// P4 3.5's UART bridge lost a few hundred bytes per megabyte to
+			// ordinary interrupt latency. Drain at a quarter full instead.
+			uart_set_rx_full_threshold(consoleUart, 32);
+			uart_vfs_dev_use_driver(consoleUart);
+		} else ESP_LOGE(kTag, "Console UART driver installation failed; logs busy-wait on the FIFO");
 #endif
 		std::setvbuf(stdin, nullptr, _IONBF, 0);
 		std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -3345,7 +3658,7 @@ public:
 	{
 		usb_serial_jtag_driver_config_t config = {
 		    .tx_buffer_size = 4096,
-		    .rx_buffer_size = 1024,
+		    .rx_buffer_size = kUsbRxRingBytes,
 		};
 		if (!usb_serial_jtag_is_driver_installed()) {
 			const esp_err_t err = usb_serial_jtag_driver_install(&config);
@@ -3416,7 +3729,8 @@ void startDeviceControlTask()
 		gStarted = false;
 		ESP_LOGE(kTag, "Failed to start USB Serial/JTAG device control task");
 	}
-#else
+#endif
+#if GEA_DEVICE_CONTROL_STDIO_TASK
 	TaskHandle_t task = nullptr;
 	const BaseType_t created = xTaskCreateWithCaps(&DeviceControlTask::run,
 	                                               "gea_devctl",

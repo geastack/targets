@@ -109,13 +109,19 @@ assert.ok(esp32TargetCMakeFiles.length > 0, 'expected at least one ESP32 target 
 
 for (const cmakePath of esp32TargetCMakeFiles) {
   const targetCmake = readFileSync(cmakePath, 'utf8').replace(/\r\n/g, '\n')
-  const sharedTargetInclude = targetCmake.match(
-    /include\("\$\{CMAKE_CURRENT_LIST_DIR\}\/([^"$]+\/main\/CMakeLists\.txt)"\)/
-  )
-  const sharedTargetPath = sharedTargetInclude ? resolve(dirname(cmakePath), sharedTargetInclude[1]) : null
-  const cmake = sharedTargetPath && existsSync(sharedTargetPath)
-    ? `${targetCmake}\n${readFileSync(sharedTargetPath, 'utf8').replace(/\r\n/g, '\n')}`
-    : targetCmake
+  // The application component lives in the chip-family layer the board
+  // includes (esp32/board/board_component.cmake or the SPI panel component);
+  // follow every such include and check the combined text.
+  const sharedIncludes = [
+    ...targetCmake.matchAll(
+      /include\("\$\{(CMAKE_CURRENT_LIST_DIR|GEA_EMBEDDED_ROOT)\}\/([^"$]+\/(?:main\/CMakeLists\.txt|board_component\.cmake|gea_spi_panel_component\.cmake))"\)/g
+    )
+  ]
+    .map((match) =>
+      match[1] === 'GEA_EMBEDDED_ROOT' ? resolve(targetsRoot, '..', match[2]) : resolve(dirname(cmakePath), match[2])
+    )
+    .filter((file) => existsSync(file))
+  const cmake = [targetCmake, ...sharedIncludes.map((file) => readFileSync(file, 'utf8').replace(/\r\n/g, '\n'))].join('\n')
   assert.match(
     cmake,
     /foreach\(_GEA_EMBEDDED_APP_NATIVE_SOURCE_REL IN LISTS GEA_EMBEDDED_APP_NATIVE_SOURCE_RELS\)/,

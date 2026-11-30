@@ -46,6 +46,13 @@ const manifestExport = frameworkCmake.match(/set\(_GEA_FW_ENV[\s\S]*?\)\n/)?.[0]
 assert.ok(manifestExport, 'gea_framework.cmake should pass the package roots to the manifest')
 assert.match(frameworkCmake, /gea_sources\.mjs/, 'the framework manifest is gea_sources.mjs')
 assert.doesNotMatch(manifestExport, /\$ENV\{GEA_(HOST|ENGINE|ELEMENTS|GEAOS_PACKAGE)_DIR\}/, 'the manifest must see real package paths, not the env spelling')
-for (const name of ['GEA_HOST', 'GEA_ENGINE', 'GEA_ELEMENTS', 'GEA_GEAOS_PACKAGE']) {
+for (const name of ['GEA_HOST', 'GEA_ENGINE', 'GEA_ELEMENTS']) {
   assert.match(manifestExport, new RegExp(`\\$\\{${name}\\}`), `the manifest should receive \${${name}} (a REALPATH)`)
 }
+// GeaOS is its own build: only a GeaOS (Home) build hands the manifest the
+// geaos package, and only it compiles the GeaOS sources and defines GEA_GEAOS.
+assert.doesNotMatch(manifestExport, /GEA_GEAOS_PACKAGE/, 'a single-app build must not need @geastack/geaos')
+assert.match(frameworkCmake, /if\(GEA_EMBEDDED_GEAOS_BUILD\)\n\s*list\(APPEND _GEA_FW_ENV "GEA_GEAOS_PACKAGE_DIR=\$\{GEA_GEAOS_PACKAGE\}"\)/,
+  'the geaos package reaches the manifest only in a GeaOS build')
+assert.match(frameworkCmake, /if\(GEA_EMBEDDED_GEAOS_BUILD\)\n\s*idf_build_set_property\(COMPILE_DEFINITIONS "GEA_GEAOS=1" APPEND\)/,
+  'GEA_GEAOS is defined only for a GeaOS build')
