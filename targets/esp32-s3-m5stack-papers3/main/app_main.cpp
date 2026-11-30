@@ -1,6 +1,8 @@
 #include "gea_embedded_app_config.h"
 
+#if GEA_GEAOS
 #include "apps/app_manager.h"
+#endif
 #include "board.h"
 #include "buttons.h"
 #include "connectivity/ble_hid.h"
@@ -46,7 +48,9 @@ constexpr int kRuntimeTaskStackBytes = GEA_EMBEDDED_RUNTIME_TASK_STACK_BYTES;
 
 	// These explicit references keep registration-only translation units alive
 	// when the component archive is linked with --gc-sections.
+#if GEA_GEAOS  // only GeaOS (Home) has an app host to register
 	(void)gea::platform::esp32::apps::launcherPlatform();
+#endif
 #ifndef GEA_EMBEDDED_WIFI_DISABLED
 	gea::targets::esp32::wifi::registerDriver();
 #endif
@@ -74,8 +78,13 @@ void runtimeTask(void *)
 
 }  // namespace
 
+// The app's stylesheet registration (--cpp-prelude-symbol). Weak: a
+// canvas-only build emits none.
+void gea_plugin_cpp_register_prelude() __attribute__((weak));
+
 extern "C" void app_main(void)
 {
+	if (gea_plugin_cpp_register_prelude) gea_plugin_cpp_register_prelude();
 	// Keep the ROM-startup bootstrap stack small, then allocate the real Gea
 	// runtime stack from the large contiguous internal block that ESP-IDF frees
 	// after startup. Returning deletes the bootstrap task and reclaims its stack.

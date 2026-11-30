@@ -75,7 +75,9 @@ preserved for the magnetic classifier; saturated values are not field strength.
 The driver uses the pinned BSD-3-Clause `espressif/bmm150` 1.1.0 component and
 never owns or removes the shared bus. Call it from a sensor task, not audio I/O.
 
-Not yet wired: the BQ27220 fuel gauge (the board reports no battery reading).
+The BQ27220 fuel gauge (0x55) reports charge and external power through
+Espressif's `bq27220` driver, loaded with the BSP's profile for the board's cell
+(`main/battery.cpp`).
 
 ## Camera module
 

@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <new>
 #include <utility>
@@ -67,22 +68,59 @@ constexpr int kMaxPixels = kNativeWidth * kNativeHeight;
 constexpr int kFlushRowsDefault = 64;
 // ST7796 SPI panel (Waveshare ESP32-P4-WIFI6-Touch-LCD-3.5): 320x480, SPI mode 3,
 // 8-bit command/parameter, 80 MHz pixel clock, BGR element order, color-inverted,
-// X-mirrored. Flushed via esp_lcd_panel_draw_bitmap. The panel latches RGB565
-// MSB-first, so each band is byte-swapped into an internal-RAM staging buffer
-// before the SPI DMA (the PSRAM framebuffer stays native little-endian RGB565,
-// which keeps the camera's PPA direct-present path correct).
+// X-mirrored. The board wires ONE data line to the panel (schematic: SDA, SCL,
+// SDO, CS, RS, RST), so the bus moves 10 MB/s and a full 16-bit frame costs
+// 31 ms on the wire. What keeps that ceiling as far away as it goes:
+//  - pixels go out as RGB444 (COLMOD 0x03, 1.5 bytes a pixel: 23 ms a frame),
+//    packed from the PSRAM framebuffer's native little-endian RGB565;
+//  - a portrait flush converts into one of two PSRAM wire frames, queues it as
+//    PSRAM-direct DMA and returns: the app renders the next frame while the
+//    panel receives this one (the next window command waits for the wire);
+//  - inside the app frame (gea_display_frame_collect) every flush is only
+//    collected, and the trailing flush sends the union once, merged;
+//  - a vertical scroll moves the panel's own start line (VSCRSADD over the whole
+//    480-line frame memory) instead of resending the scrolled rows.
+// Landscape and the camera's panel-native rects stream bands from two
+// internal-RAM staging buffers instead, the next converted while the DMA sends
+// the last. A window with an odd pixel count (a camera rect of odd width) goes
+// out as RGB565 under a temporary COLMOD 0x05.
+// Hardware vertical scroll (VSCRSADD): on, verified on the glass, except that
+// one line at the bottom of the screen can show a wrong row while scrolling
+// (open; cause not yet found).
+// Queued PSRAM wire frames (DMA straight from PSRAM): on, verified on the
+// glass at 16-bit. 12-bit RGB444 (COLMOD 0x03) freezes this panel on its last
+// image, so the wire stays 16-bit.
+#ifndef GEA_P4_35_QUEUED_WIRE
+#define GEA_P4_35_QUEUED_WIRE 1
+#endif
+#ifndef GEA_P4_35_HW_SCROLL
+#define GEA_P4_35_HW_SCROLL 1
+#endif
+#ifndef GEA_P4_35_FLUSH_LOG
+#define GEA_P4_35_FLUSH_LOG 0
+#endif
+#ifndef GEA_P4_35_PANEL_WIRE_BITS
+#define GEA_P4_35_PANEL_WIRE_BITS 16
+#endif
+constexpr int kWireBits = GEA_P4_35_PANEL_WIRE_BITS;
 constexpr int kSpiPclkHz = 80 * 1000 * 1000;
 constexpr int kPanelBitsPerPixel = 16;
-constexpr int kSpiTransQueueDepth = 8;
+constexpr int kSpiTransQueueDepth = 16;
 // Flush rotation modes: landscape logical frames are rotated into the panel's
 // portrait scan order at flush time instead of via MADCTL (which would make
 // GRAM writes perpendicular to the gate scan and shear/tear on motion).
 constexpr int kFlushRotationNone = 0;
 constexpr int kFlushRotationLandscapePrimary = 1;
 constexpr int kFlushRotationLandscapeSecondary = 2;
-// Internal-RAM bounce band for CPU-composed flushes — sized for the widest
-// band across both orientations (landscape is 480 wide).
-constexpr int kStagingBytes = kMaxLogicalWidth * kFlushRowsDefault * static_cast<int>(sizeof(std::uint16_t));
+// Two internal-RAM bounce bands for CPU-composed flushes (one converting while
+// the other is on the wire), each sized for 32 rows of the widest band across
+// both orientations (landscape is 480 wide) at 16 bits.
+constexpr int kBandRows = 32;
+constexpr std::size_t kWireFrameBytes = static_cast<std::size_t>(kNativeWidth) * kNativeHeight * sizeof(std::uint16_t);
+constexpr int kStagingBufferBytes = kMaxLogicalWidth * kBandRows * static_cast<int>(sizeof(std::uint16_t));
+// Rects a hardware scroll leaves to be resent (the rows outside the scrolled
+// box, the columns beside it), flushed with the frame's damage.
+constexpr int kMaxScrollExtraRects = 16;
 // The SPI bus itself takes up to a full panel frame in one transaction: the
 // camera NativeOverlay pushes its PPA-rendered, pre-byteswapped PSRAM buffer
 // as a single DMA (like the stock Waveshare demo's max_transfer_sz).
@@ -97,6 +135,13 @@ constexpr int kOwnedFrameBufferPixels = kMaxPixels;
 // the same bus handles them. 2 MHz is comfortably inside read timing.
 constexpr int kSpiReadClkHz = 2 * 1000 * 1000;
 constexpr std::uint8_t kSt7796CmdGetScanline = 0x45;
+constexpr int kCmdCaset = 0x2A;
+constexpr int kCmdRaset = 0x2B;
+constexpr int kCmdRamwr = 0x2C;
+constexpr int kCmdVscrdef = 0x33;
+constexpr int kCmdVscrsadd = 0x37;
+constexpr int kCmdColmod = 0x3A;
+constexpr int kCmdRamwrc = 0x3C;
 
 // Waveshare's vendor init for this glass (ported from the board's stock
 // demo BSP, esp32_p4_wifi6_touch_lcd_35.c): command-2 unlock, inversion
@@ -168,6 +213,31 @@ constexpr st7796_lcd_init_cmd_t kVendorInitCmds[] = {
 	{0xF0, kInitCmd2Lock1, sizeof(kInitCmd2Lock1), 0},
 	{0xF0, kInitCmd2Lock2, sizeof(kInitCmd2Lock2), 120},
 };
+
+// Native little-endian RGB565 -> the panel's MSB-first RGB565. In place is fine
+// (each pixel is read before it is written).
+std::uint8_t *packRgb565(const std::uint16_t *src, std::size_t count, std::uint8_t *dst)
+{
+	auto *out = reinterpret_cast<std::uint16_t *>(dst);
+	for (std::size_t i = 0; i < count; ++i) out[i] = __builtin_bswap16(src[i]);
+	return dst + count * 2;
+}
+
+// Native little-endian RGB565 -> the panel's 12-bit stream: two pixels in three
+// bytes, R1G1 B1R2 G2B2, each channel its top four bits. `count` is even. In
+// place is fine: a pair's three output bytes never pass its four input bytes.
+std::uint8_t *packRgb444(const std::uint16_t *src, std::size_t count, std::uint8_t *dst)
+{
+	for (std::size_t i = 0; i + 1 < count; i += 2) {
+		const std::uint32_t a = src[i];
+		const std::uint32_t b = src[i + 1];
+		dst[0] = static_cast<std::uint8_t>(((a >> 8) & 0xF0) | ((a >> 7) & 0x0F));
+		dst[1] = static_cast<std::uint8_t>(((a << 3) & 0xF0) | (b >> 12));
+		dst[2] = static_cast<std::uint8_t>(((b >> 3) & 0xF0) | ((b >> 1) & 0x0F));
+		dst += 3;
+	}
+	return dst;
+}
 
 present::Rect clampLogicalRect(present::Rect rect, int width, int height)
 {
@@ -284,8 +354,26 @@ public:
 	void flush()
 	{
 		if (!init()) return;
+		platform_display::DisplayFlushRect extras[kMaxScrollExtraRects];
+		const int extraCount = takeScrollExtras(extras);
 		const bool fullPhysicalFlush = needsFullPhysicalFlush_;
-		if (!fullPhysicalFlush && !canvas_.dirty(nullptr, nullptr, nullptr, nullptr)) return;
+		if (collecting_ && !fullPhysicalFlush) {
+			// Inside the app frame: gather, the trailing flush sends.
+			for (int e = 0; e < extraCount; ++e) addSendRect(pending_, pendingCount_, {extras[e].x0, extras[e].y0, extras[e].x1, extras[e].y1});
+			gea::framework::graphics::CanvasDirtyRect dirty[gea::framework::graphics::Canvas::kMaxDirtyRects];
+			int count = canvas_.dirtyRects(dirty, gea::framework::graphics::Canvas::kMaxDirtyRects);
+			if (count <= 0) {
+				int x0 = 0, y0 = 0, x1 = -1, y1 = -1;
+				if (canvas_.dirty(&x0, &y0, &x1, &y1)) {
+					dirty[0] = {x0, y0, x1, y1};
+					count = 1;
+				}
+			}
+			for (int i = 0; i < count; ++i) addSendRect(pending_, pendingCount_, {dirty[i].x0, dirty[i].y0, dirty[i].x1, dirty[i].y1});
+			canvas_.resetDirty();
+			return;
+		}
+		if (!fullPhysicalFlush && extraCount == 0 && pendingCount_ == 0 && !canvas_.dirty(nullptr, nullptr, nullptr, nullptr)) return;
 		const std::int64_t started = esp_timer_get_time();
 		gea::framework::graphics::CanvasDirtyRect dirtyRects[gea::framework::graphics::Canvas::kMaxDirtyRects];
 		int dirtyCount = 0;
@@ -306,15 +394,17 @@ public:
 				dirtyCount = 1;
 			}
 		}
-		bool ok = true;
 		flushStats_.callCount++;
-		for (int i = 0; i < dirtyCount; ++i) {
-			const auto &rect = dirtyRects[i];
-			if (!flushNativeLogicalRect({rect.x0, rect.y0, rect.x1, rect.y1})) {
-				ok = false;
-				break;
-			}
-		}
+		present::Rect list[kMaxSendRects];
+		int n = 0;
+		// What the frame's flushRects calls collected, then the canvas's damage.
+		for (int i = 0; !fullPhysicalFlush && i < pendingCount_; ++i) addSendRect(list, n, pending_[i]);
+		pendingCount_ = 0;
+		for (int i = 0; i < dirtyCount; ++i) addSendRect(list, n, {dirtyRects[i].x0, dirtyRects[i].y0, dirtyRects[i].x1, dirtyRects[i].y1});
+		// What a hardware scroll left to resend (merged away when a dirty rect
+		// already covers it).
+		for (int e = 0; !fullPhysicalFlush && e < extraCount; ++e) addSendRect(list, n, {extras[e].x0, extras[e].y0, extras[e].x1, extras[e].y1});
+		const bool ok = sendRects(list, n);
 		flushStats_.totalUs += esp_timer_get_time() - started;
 		if (ok) {
 			canvas_.resetDirty();
@@ -326,6 +416,8 @@ public:
 	{
 		if (!rects || count <= 0) return;
 		if (!init()) return;
+		platform_display::DisplayFlushRect extras[kMaxScrollExtraRects];
+		const int extraCount = takeScrollExtras(extras);
 		if (needsFullPhysicalFlush_) {
 			const std::int64_t started = esp_timer_get_time();
 			flushStats_.callCount++;
@@ -338,18 +430,119 @@ public:
 			}
 			return;
 		}
+		// Inside the app frame these are only collected: one frame can flush the
+		// same area several times (a full slide frame, then rows repainted on
+		// top of it), and the trailing flush() sends the union once, merged.
+		for (int i = 0; i < count; ++i) addSendRect(pending_, pendingCount_, {rects[i].x0, rects[i].y0, rects[i].x1, rects[i].y1});
+		for (int e = 0; e < extraCount; ++e) addSendRect(pending_, pendingCount_, {extras[e].x0, extras[e].y0, extras[e].x1, extras[e].y1});
+		canvas_.resetDirty();
+		if (!collecting_) sendPending();
+	}
+
+	void setCollecting(bool collect) { collecting_ = collect; }
+
+	// Send what flushRects collected now (before a hardware scroll moves the
+	// panel's start line under it).
+	void sendPending()
+	{
+		if (pendingCount_ == 0 || !init()) return;
 		const std::int64_t started = esp_timer_get_time();
-		bool ok = true;
 		flushStats_.callCount++;
-		for (int i = 0; i < count; ++i) {
-			const auto &rect = rects[i];
-			if (!flushNativeLogicalRect({rect.x0, rect.y0, rect.x1, rect.y1})) {
-				ok = false;
-				break;
+		present::Rect list[kMaxSendRects];
+		int n = 0;
+		for (int i = 0; i < pendingCount_; ++i) addSendRect(list, n, pending_[i]);
+		pendingCount_ = 0;
+		sendRects(list, n);
+		flushStats_.totalUs += esp_timer_get_time() - started;
+	}
+
+	// Every rect costs a window and, after the first, a wait for the previous
+	// one to leave the wire; overlapping rects send their overlap twice. Merge
+	// any pair whose bounding box costs little more than the two apart.
+	static constexpr int kMaxSendRects = gea::framework::graphics::Canvas::kMaxDirtyRects + kMaxScrollExtraRects;
+	static constexpr int kMergeSlackPixels = 4096;
+	static int rectArea(const present::Rect &r) { return (r.x1 - r.x0 + 1) * (r.y1 - r.y0 + 1); }
+	static void addSendRect(present::Rect *list, int &n, const present::Rect &r)
+	{
+		if (r.x1 < r.x0 || r.y1 < r.y0) return;
+		if (n < kMaxSendRects) {
+			list[n++] = r;
+			return;
+		}
+		auto &last = list[n - 1];
+		last = {std::min(last.x0, r.x0), std::min(last.y0, r.y0), std::max(last.x1, r.x1), std::max(last.y1, r.y1)};
+	}
+	bool sendRects(present::Rect *list, int n)
+	{
+		for (bool merged = true; merged && n > 1;) {
+			merged = false;
+			for (int i = 0; i < n && !merged; ++i) {
+				for (int j = i + 1; j < n; ++j) {
+					const present::Rect u{std::min(list[i].x0, list[j].x0), std::min(list[i].y0, list[j].y0),
+					                      std::max(list[i].x1, list[j].x1), std::max(list[i].y1, list[j].y1)};
+					if (rectArea(u) <= rectArea(list[i]) + rectArea(list[j]) + kMergeSlackPixels) {
+						list[i] = u;
+						list[j] = list[--n];
+						merged = true;
+						break;
+					}
+				}
 			}
 		}
-		flushStats_.totalUs += esp_timer_get_time() - started;
-		if (ok) canvas_.resetDirty();
+		for (int i = 0; i < n; ++i)
+			if (!flushNativeLogicalRect(list[i])) return false;
+		return true;
+	}
+
+	// Display::scrollRect has already moved the box's pixels in the framebuffer
+	// (Canvas::scrollRect). A whole-height vertical move on the portrait panel
+	// then moves the panel's own start line too, so the box's rows need no
+	// resend -- only the rows the shift moved that should have stayed (above and
+	// below the box, beside it), which go out with the frame's damage, and the
+	// strip the caller repaints. Anything else (sideways, landscape, a box so
+	// small that resending the rest costs more) resends the box itself. Either
+	// way the frame's damage flush carries all of it, which is why this display
+	// reports its scrollRect as self-flushing.
+	void noteScroll(int x, int y, int w, int h, int dx, int dy)
+	{
+		if (!initialized_) return;
+		const int width = logicalWidth();
+		const int height = logicalHeight();
+		const int x0 = std::max(0, x);
+		const int y0 = std::max(0, y);
+		const int x1 = std::min(width - 1, x + w - 1);
+		const int y1 = std::min(height - 1, y + h - 1);
+		if (x0 > x1 || y0 > y1 || (dx == 0 && dy == 0)) return;
+		const int boxW = x1 - x0 + 1;
+		const int boxH = y1 - y0 + 1;
+		take();
+		const int resendIfHardware = width * (height - boxH) + boxH * (width - boxW);
+		if (!GEA_P4_35_HW_SCROLL || !portraitPrimary_ || dx != 0 || std::abs(dy) >= boxH || resendIfHardware >= boxW * boxH) {
+			addScrollExtraLocked(x0, y0, x1, y1);
+			give();
+			return;
+		}
+		vsp_ = ((vsp_ - dy) % kNativeHeight + kNativeHeight) % kNativeHeight;
+		if (y0 > 0) addScrollExtraLocked(0, 0, width - 1, y0 - 1);
+		if (y1 < height - 1) addScrollExtraLocked(0, y1 + 1, width - 1, height - 1);
+		if (x0 > 0) addScrollExtraLocked(0, y0, x0 - 1, y1);
+		if (x1 < width - 1) addScrollExtraLocked(x1 + 1, y0, width - 1, y1);
+		give();
+	}
+
+	// Tree teardown (an app switch): put the start line back so the next app's
+	// first frame lands in an unscrolled frame memory, resending everything.
+	void resetScroll()
+	{
+		if (!initialized_) return;
+		take();
+		extraCount_ = 0;
+		extrasOverflow_ = false;
+		if (vsp_ != 0) {
+			vsp_ = 0;
+			needsFullPhysicalFlush_ = true;
+		}
+		give();
 	}
 
 	bool streamRect(int x, int y, int w, int h, platform_display::DisplayStreamRasterFn raster, void *user)
@@ -654,7 +847,38 @@ public:
 	int brightness() const { return brightness_; }
 
 	platform_display::DisplayFlushPerfStats flushStats() const { return flushStats_; }
-	void flushStatsReset() { flushStats_ = {}; }
+	void flushStatsReset()
+	{
+#if GEA_P4_35_FLUSH_LOG
+		// One line a second while the panel is being written: where the wire
+		// time goes (convert, queueing, waiting for the last band).
+		auto &w = flushWindow_;
+		w.totalUs += flushStats_.totalUs;
+		w.byteSwapUs += flushStats_.byteSwapUs;
+		w.txUs += flushStats_.txUs;
+		w.completeWaitUs += flushStats_.completeWaitUs;
+		w.setWindowUs += flushStats_.setWindowUs;
+		w.pixelCount += flushStats_.pixelCount;
+		w.chunkCount += flushStats_.chunkCount;
+		if (flushStats_.callCount > 0) ++flushWindowFrames_;
+		const std::int64_t now = esp_timer_get_time();
+		if (now - flushWindowStartUs_ >= 1000000) {
+			if (flushWindowFrames_ > 0) {
+				ESP_LOGI(kTag, "flush/s: frames=%d px=%d bands=%d total=%lldus convert=%lldus tx=%lldus wait=%lldus win=%lldus vsp=%d bits=%d wire=%uB/%lldus",
+				         flushWindowFrames_, w.pixelCount, w.chunkCount, static_cast<long long>(w.totalUs),
+				         static_cast<long long>(w.byteSwapUs), static_cast<long long>(w.txUs),
+				         static_cast<long long>(w.completeWaitUs), static_cast<long long>(w.setWindowUs), vsp_, colmodBits_,
+				         static_cast<unsigned>(wireWinBytes_), static_cast<long long>(wireWinUs_));
+			}
+			flushWindow_ = {};
+			flushWindowFrames_ = 0;
+			wireWinBytes_ = 0;
+			wireWinUs_ = 0;
+			flushWindowStartUs_ = now;
+		}
+#endif
+		flushStats_ = {};
+	}
 
 	const char *flushStageName() const { return "idle"; }
 	int flushStageChunk() const { return 0; }
@@ -796,6 +1020,7 @@ private:
 	{
 		auto *self = static_cast<DisplayBackend *>(userCtx);
 		BaseType_t woken = pdFALSE;
+		if (self) self->lastDoneUs_ = esp_timer_get_time();
 		if (self && self->flushDoneSem_) xSemaphoreGiveFromISR(self->flushDoneSem_, &woken);
 		return woken == pdTRUE;
 	}
@@ -842,6 +1067,14 @@ private:
 		}
 		esp_lcd_panel_swap_xy(panel_, swapXy);
 		esp_lcd_panel_mirror(panel_, mirrorX, mirrorY);
+		// The scroll start line moves the panel's gate-order lines, which are
+		// logical rows top-down only in portrait-primary; anywhere else it stays 0.
+		portraitPrimary_ = flushRotation_ == kFlushRotationNone && !swapXy && !mirrorY;
+		if (!portraitPrimary_ && vsp_ != 0) {
+			vsp_ = 0;
+			extraCount_ = 0;
+			needsFullPhysicalFlush_ = true;
+		}
 	}
 
 	bool initPanel()
@@ -849,20 +1082,34 @@ private:
 		if (panel_) return true;
 		if (!initBacklight()) return false;
 
-		flushDoneSem_ = xSemaphoreCreateBinary();
+		// Counting: a pipelined flush has two bands in flight, and each one's
+		// completion is collected (see sendBandLocked).
+		flushDoneSem_ = xSemaphoreCreateCounting(32, 0);
 		if (!flushDoneSem_) {
 			ESP_LOGE(kTag, "failed to allocate flush-done semaphore");
 			return false;
 		}
 
-		// One internal-RAM staging band. Each flush copies a full-width band of the
-		// PSRAM framebuffer here, byte-swapped to the panel's MSB-first RGB565, then
-		// DMAs it over SPI. Internal RAM keeps the SPI GDMA on the fast path.
-		stagingPixels_ = static_cast<std::uint16_t *>(
-			heap_caps_malloc(static_cast<std::size_t>(kStagingBytes), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
-		if (!stagingPixels_) {
-			ESP_LOGE(kTag, "display staging band alloc (%d bytes) failed", kStagingBytes);
-			return false;
+		// Two internal-RAM staging bands for the landscape and camera paths: one
+		// is converted (RGB444 or MSB-first RGB565) while the SPI DMA sends the
+		// other.
+		for (auto *&staging : staging_) {
+			staging = static_cast<std::uint8_t *>(heap_caps_malloc(
+				static_cast<std::size_t>(kStagingBufferBytes), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+			if (!staging) {
+				ESP_LOGE(kTag, "display staging band alloc (%d bytes) failed", kStagingBufferBytes);
+				return false;
+			}
+		}
+
+		// Two whole-frame wire buffers in PSRAM, sent by DMA straight from
+		// PSRAM (psram_dma_direct below), so a flush can queue a frame and return.
+		for (auto *&wire : wire_) {
+			wire = static_cast<std::uint8_t *>(heap_caps_aligned_alloc(128, kWireFrameBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+			if (!wire) {
+				ESP_LOGE(kTag, "display wire frame alloc (%d bytes) failed", static_cast<int>(kWireFrameBytes));
+				return false;
+			}
 		}
 
 		spi_bus_config_t busConfig = {};
@@ -888,6 +1135,7 @@ private:
 		ioConfig.lcd_cmd_bits = 8;
 		ioConfig.lcd_param_bits = 8;
 		ioConfig.on_color_trans_done = &DisplayBackend::onColorTransDone;
+		ioConfig.flags.psram_dma_direct = 1;
 		ioConfig.user_ctx = this;
 		err = esp_lcd_new_panel_io_spi(
 			static_cast<esp_lcd_spi_bus_handle_t>(gea::platform::board::display.spiHost), &ioConfig, &io_);
@@ -948,13 +1196,29 @@ private:
 			ESP_LOGE(kTag, "panel on failed: %s", esp_err_to_name(err));
 			return false;
 		}
+		// Vertical scroll area = the whole frame memory (no fixed top or bottom
+		// band), start line 0: noteScroll() moves the start line, every write maps
+		// its rows through it (gramRow).
+		{
+			const std::uint8_t vscrdef[] = {0x00, 0x00, static_cast<std::uint8_t>(kNativeHeight >> 8),
+			                                static_cast<std::uint8_t>(kNativeHeight & 0xFF), 0x00, 0x00};
+			const std::uint8_t vscrsadd[] = {0x00, 0x00};
+			esp_lcd_panel_io_tx_param(io_, kCmdVscrdef, vscrdef, sizeof(vscrdef));
+			esp_lcd_panel_io_tx_param(io_, kCmdVscrsadd, vscrsadd, sizeof(vscrsadd));
+			vsp_ = 0;
+			appliedVsp_ = 0;
+		}
+		// esp_lcd_st7796 set COLMOD for 16 bits; the first write switches to the
+		// wire format it needs (applyPanelStateLocked).
+		colmodBits_ = 16;
 		// Learn the panel's scan period for tear-synced camera pushes.
 		measureScanTiming();
 		ESP_LOGI(kTag,
-		         "ST7796 SPI panel ready %dx%d host=%d pclk=%dMHz mode=3 cs=%d dc=%d rst=%d bl=%d",
+		         "ST7796 SPI panel ready %dx%d host=%d pclk=%dMHz mode=3 wire=%dbpp cs=%d dc=%d rst=%d bl=%d",
 		         kNativeWidth, kNativeHeight,
 		         static_cast<int>(gea::platform::board::display.spiHost),
 		         kSpiPclkHz / 1000000,
+		         kWireBits,
 		         static_cast<int>(gea::platform::board::display.cs),
 		         static_cast<int>(gea::platform::board::display.dc),
 		         static_cast<int>(gea::platform::board::display.reset),
@@ -970,60 +1234,249 @@ private:
 
 		take();
 		bindCanvasLocked();
-		if (!panel_ || !frameBuffer_ || !stagingPixels_) {
+		if (!panel_ || !frameBuffer_ || !staging_[0] || !staging_[1] || (GEA_P4_35_QUEUED_WIRE && (!wire_[0] || !wire_[1]))) {
 			give();
 			return false;
 		}
-
-		// The logical frame maps 1:1 to the panel (the panel MADCTL is rotated to the
-		// current orientation), so flush full-width bands: that keeps each band's
-		// framebuffer rows contiguous (logicalStride_ == logicalWidth()) and lets one
-		// packed staging buffer feed the SPI DMA. Each band is byte-swapped to the
-		// panel's MSB-first RGB565.
-		const int width = logicalWidth();
-		const int y0 = std::max(0, logicalRect.y0);
-		const int y1 = std::min(logicalHeight() - 1, logicalRect.y1);
-		const int maxRows = std::max(1, std::min(flushRows_, kFlushRowsDefault));
-
-		bool ok = true;
-		for (int row = y0; row <= y1 && ok; row += maxRows) {
-			int rows = maxRows;
-			if (row + rows > y1 + 1) rows = y1 - row + 1;
-			const std::size_t bandPixels = static_cast<std::size_t>(width) * rows;
-
-			const std::int64_t swapStartUs = esp_timer_get_time();
-			const std::uint16_t *src = frameBuffer_ + static_cast<std::size_t>(row) * logicalStride_;
-			for (std::size_t i = 0; i < bandPixels; ++i) stagingPixels_[i] = __builtin_bswap16(src[i]);
-			// Write the band back to PSRAM so physical memory matches what is being
-			// pushed. CPU-drawn UI pixels otherwise live only in the write-back cache —
-			// and the camera's NativeOverlay presentDirect() INVALIDATES (M2C) its
-			// full-width framebuffer rows every frame, discarding those dirty lines.
-			// The camera's own full-width band flush then re-pushes the panel columns
-			// from stale PSRAM, visibly reverting any small UI update (status text,
-			// button labels) ~one camera frame after it appeared. Camera-column lines
-			// are clean here (the PPA writes PSRAM directly), so this writeback only
-			// persists UI-drawn pixels — it cannot clobber a live camera frame.
-			// (Range is cache-line aligned: stride*2 = 960 B per row off a 128-aligned
-			// base, so no UNALIGNED flag is needed.)
-			esp_cache_msync(const_cast<std::uint16_t *>(src), bandPixels * sizeof(std::uint16_t),
-			                ESP_CACHE_MSYNC_FLAG_DIR_C2M);
-			flushStats_.byteSwapUs += esp_timer_get_time() - swapStartUs;
-
-			const std::int64_t txStartUs = esp_timer_get_time();
-			const esp_err_t err = esp_lcd_panel_draw_bitmap(panel_, 0, row, width, row + rows, stagingPixels_);
-			if (err != ESP_OK) {
-				ESP_LOGE(kTag, "draw_bitmap failed: %s", esp_err_to_name(err));
-				ok = false;
-				break;
-			}
-			// Block until the SPI DMA completes so the single staging band can be reused.
-			if (flushDoneSem_) xSemaphoreTake(flushDoneSem_, portMAX_DELAY);
-			flushStats_.txUs += esp_timer_get_time() - txStartUs;
-			flushStats_.chunkCount++;
-			flushStats_.pixelCount += static_cast<int>(bandPixels);
-		}
+		// The logical frame maps 1:1 onto the panel's columns (MADCTL carries the
+		// portrait orientations); rows go through the hardware-scroll start line.
+		// Even column bounds keep every 12-bit row a whole number of bytes.
+		const int x0 = logicalRect.x0 & ~1;
+		const int x1 = std::min(logicalWidth() - 1, logicalRect.x1 | 1);
+		const bool ok = streamFrameRowsLocked(x0, x1, logicalRect.y0, logicalRect.y1);
 		give();
 		return ok;
+	}
+
+	// The frame-memory line a logical (portrait) row is shown from: the panel
+	// shows line (row + start line) mod 480 at screen row `row`.
+	int gramRow(int row) const { return vsp_ == 0 ? row : (row + vsp_) % kNativeHeight; }
+
+	// RGB444 needs whole bytes, so an odd pixel count per row goes out as RGB565.
+	static int wireBitsFor(int width) { return kWireBits == 12 && (width % 2) == 0 ? 12 : 16; }
+
+	static std::size_t wireBytes(std::size_t pixels, int bits) { return bits == 12 ? pixels * 3 / 2 : pixels * 2; }
+
+	// The scroll start line and pixel format the next write needs. Commands
+	// wait for queued colour data, so this only ever runs between windows.
+	bool applyPanelStateLocked(int bits)
+	{
+		if (appliedVsp_ != vsp_) {
+			const std::uint8_t vscrsadd[] = {static_cast<std::uint8_t>(vsp_ >> 8), static_cast<std::uint8_t>(vsp_ & 0xFF)};
+			if (esp_lcd_panel_io_tx_param(io_, kCmdVscrsadd, vscrsadd, sizeof(vscrsadd)) != ESP_OK) return false;
+			appliedVsp_ = vsp_;
+		}
+		if (colmodBits_ != bits) {
+			const std::uint8_t colmod[] = {static_cast<std::uint8_t>(bits == 12 ? 0x03 : 0x05)};
+			if (esp_lcd_panel_io_tx_param(io_, kCmdColmod, colmod, sizeof(colmod)) != ESP_OK) return false;
+			colmodBits_ = bits;
+		}
+		return true;
+	}
+
+	bool setWindowLocked(int x0, int x1, int y0, int y1)
+	{
+		const std::int64_t startUs = esp_timer_get_time();
+		const std::uint8_t caset[] = {static_cast<std::uint8_t>(x0 >> 8), static_cast<std::uint8_t>(x0 & 0xFF),
+		                              static_cast<std::uint8_t>(x1 >> 8), static_cast<std::uint8_t>(x1 & 0xFF)};
+		const std::uint8_t raset[] = {static_cast<std::uint8_t>(y0 >> 8), static_cast<std::uint8_t>(y0 & 0xFF),
+		                              static_cast<std::uint8_t>(y1 >> 8), static_cast<std::uint8_t>(y1 & 0xFF)};
+		const bool ok = esp_lcd_panel_io_tx_param(io_, kCmdCaset, caset, sizeof(caset)) == ESP_OK &&
+		                esp_lcd_panel_io_tx_param(io_, kCmdRaset, raset, sizeof(raset)) == ESP_OK;
+		flushStats_.setWindowUs += esp_timer_get_time() - startUs;
+		if (!ok) ESP_LOGE(kTag, "set window failed");
+		return ok;
+	}
+
+	// Queues one band: RAMWR opens the window, RAMWRC continues it. tx_color
+	// drains the band before it ahead of this one's command, so when it returns
+	// that band is on the panel: its completion is collected now and its buffer
+	// is free for the band after this one.
+	bool sendBandLocked(const std::uint8_t *data, std::size_t bytes, bool first, int &pending)
+	{
+		const std::int64_t txStartUs = esp_timer_get_time();
+		const esp_err_t err = esp_lcd_panel_io_tx_color(io_, first ? kCmdRamwr : kCmdRamwrc, data, bytes);
+		if (err != ESP_OK) {
+			ESP_LOGE(kTag, "panel write failed: %s", esp_err_to_name(err));
+			return false;
+		}
+		if (pending > 0) {
+			xSemaphoreTake(flushDoneSem_, portMAX_DELAY);
+			--pending;
+		}
+		++pending;
+		flushStats_.txUs += esp_timer_get_time() - txStartUs;
+		return true;
+	}
+
+	void finishBandsLocked(int &pending)
+	{
+		const std::int64_t startUs = esp_timer_get_time();
+		while (pending > 0) {
+			xSemaphoreTake(flushDoneSem_, portMAX_DELAY);
+			--pending;
+		}
+		flushStats_.completeWaitUs += esp_timer_get_time() - startUs;
+	}
+
+	// Frame rows [y0, y1] x columns [x0, x1] to the panel. Rows map through the
+	// scroll start line and split where the frame memory wraps; each run is one
+	// window sent as bands, converted into one staging buffer while the other
+	// is on the wire.
+	// Convert the rect's rows into a PSRAM wire frame and queue them, then
+	// return without waiting: the panel receives this frame while the app
+	// renders the next one. Two wire frames alternate; any panel command
+	// (the next window) first waits for every queued transfer, so a wire frame
+	// is free again once a later flush has issued its window.
+	bool streamFrameRowsLocked(int x0, int x1, int y0, int y1)
+	{
+		if (!GEA_P4_35_QUEUED_WIRE) return streamFrameRowsBandsLocked(x0, x1, y0, y1);
+		const int width = x1 - x0 + 1;
+		const int bits = wireBitsFor(width);
+		bool ok = true;
+		for (int row = y0; row <= y1 && ok;) {
+			const int gram = gramRow(row);
+			const int runEnd = std::min(y1, row + (kNativeHeight - gram) - 1);
+			const int rows = runEnd - row + 1;
+			// Write the rows back to PSRAM so physical memory matches what is
+			// pushed: CPU-drawn UI pixels otherwise live only in the write-back
+			// cache, and the camera's NativeOverlay presentDirect() INVALIDATES
+			// its framebuffer rows every frame, discarding those dirty lines (a
+			// small UI update would revert ~one camera frame after it appeared).
+			esp_cache_msync(frameBuffer_ + static_cast<std::size_t>(row) * logicalStride_,
+			                static_cast<std::size_t>(rows) * logicalStride_ * sizeof(std::uint16_t),
+			                ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+
+			const std::size_t bytes = wireBytes(width * rows, bits);
+			std::uint8_t *const out = wireSpaceLocked(bytes);
+			const std::int64_t convertStartUs = esp_timer_get_time();
+			std::uint8_t *end = out;
+			for (int r = 0; r < rows; ++r) {
+				const std::uint16_t *src = frameBuffer_ + static_cast<std::size_t>(row + r) * logicalStride_ + x0;
+				end = bits == 12 ? packRgb444(src, width, end) : packRgb565(src, width, end);
+			}
+			flushStats_.byteSwapUs += esp_timer_get_time() - convertStartUs;
+
+			ok = applyPanelStateLocked(bits) && setWindowLocked(x0, x1, gram, gram + rows - 1);
+#if GEA_P4_35_FLUSH_LOG
+			if (queuedBytes_ > 0 && lastDoneUs_ > queuedUs_) {
+				wireWinUs_ += lastDoneUs_ - queuedUs_;
+				wireWinBytes_ += queuedBytes_;
+				queuedBytes_ = 0;
+			}
+#endif
+			reclaimAsyncLocked(false);
+			if (ok) {
+				const std::int64_t txStartUs = esp_timer_get_time();
+				const esp_err_t err = esp_lcd_panel_io_tx_color(io_, kCmdRamwr, out, static_cast<std::size_t>(end - out));
+				flushStats_.txUs += esp_timer_get_time() - txStartUs;
+				if (err != ESP_OK) {
+					ESP_LOGE(kTag, "panel write failed: %s", esp_err_to_name(err));
+					ok = false;
+				} else {
+					++asyncUnclaimed_;
+					queuedUs_ = txStartUs;
+					queuedBytes_ = static_cast<std::size_t>(end - out);
+				}
+			}
+			flushStats_.chunkCount++;
+			flushStats_.pixelCount += width * rows;
+			row = runEnd + 1;
+		}
+		return ok;
+	}
+
+	// The same rows streamed synchronously through the two internal-RAM staging
+	// bands: the next band converted while the DMA sends the last.
+	bool streamFrameRowsBandsLocked(int x0, int x1, int y0, int y1)
+	{
+		reclaimAsyncLocked(true);
+		const int width = x1 - x0 + 1;
+		const int bits = wireBitsFor(width);
+		if (!applyPanelStateLocked(bits)) return false;
+		const int bandRows = std::max(1, std::min(kBandRows, kStagingBufferBytes / (width * 2)));
+		bool ok = true;
+		int pending = 0;
+		int buffer = 0;
+		for (int row = y0; row <= y1 && ok;) {
+			const int gram = gramRow(row);
+			const int runEnd = std::min(y1, row + (kNativeHeight - gram) - 1);
+			esp_cache_msync(frameBuffer_ + static_cast<std::size_t>(row) * logicalStride_,
+			                static_cast<std::size_t>(runEnd - row + 1) * logicalStride_ * sizeof(std::uint16_t),
+			                ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+			ok = setWindowLocked(x0, x1, gram, gram + (runEnd - row));
+			bool first = true;
+			for (int band = row; band <= runEnd && ok; band += bandRows) {
+				const int rows = std::min(bandRows, runEnd - band + 1);
+				std::uint8_t *const out = staging_[buffer];
+				std::uint8_t *end = out;
+				for (int r = 0; r < rows; ++r) {
+					const std::uint16_t *src = frameBuffer_ + static_cast<std::size_t>(band + r) * logicalStride_ + x0;
+					end = bits == 12 ? packRgb444(src, width, end) : packRgb565(src, width, end);
+				}
+				ok = sendBandLocked(out, static_cast<std::size_t>(end - out), first, pending);
+				first = false;
+				buffer ^= 1;
+				flushStats_.chunkCount++;
+				flushStats_.pixelCount += width * rows;
+			}
+			row = runEnd + 1;
+		}
+		finishBandsLocked(pending);
+		return ok;
+	}
+
+	// Room for `bytes` in the current wire frame, else the other one (whose
+	// last transfer finished when this frame's first window was sent).
+	std::uint8_t *wireSpaceLocked(std::size_t bytes)
+	{
+		bytes = (bytes + 127) & ~static_cast<std::size_t>(127);
+		if (wireOffset_ + bytes > kWireFrameBytes) {
+			if (wireFrameUsed_) {
+				wireCurrent_ ^= 1;
+				wireOffset_ = 0;
+				wireFrameUsed_ = false;
+			}
+		}
+		std::uint8_t *out = wire_[wireCurrent_] + wireOffset_;
+		wireOffset_ += bytes;
+		wireFrameUsed_ = true;
+		return out;
+	}
+
+	// Each queued wire frame posts one completion; take the ones already
+	// posted (or, with wait, all of them: before anything that needs the bus
+	// idle or counts completions itself).
+	void reclaimAsyncLocked(bool wait)
+	{
+		while (asyncUnclaimed_ > 0 && xSemaphoreTake(flushDoneSem_, wait ? portMAX_DELAY : 0) == pdTRUE) --asyncUnclaimed_;
+		if (wait) {
+			wireOffset_ = 0;
+			wireFrameUsed_ = false;
+		}
+	}
+
+	int takeScrollExtras(platform_display::DisplayFlushRect *out)
+	{
+		take();
+		const int count = extraCount_;
+		for (int i = 0; i < count; ++i) out[i] = extras_[i];
+		extraCount_ = 0;
+		if (extrasOverflow_) {
+			extrasOverflow_ = false;
+			needsFullPhysicalFlush_ = true;
+		}
+		give();
+		return count;
+	}
+
+	void addScrollExtraLocked(int x0, int y0, int x1, int y1)
+	{
+		if (extraCount_ >= kMaxScrollExtraRects) {
+			extrasOverflow_ = true;
+			return;
+		}
+		extras_[extraCount_++] = {x0, y0, x1, y1};
 	}
 
 public:
@@ -1068,22 +1521,30 @@ public:
 			give();
 			return false;
 		}
+		reclaimAsyncLocked(true);
 
 		const std::size_t pixelCount = static_cast<std::size_t>(w) * h;
+		const int bits = wireBitsFor(w);
 		const std::int64_t swapStartUs = esp_timer_get_time();
-		// 4 pixels per 64-bit op: swap the bytes within each 16-bit lane.
-		const std::uint64_t *src64 = reinterpret_cast<const std::uint64_t *>(pixels);
-		std::uint64_t *dst64 = reinterpret_cast<std::uint64_t *>(panelSwapBuf_);
-		const std::size_t quads = pixelCount / 4;
-		for (std::size_t i = 0; i < quads; ++i) {
-			const std::uint64_t v = src64[i];
-			dst64[i] = ((v & 0xFF00FF00FF00FF00ull) >> 8) | ((v & 0x00FF00FF00FF00FFull) << 8);
+		std::uint8_t *const wire = reinterpret_cast<std::uint8_t *>(panelSwapBuf_);
+		if (bits == 12) {
+			packRgb444(pixels, pixelCount, wire);
+		} else {
+			// 4 pixels per 64-bit op: swap the bytes within each 16-bit lane.
+			const std::uint64_t *src64 = reinterpret_cast<const std::uint64_t *>(pixels);
+			std::uint64_t *dst64 = reinterpret_cast<std::uint64_t *>(panelSwapBuf_);
+			const std::size_t quads = pixelCount / 4;
+			for (std::size_t i = 0; i < quads; ++i) {
+				const std::uint64_t v = src64[i];
+				dst64[i] = ((v & 0xFF00FF00FF00FF00ull) >> 8) | ((v & 0x00FF00FF00FF00FFull) << 8);
+			}
+			for (std::size_t i = quads * 4; i < pixelCount; ++i)
+				panelSwapBuf_[i] = __builtin_bswap16(pixels[i]);
 		}
-		for (std::size_t i = quads * 4; i < pixelCount; ++i)
-			panelSwapBuf_[i] = __builtin_bswap16(pixels[i]);
-		// The SPI GDMA reads physical PSRAM — write the swapped block back.
+		const std::size_t rowBytes = wireBytes(static_cast<std::size_t>(w), bits);
+		// The SPI GDMA reads physical PSRAM — write the converted block back.
 		esp_cache_msync(panelSwapBuf_,
-		                (pixelCount * sizeof(std::uint16_t) + 127) & ~static_cast<std::size_t>(127),
+		                (rowBytes * h + 127) & ~static_cast<std::size_t>(127),
 		                ESP_CACHE_MSYNC_FLAG_DIR_C2M);
 		flushStats_.byteSwapUs += esp_timer_get_time() - swapStartUs;
 
@@ -1105,15 +1566,18 @@ public:
 			return false;
 		}
 
-		const std::int64_t txStartUs = esp_timer_get_time();
-		const esp_err_t err = esp_lcd_panel_draw_bitmap(panel_, px, py, px + w, py + h, panelSwapBuf_);
-		bool ok = err == ESP_OK;
-		if (!ok) {
-			ESP_LOGE(kTag, "presentPanelRect draw_bitmap failed: %s", esp_err_to_name(err));
-		} else if (flushDoneSem_) {
-			xSemaphoreTake(flushDoneSem_, portMAX_DELAY);
+		// One window per run of frame-memory lines (two only when the scroll
+		// start line wraps inside the rect), each a single uninterrupted burst.
+		bool ok = applyPanelStateLocked(bits);
+		int pending = 0;
+		for (int row = 0; row < h && ok;) {
+			const int gram = gramRow(py + row);
+			const int runRows = std::min(h - row, kNativeHeight - gram);
+			ok = setWindowLocked(px, px + w - 1, gram, gram + runRows - 1) &&
+			     sendBandLocked(wire + rowBytes * row, rowBytes * runRows, true, pending);
+			row += runRows;
 		}
-		flushStats_.txUs += esp_timer_get_time() - txStartUs;
+		finishBandsLocked(pending);
 		flushStats_.chunkCount++;
 		flushStats_.pixelCount += static_cast<int>(pixelCount);
 		give();
@@ -1237,6 +1701,7 @@ private:
 	{
 		if (!ioRead_) return false;
 		take();
+		reclaimAsyncLocked(true);
 		const gpio_num_t cs = gea::platform::board::display.cs;
 		gpio_set_level(cs, 1);
 		esp_rom_gpio_connect_out_signal(cs, SIG_GPIO_OUT_IDX, false, false);
@@ -1334,67 +1799,79 @@ private:
 	// inner run is a contiguous <=band-height stretch of one logical row in
 	// PSRAM) and scatters into the internal-RAM staging band, where strided
 	// writes are cheap.
-	bool flushRotatedLogicalRect(const present::Rect &logicalRect)
+	bool flushRotatedLogicalRect(present::Rect logicalRect)
 	{
 		take();
 		bindCanvasLocked();
-		if (!panel_ || !frameBuffer_ || !stagingPixels_) {
+		if (!panel_ || !frameBuffer_ || !staging_[0] || !staging_[1]) {
 			give();
 			return false;
 		}
+		reclaimAsyncLocked(true);
 
 		const bool primary = flushRotation_ == kFlushRotationLandscapePrimary;
 		const int panelH = kNativeHeight;  // 480 physical scan lines
 		const int panelW = kNativeWidth;   // 320 pixels per scan line
+		// A band's width on the panel is the logical rect's height: make it even
+		// with the row beside it so the band packs into whole 12-bit bytes.
+		if (kWireBits == 12 && ((logicalRect.y1 - logicalRect.y0 + 1) & 1)) {
+			if (logicalRect.y1 + 1 < logicalHeight()) ++logicalRect.y1;
+			else if (logicalRect.y0 > 0) --logicalRect.y0;
+		}
 		const int x0 = logicalRect.x0, x1 = logicalRect.x1;
 		const int y0 = logicalRect.y0, y1 = logicalRect.y1;
 
 		// Write back the logical source region first so PSRAM stays coherent
 		// with what is pushed (same hazard as the 1:1 path: the camera's
 		// NativeOverlay invalidate would otherwise drop CPU-drawn pixels that
-		// only live in the write-back cache). Full-width rows keep the range
-		// cache-line aligned.
+		// only live in the write-back cache).
 		esp_cache_msync(frameBuffer_ + static_cast<std::size_t>(y0) * logicalStride_,
 		                static_cast<std::size_t>(y1 - y0 + 1) * logicalStride_ * sizeof(std::uint16_t),
-		                ESP_CACHE_MSYNC_FLAG_DIR_C2M);
+		                ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
 
 		const int px0 = primary ? y0 : panelW - 1 - y1;
 		const int px1 = primary ? y1 : panelW - 1 - y0;
 		const int py0 = primary ? panelH - 1 - x1 : x0;
 		const int py1 = primary ? panelH - 1 - x0 : x1;
 		const int bandW = px1 - px0 + 1;
-		const int maxRows = std::max(1, std::min(flushRows_, kFlushRowsDefault));
+		const int bits = wireBitsFor(bandW);
+		const int maxRows = std::max(1, std::min(kBandRows, kStagingBufferBytes / (bandW * 2)));
 
-		bool ok = true;
+		// Landscape never scrolls the panel (the start line stays 0), so the
+		// panel rows are frame-memory lines as they are: one window.
+		bool ok = applyPanelStateLocked(bits) && setWindowLocked(px0, px1, py0, py1);
+		int pending = 0;
+		int buffer = 0;
+		bool first = true;
 		for (int row = py0; row <= py1 && ok; row += maxRows) {
 			int rows = maxRows;
 			if (row + rows > py1 + 1) rows = py1 - row + 1;
 
 			const std::int64_t swapStartUs = esp_timer_get_time();
+			// Transpose into the staging band as native pixels, then convert in
+			// place to the wire format.
+			auto *band = reinterpret_cast<std::uint16_t *>(staging_[buffer]);
 			for (int ly = y0; ly <= y1; ++ly) {
 				const std::uint16_t *srcRow = frameBuffer_ + static_cast<std::size_t>(ly) * logicalStride_;
 				const int cx = primary ? ly - y0 : y1 - ly;  // column inside the staging band
-				std::uint16_t *dst = stagingPixels_ + cx;
+				std::uint16_t *dst = band + cx;
 				for (int r = row; r < row + rows; ++r) {
 					const int lx = primary ? panelH - 1 - r : r;
-					dst[static_cast<std::size_t>(r - row) * bandW] = __builtin_bswap16(srcRow[lx]);
+					dst[static_cast<std::size_t>(r - row) * bandW] = srcRow[lx];
 				}
 			}
+			const std::size_t bandPixels = static_cast<std::size_t>(bandW) * rows;
+			std::uint8_t *const out = staging_[buffer];
+			std::uint8_t *end = bits == 12 ? packRgb444(band, bandPixels, out) : packRgb565(band, bandPixels, out);
 			flushStats_.byteSwapUs += esp_timer_get_time() - swapStartUs;
 
-			const std::int64_t txStartUs = esp_timer_get_time();
-			const esp_err_t err =
-				esp_lcd_panel_draw_bitmap(panel_, px0, row, px1 + 1, row + rows, stagingPixels_);
-			if (err != ESP_OK) {
-				ESP_LOGE(kTag, "rotated draw_bitmap failed: %s", esp_err_to_name(err));
-				ok = false;
-				break;
-			}
-			if (flushDoneSem_) xSemaphoreTake(flushDoneSem_, portMAX_DELAY);
-			flushStats_.txUs += esp_timer_get_time() - txStartUs;
+			ok = sendBandLocked(out, static_cast<std::size_t>(end - out), first, pending);
+			first = false;
+			buffer ^= 1;
 			flushStats_.chunkCount++;
-			flushStats_.pixelCount += bandW * rows;
+			flushStats_.pixelCount += static_cast<int>(bandPixels);
 		}
+		finishBandsLocked(pending);
 		give();
 		return ok;
 	}
@@ -1443,7 +1920,19 @@ private:
 	SemaphoreHandle_t flushDoneSem_ = nullptr;
 	std::uint16_t *frameBuffer_ = nullptr;
 	std::uint16_t *ownedFrameBuffer_ = nullptr;
-	std::uint16_t *stagingPixels_ = nullptr;
+	std::uint8_t *staging_[2] = {nullptr, nullptr};
+	// Rects flushRects collected for the frame's trailing flush().
+	present::Rect pending_[gea::framework::graphics::Canvas::kMaxDirtyRects + kMaxScrollExtraRects]{};
+	int pendingCount_ = 0;
+	// Set by the frame scheduler for the app frame (gea_display_frame_collect).
+	bool collecting_ = false;
+	// Whole-frame wire buffers (PSRAM) for the queued portrait flush.
+	std::uint8_t *wire_[2] = {nullptr, nullptr};
+	int wireCurrent_ = 0;
+	std::size_t wireOffset_ = 0;
+	bool wireFrameUsed_ = false;
+	// Queued wire transfers whose completion has not been taken yet.
+	int asyncUnclaimed_ = 0;
 	std::uint16_t *panelSwapBuf_ = nullptr;  // camera present: byteswapped full block (PSRAM)
 	// Panel-push worker (presentPanelRectAsync).
 	TaskHandle_t panelPushTask_ = nullptr;
@@ -1475,9 +1964,41 @@ private:
 	present::Frame previousPresentFrame_{};
 	bool previousPresentValid_ = false;
 	bool needsFullPhysicalFlush_ = true;
+	// Hardware scroll (noteScroll): the start line writes map through, the one
+	// the panel has, and what a scroll left to resend.
+	int vsp_ = 0;
+	int appliedVsp_ = 0;
+	bool portraitPrimary_ = true;
+	platform_display::DisplayFlushRect extras_[kMaxScrollExtraRects]{};
+	int extraCount_ = 0;
+	bool extrasOverflow_ = false;
+	// The pixel format the panel's COLMOD is set to (12 or 16).
+	int colmodBits_ = 16;
+#if GEA_P4_35_FLUSH_LOG
+	platform_display::DisplayFlushPerfStats flushWindow_{};
+	int flushWindowFrames_ = 0;
+	std::int64_t flushWindowStartUs_ = 0;
+	std::size_t wireWinBytes_ = 0;
+	std::int64_t wireWinUs_ = 0;
+#endif
+	volatile std::int64_t lastDoneUs_ = 0;
+	std::int64_t queuedUs_ = 0;
+	std::size_t queuedBytes_ = 0;
 };
 
 }  // namespace gea::platform::esp32_p4_waveshare::display
+
+// The scrollRect above queues everything a scroll needs resent (the box itself,
+// or with the panel's start line moved, only what sits outside it), and the
+// frame's damage flush sends it: the engine flushes only its own damage.
+extern "C" bool gea_display_scroll_rect_self_flushing() { return true; }
+
+// The frame scheduler brackets the app frame: flushes inside it are gathered
+// and the trailing flush sends their union once (frame_scheduler.cpp).
+extern "C" void gea_display_frame_collect(bool collect)
+{
+	gea::platform::esp32_p4_waveshare::display::DisplayBackend::instance().setCollecting(collect);
+}
 
 extern "C" std::uint16_t *gea_bg_cache(int *cap_px)
 {
@@ -1677,6 +2198,17 @@ void Display::print(const char *) {}
 void Display::flush() { gea::platform::esp32_p4_waveshare::display::DisplayBackend::instance().flush(); }
 void Display::rebindCanvasToFramebuffer() { gea::platform::esp32_p4_waveshare::display::DisplayBackend::instance().rebindCanvasToFramebuffer(); }
 void Display::flushRects(const DisplayFlushRect *rects, int count, bool) { gea::platform::esp32_p4_waveshare::display::DisplayBackend::instance().flushRects(rects, count); }
+// No fused DMA path on this SPI panel: raster each rect into the framebuffer
+// and push it (streamRect), which keeps the framebuffer coherent. Installed
+// programs (gea3d's direct present) call this through the display API.
+void Display::flushRectsRasterized(const DisplayFlushRect *rects, int count, DisplayStreamRasterFn raster, void *user, bool)
+{
+	if (!rects || count <= 0 || !raster) return;
+	for (int i = 0; i < count; ++i) {
+		const DisplayFlushRect &r = rects[i];
+		gea::platform::esp32_p4_waveshare::display::DisplayBackend::instance().streamRect(r.x0, r.y0, r.x1 - r.x0 + 1, r.y1 - r.y0 + 1, raster, user);
+	}
+}
 bool Display::streamRect(int x, int y, int w, int h, DisplayStreamRasterFn raster, void *user) { return gea::platform::esp32_p4_waveshare::display::DisplayBackend::instance().streamRect(x, y, w, h, raster, user); }
 bool Display::present(const DisplayPresentCommand *commands, int command_count) { return gea::platform::esp32_p4_waveshare::display::DisplayBackend::instance().presentCommands(commands, command_count); }
 void Display::setFlushConfig(int chunk_rows, int queue_depth) { gea::platform::esp32_p4_waveshare::display::DisplayBackend::instance().setFlushConfig(chunk_rows, queue_depth); }
@@ -1704,8 +2236,15 @@ void Display::clip(int *x0, int *y0, int *x1, int *y1)
 	if (auto *c = drawingCanvas()) c->currentClip(x0, y0, x1, y1);
 }
 void Display::fillRect(int x, int y, int w, int h, std::uint16_t color) { if (auto *c = drawingCanvas()) c->fillRect(x, y, w, h, color); }
-void Display::scrollRect(int x, int y, int w, int h, int dx, int dy) { if (auto *c = drawingCanvas()) c->scrollRect(x, y, w, h, dx, dy); }
-void Display::resetScrollRegion() {}
+void Display::scrollRect(int x, int y, int w, int h, int dx, int dy)
+{
+	auto &backend = gea::platform::esp32_p4_waveshare::display::DisplayBackend::instance();
+	// The panel must show the pre-scroll frame before its start line moves.
+	backend.sendPending();
+	if (auto *c = drawingCanvas()) c->scrollRect(x, y, w, h, dx, dy);
+	backend.noteScroll(x, y, w, h, dx, dy);
+}
+void Display::resetScrollRegion() { gea::platform::esp32_p4_waveshare::display::DisplayBackend::instance().resetScroll(); }
 void Display::strokeRect(int x, int y, int w, int h, std::uint16_t color) { if (auto *c = drawingCanvas()) c->strokeRect(x, y, w, h, color); }
 void Display::fillCircle(int cx, int cy, int r, std::uint16_t color) { if (auto *c = drawingCanvas()) c->fillCircle(cx, cy, r, color); }
 void Display::strokeCircle(int cx, int cy, int r, std::uint16_t color) { if (auto *c = drawingCanvas()) c->strokeCircle(cx, cy, r, color); }

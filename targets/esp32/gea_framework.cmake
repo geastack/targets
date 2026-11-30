@@ -70,7 +70,21 @@ if(GEA_EMBEDDED_APP)
     endif()
 endif()
 
-foreach(_GEA_REQUIRED_ENV GEA_CORE_DIR GEA_COMPILER_DIR GEA_PLUGIN_DIR GEA_ENGINE_DIR GEA_HOST_DIR GEA_CHIPS_DIR GEA_ELEMENTS_DIR GEA_GEAOS_PACKAGE_DIR)
+# GeaOS is its own build. On ESP32 it is Home, the firmware that loads
+# installed .geapp programs: the CLI sets GEA_EMBEDDED_GEAPP_HOST=1 for an app
+# declaring gea.targets.esp32.geapp.host. Only that build compiles the GeaOS app
+# model, the launcher button, the OTA-slot app host and the .geapp loader, and
+# only it defines GEA_GEAOS=1. A single app has none of them and does not need
+# @geastack/geaos at all.
+set(GEA_EMBEDDED_GEAOS_BUILD NO)
+if(";${GEA_EMBEDDED_APP_DEFINES};" MATCHES ";GEA_EMBEDDED_GEAPP_HOST=1;")
+    set(GEA_EMBEDDED_GEAOS_BUILD YES)
+endif()
+set(_GEA_REQUIRED_ENVS GEA_CORE_DIR GEA_COMPILER_DIR GEA_PLUGIN_DIR GEA_ENGINE_DIR GEA_HOST_DIR GEA_CHIPS_DIR GEA_ELEMENTS_DIR)
+if(GEA_EMBEDDED_GEAOS_BUILD)
+    list(APPEND _GEA_REQUIRED_ENVS GEA_GEAOS_PACKAGE_DIR)
+endif()
+foreach(_GEA_REQUIRED_ENV IN LISTS _GEA_REQUIRED_ENVS)
     if(NOT DEFINED ENV{${_GEA_REQUIRED_ENV}} OR "$ENV{${_GEA_REQUIRED_ENV}}" STREQUAL "")
         message(FATAL_ERROR "${_GEA_REQUIRED_ENV} is unset. Run this target through the gea CLI so npm packages are resolved first.")
     endif()
@@ -82,7 +96,9 @@ get_filename_component(GEA_ENGINE "$ENV{GEA_ENGINE_DIR}" REALPATH)
 get_filename_component(GEA_HOST "$ENV{GEA_HOST_DIR}" REALPATH)
 get_filename_component(GEA_CHIPS "$ENV{GEA_CHIPS_DIR}" REALPATH)
 get_filename_component(GEA_ELEMENTS "$ENV{GEA_ELEMENTS_DIR}" REALPATH)
-get_filename_component(GEA_GEAOS_PACKAGE "$ENV{GEA_GEAOS_PACKAGE_DIR}" REALPATH)
+if(GEA_EMBEDDED_GEAOS_BUILD)
+    get_filename_component(GEA_GEAOS_PACKAGE "$ENV{GEA_GEAOS_PACKAGE_DIR}" REALPATH)
+endif()
 # gea_app_entry.cpp is an app-mode source exported by @geastack/core.
 set(GEA_APP_ENTRY_SRC "${GEA_CORE}/gea_app_entry.cpp")
 if(NOT EXISTS "${GEA_APP_ENTRY_SRC}")
@@ -103,7 +119,10 @@ endif()
 # this file, and gea_sources.sh is now a thin wrapper over the same manifest.
 set(_GEA_FW_ENV
     "GEA_CORE=${GEA_CORE}" "GEA_ENGINE_DIR=${GEA_ENGINE}" "GEA_HOST_DIR=${GEA_HOST}"
-    "GEA_ELEMENTS_DIR=${GEA_ELEMENTS}" "GEA_GEAOS_PACKAGE_DIR=${GEA_GEAOS_PACKAGE}")
+    "GEA_ELEMENTS_DIR=${GEA_ELEMENTS}")
+if(GEA_EMBEDDED_GEAOS_BUILD)
+    list(APPEND _GEA_FW_ENV "GEA_GEAOS_PACKAGE_DIR=${GEA_GEAOS_PACKAGE}")
+endif()
 set(_GEA_FW_MANIFEST "${GEA_CORE}/gea_sources.mjs")
 execute_process(COMMAND ${CMAKE_COMMAND} -E env ${_GEA_FW_ENV} node "${_GEA_FW_MANIFEST}" cxx-sources
     OUTPUT_VARIABLE _GEA_FW_CXX OUTPUT_STRIP_TRAILING_WHITESPACE RESULT_VARIABLE _GEA_FW_RC1)
@@ -113,6 +132,17 @@ execute_process(COMMAND ${CMAKE_COMMAND} -E env ${_GEA_FW_ENV} node "${_GEA_FW_M
     OUTPUT_VARIABLE _GEA_FW_INC OUTPUT_STRIP_TRAILING_WHITESPACE RESULT_VARIABLE _GEA_FW_RC3)
 if(_GEA_FW_RC1 OR _GEA_FW_RC2 OR _GEA_FW_RC3)
     message(FATAL_ERROR "gea_sources.mjs framework manifest failed (rc ${_GEA_FW_RC1}/${_GEA_FW_RC2}/${_GEA_FW_RC3})")
+endif()
+if(GEA_EMBEDDED_GEAOS_BUILD)
+    execute_process(COMMAND ${CMAKE_COMMAND} -E env ${_GEA_FW_ENV} node "${_GEA_FW_MANIFEST}" geaos-cxx-sources
+        OUTPUT_VARIABLE _GEA_GEAOS_CXX OUTPUT_STRIP_TRAILING_WHITESPACE RESULT_VARIABLE _GEA_GEAOS_RC1)
+    execute_process(COMMAND ${CMAKE_COMMAND} -E env ${_GEA_FW_ENV} node "${_GEA_FW_MANIFEST}" geaos-include-flags
+        OUTPUT_VARIABLE _GEA_GEAOS_INC OUTPUT_STRIP_TRAILING_WHITESPACE RESULT_VARIABLE _GEA_GEAOS_RC2)
+    if(_GEA_GEAOS_RC1 OR _GEA_GEAOS_RC2)
+        message(FATAL_ERROR "gea_sources.mjs GeaOS manifest failed (rc ${_GEA_GEAOS_RC1}/${_GEA_GEAOS_RC2})")
+    endif()
+    string(APPEND _GEA_FW_CXX "\n${_GEA_GEAOS_CXX}")
+    string(APPEND _GEA_FW_INC "\n${_GEA_GEAOS_INC}")
 endif()
 # -mtext-section-literals is XTENSA-ONLY (esp32, esp32-s3). The decomposed
 # framework TUs each instantiate large gea_cpp_value COMDATs whose literal pools
@@ -140,6 +170,9 @@ if(COMMAND idf_build_set_property)
     # file is a board, and the runtime only tests that the macro is defined, so it is set here for
     # the whole build: the app, main and the framework must agree on the pool layout.
     idf_build_set_property(COMPILE_DEFINITIONS "GEA_EMBEDDED_CPP_BOARD" APPEND)
+    if(GEA_EMBEDDED_GEAOS_BUILD)
+        idf_build_set_property(COMPILE_DEFINITIONS "GEA_GEAOS=1" APPEND)
+    endif()
     # App native code (Diagnostics' device info) reads the board's target id
     # from this string. Defining it here gives every board the same name the
     # CLI selected instead of "unknown" on boards that never set it.
@@ -266,6 +299,42 @@ list(APPEND GEA_FW_CXX_SOURCES
     "${GEA_EMBEDDED_ROOT}/targets/esp32/uart.cpp"
     "${GEA_EMBEDDED_ROOT}/targets/esp32/esp_now.cpp"
 )
+
+# Home: the firmware that loads installed .geapp programs (geapp/geapp_host.h).
+# The CLI sets GEA_EMBEDDED_GEAPP_HOST=1 for an app declaring
+# gea.targets.esp32.geapp.host; the loader, its export table and the program
+# host compile into the framework only then.
+# GeaOS-only board pieces: the OTA-slot app host and the BOOT launcher button
+# (home / settings). gea_geaos_board_sources(<list>) removes them from a board's
+# source list in a single-app build, where nothing launches another app.
+set(GEA_EMBEDDED_GEAOS_APP_HOST_SOURCES "")
+if(GEA_EMBEDDED_GEAOS_BUILD)
+    set(GEA_EMBEDDED_GEAOS_APP_HOST_SOURCES "${GEA_EMBEDDED_ROOT}/targets/esp32/apps/app_manager.cpp")
+endif()
+function(gea_geaos_board_sources _gea_list)
+    if(NOT GEA_EMBEDDED_GEAOS_BUILD)
+        set(_gea_sources ${${_gea_list}})
+        list(FILTER _gea_sources EXCLUDE REGEX "(^|/)(launcher_button|app_manager)\\.cpp$")
+        set(${_gea_list} ${_gea_sources} PARENT_SCOPE)
+    endif()
+endfunction()
+
+set(GEA_EMBEDDED_GEAPP_HOST_BUILD ${GEA_EMBEDDED_GEAOS_BUILD})
+if(GEA_EMBEDDED_GEAPP_HOST_BUILD)
+    list(APPEND GEA_FW_CXX_SOURCES
+        "${GEA_EMBEDDED_ROOT}/targets/esp32/geapp/geapp_loader.cpp"
+        "${GEA_EMBEDDED_ROOT}/targets/esp32/geapp/geapp_exports.cpp"
+        "${GEA_EMBEDDED_ROOT}/targets/esp32/geapp/geapp_host.cpp"
+        "${GEA_EMBEDDED_ROOT}/targets/esp32/geapp/geapp_volumes.cpp"
+        "${GEA_EMBEDDED_ROOT}/targets/esp32/geapp/geapp_http.cpp"
+    )
+    list(APPEND GEA_FW_C_SOURCES "${GEA_EMBEDDED_ROOT}/targets/esp32/geapp/geapp_flash_vfs.c")
+    list(APPEND GEA_FW_INCLUDE_DIRS "${GEA_EMBEDDED_ROOT}/targets/esp32/geapp")
+endif()
+
+# The one wrapper of ESP-IDF's panic handler; boards and Home hook into it
+# (services/panic_hook.cpp) rather than wrapping it themselves.
+list(APPEND GEA_FW_CXX_SOURCES "${GEA_EMBEDDED_ROOT}/targets/esp32/services/panic_hook.cpp")
 
 function(gea_framework_compile_definitions)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE ${ARGN})
@@ -395,6 +464,23 @@ function(gea_apply_app_native_build)
     # stub define the symbol, so naming it always resolves.
     target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,-u,gea_embedded_asset_lookup")
 
+    # services/panic_hook.cpp: the shared panic handler wrapper.
+    target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_panic_handler" "-Wl,-u,__wrap_esp_panic_handler")
+
+    # Home exports its own symbols to the programs it loads. The table is a
+    # reserved array filled from the linked ELF's symbol table after the link
+    # and before elf2image (geapp/home-exports.mjs), so every address in it is
+    # the final one. What programs import that nothing in Home calls itself (a
+    # libstdc++ or libc function only an app uses) is kept by the linker script
+    # the CLI writes from the Home app's keep-list (gea.targets.esp32.geapp.keep).
+    if(GEA_EMBEDDED_GEAPP_HOST_BUILD)
+        target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,-u,gea_home_exports")
+        # A deferred call's arguments are expanded when it runs, in the project
+        # directory's scope, so the script path travels as a global property.
+        set_property(GLOBAL PROPERTY GEA_GEAPP_EXPORTS_SCRIPT "${GEA_EMBEDDED_ROOT}/targets/esp32/geapp/home-exports.mjs")
+        cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL gea_geapp_fill_exports)
+    endif()
+
     foreach(_GEA_APP_LINK_OPTION IN LISTS GEA_EMBEDDED_APP_LINK_OPTIONS)
         if(_GEA_APP_LINK_OPTION)
             target_link_options(${COMPONENT_LIB} INTERFACE "${_GEA_APP_LINK_OPTION}")
@@ -437,4 +523,22 @@ function(gea_apply_app_native_build)
         string(SUBSTRING "${_GEA_APP_PAYLOAD}" ${_GEA_APP_PAYLOAD_REST} -1 _GEA_APP_PAYLOAD_FILE)
         esptool_py_flash_to_partition(flash "${_GEA_APP_PAYLOAD_NAME}" "${_GEA_APP_PAYLOAD_FILE}")
     endforeach()
+endfunction()
+
+# Deferred to the project directory, where the executable target exists.
+function(gea_geapp_fill_exports)
+    get_property(exports_script GLOBAL PROPERTY GEA_GEAPP_EXPORTS_SCRIPT)
+    idf_build_get_property(_gea_executable EXECUTABLE)
+    if(NOT _gea_executable OR NOT TARGET ${_gea_executable})
+        set(_gea_executable "${CMAKE_PROJECT_NAME}.elf")
+    endif()
+    get_filename_component(_gea_toolchain_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    get_filename_component(_gea_compiler_name "${CMAKE_CXX_COMPILER}" NAME)
+    string(REPLACE "g++" "readelf" _gea_readelf_name "${_gea_compiler_name}")
+    add_custom_command(TARGET ${_gea_executable} POST_BUILD
+        COMMAND node "${exports_script}"
+                "$<TARGET_FILE:${_gea_executable}>" "${_gea_toolchain_dir}/${_gea_readelf_name}"
+                --list "$<TARGET_FILE:${_gea_executable}>.exports"
+        COMMENT "Filling the Home export table"
+        VERBATIM)
 endfunction()

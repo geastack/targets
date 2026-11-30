@@ -172,6 +172,11 @@ public:
 		return pmu_.batteryPercent();
 	}
 
+	bool charging() {
+		if (!init()) return false;
+		return pmu_.charging();
+	}
+
 private:
 	Axp2101Binding() : pmu_(bus_) {}
 
@@ -240,4 +245,8 @@ bool gea::platform::power::Power::init() {
 
 int gea::platform::power::Power::batteryPercent() {
 	return Axp2101Binding::instance().batteryPercent();
+}
+
+bool gea::platform::power::Power::charging() {
+	return Axp2101Binding::instance().charging();
 }

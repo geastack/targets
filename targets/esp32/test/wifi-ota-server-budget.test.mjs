@@ -17,7 +17,8 @@ assert.match(ota, /screenshotUri\.uri = "\/screenshot";/)
 assert.match(ota, /received == HTTPD_SOCK_ERR_TIMEOUT/)
 assert.match(ota, /while \(total < req->content_len\)/)
 assert.doesNotMatch(deviceControl, /"gea_devctl",[\s\S]*?MALLOC_CAP_SPIRAM \| MALLOC_CAP_8BIT/)
-assert.match(deviceControl, /#if CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG[\s\S]*?"gea_devctl_usb",[\s\S]*?MALLOC_CAP_INTERNAL \| MALLOC_CAP_8BIT[\s\S]*?#else[\s\S]*?"gea_devctl",[\s\S]*?MALLOC_CAP_INTERNAL \| MALLOC_CAP_8BIT/)
+// The stdio reader also runs beside USB-JTAG when the console is a real UART.
+assert.match(deviceControl, /#if CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG[\s\S]*?"gea_devctl_usb",[\s\S]*?MALLOC_CAP_INTERNAL \| MALLOC_CAP_8BIT[\s\S]*?#if GEA_DEVICE_CONTROL_STDIO_TASK[\s\S]*?"gea_devctl",[\s\S]*?MALLOC_CAP_INTERNAL \| MALLOC_CAP_8BIT/)
 // The image is erased once, up front, in whole blocks — never lazily per 4 KiB
 // sector inside the receive loop, which cost ~42 s of the old 123 s transfer.
 assert.doesNotMatch(ota, /esp_ota_begin\([^)]*OTA_WITH_SEQUENTIAL_WRITES[^)]*\)/)
