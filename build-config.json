@@ -4,6 +4,7 @@
     "esp32": {
       "supported": [
         "ui.styleStorage",
+        "ui.layoutCacheSlots",
         "compiler.staticCssRules",
         "compiler.staticCssTape",
         "compiler.staticCssTapeMinChunk",
@@ -40,6 +41,7 @@
     "rp2350": {
       "supported": [
         "ui.styleStorage",
+        "ui.layoutCacheSlots",
         "compiler.staticCssRules",
         "compiler.staticCssTape",
         "compiler.staticCssTapeMinChunk",
