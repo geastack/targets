@@ -17,6 +17,7 @@ namespace gea::platform::esp32::chip_bindings::co5300
     esp_err_t setDisplayOn(bool enabled) override;
     esp_err_t setBrightness(int brightnessPercent) override;
     esp_err_t setHighBrightnessMode(bool enabled) override;
+    esp_err_t setSleep(bool sleep) override;
     esp_err_t drawBitmap(int x0, int y0, int x1Exclusive, int y1Exclusive, const void *pixels) override;
     esp_err_t setWindow(int x0, int y0, int x1, int y1) override;
     esp_err_t txColor(int command, const void *color, std::size_t colorSize) override;

@@ -632,6 +632,8 @@ if(NOT GEA_APP_CANVAS_ONLY)
     if(GEA_EMBEDDED_CAPABILITY_BLE)
         list(APPEND GEA_EMBEDDED_TARGET_HOST_SOURCES
             "${GEA_EMBEDDED_ROOT}/targets/esp32/connectivity/ble_hid.cpp"
+            # PhoneLink (ANCS + Relay service); inert until PhoneLink.start().
+            "${GEA_EMBEDDED_ROOT}/targets/esp32/connectivity/phone_link.cpp"
         )
         list(APPEND GEA_EMBEDDED_TARGET_REQUIRES bt)
     endif()
@@ -921,6 +923,14 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE
     # whose USB console has dropped has no way to show a log at all.
     GEA_EMBEDDED_DIAGNOSTICS_ENABLED=1
 )
+
+# Panel power (Display.sleep()/wake()): this board's CO5300 binding implements
+# Sleep In/Out, so display.cpp provides the strong gea_display_set_powered /
+# gea_display_powered hooks. A composed board built through this project drives
+# whatever panel its definition names and keeps the weak no-op defaults.
+if(NOT GEA_CUSTOM_TARGET_ACTIVE)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE GEA_EMBEDDED_DISPLAY_PANEL_POWER=1)
+endif()
 
 # Production lockdown: gated by CONFIG_GEA_EMBEDDED_PRODUCTION_LOCKDOWN (sdkconfig.defaults).
 # When enabled, adds defines that compile out perf/heap logs and disable diagnostics server.

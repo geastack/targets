@@ -51,6 +51,9 @@
 #include "esp_lcd_panel_commands.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#if GEA_EMBEDDED_DISPLAY_PANEL_POWER && CONFIG_PM_ENABLE
+#include "esp_pm.h"
+#endif
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -269,6 +272,60 @@ namespace gea::platform::esp32::display
 // behind the colour DMA exactly as on the synchronous path.
 #ifndef GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT
 #define GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT 0
+#endif
+
+// Panel power (Display.sleep()/wake()/awake()). A board turns it on by
+// defining GEA_EMBEDDED_DISPLAY_PANEL_POWER=1 for a panel binding that
+// implements QspiPanel::setSleep (the amoled 2.06's CO5300). Asleep, the panel
+// is dark (brightness 0, DISPOFF, SLPIN) and every panel write is skipped: the
+// app keeps running, rendering into the framebuffer, and wake() repaints what
+// changed. Every other board compiles none of this.
+#ifndef GEA_EMBEDDED_DISPLAY_PANEL_POWER
+#define GEA_EMBEDDED_DISPLAY_PANEL_POWER 0
+#endif
+#if GEA_EMBEDDED_DISPLAY_PANEL_POWER
+// Frame interval while the panel sleeps. The frame loop still runs the app's
+// timers, animation frames and key input on this cadence (touch is
+// event-driven and does not wait for it), so it bounds how late a timer or a
+// button-driven wake() runs. 100 ms keeps notification-to-visible inside
+// ~250 ms with the 120 ms Sleep Out settle.
+#ifndef GEA_EMBEDDED_DISPLAY_SLEEP_FRAME_INTERVAL_MS
+#define GEA_EMBEDDED_DISPLAY_SLEEP_FRAME_INTERVAL_MS 100
+#endif
+// Sleep In -> Sleep Out and Sleep Out -> Display On minimums. 120 ms is what
+// Waveshare's own CO5300 driver for this board (Arduino_GFX
+// CO5300_SLPIN_DELAY / CO5300_SLPOUT_DELAY) and esp_lcd_co5300
+// (CO5300_SLEEP_SETTLE_TIME_MS) wait.
+#ifndef GEA_EMBEDDED_DISPLAY_SLEEP_SETTLE_MS
+#define GEA_EMBEDDED_DISPLAY_SLEEP_SETTLE_MS 120
+#endif
+// One panel frame (~60 Hz) between DISPOFF and SLPIN, so the off frame has
+// been scanned before the scan stops.
+#ifndef GEA_EMBEDDED_DISPLAY_OFF_SETTLE_MS
+#define GEA_EMBEDDED_DISPLAY_OFF_SETTLE_MS 17
+#endif
+// CPU floor while the panel sleeps, with CONFIG_PM_ENABLE. The display holds
+// a CPU_FREQ_MAX lock while awake, so rendering never runs below the default
+// clock; asleep the lock is released and DFS may drop to this.
+#ifndef GEA_EMBEDDED_DISPLAY_SLEEP_CPU_MHZ
+#define GEA_EMBEDDED_DISPLAY_SLEEP_CPU_MHZ 80
+#endif
+// Skip a panel write while asleep: note it, so wake() knows to repaint, and
+// return the given value.
+#define GEA_DISPLAY_SKIP_WHILE_ASLEEP(...)                    \
+  do                                                         \
+  {                                                          \
+    if (!panelPowered_.load(std::memory_order_acquire))      \
+    {                                                        \
+      panelWriteSkipped_ = true;                             \
+      return __VA_ARGS__;                                    \
+    }                                                        \
+  } while (0)
+#else
+#define GEA_DISPLAY_SKIP_WHILE_ASLEEP(...) \
+  do                                       \
+  {                                        \
+  } while (0)
 #endif
 
 // Double-buffered framebuffer for the typography scroll path. Two PSRAM
@@ -941,6 +998,11 @@ namespace gea::platform::esp32::display
       brightness_ = brightnessPercent;
       if (!panel().initialized())
         return;
+#if GEA_EMBEDDED_DISPLAY_PANEL_POWER
+      // Asleep the panel stays at 0; wake() restores the level kept here.
+      if (!panelPowered_.load(std::memory_order_acquire))
+        return;
+#endif
 
       const esp_err_t err = panel().setBrightness(brightness_);
       if (err != ESP_OK)
@@ -969,6 +1031,185 @@ namespace gea::platform::esp32::display
       return true;
     }
     bool highBrightnessMode() const { return highBrightnessMode_; }
+
+#if GEA_EMBEDDED_DISPLAY_PANEL_POWER
+    bool panelPowered() const { return panelPowered_.load(std::memory_order_acquire); }
+
+    // Display.sleep()/wake(). Runs on the app frame task (the JS API is only
+    // reachable from there), the same task that issues every flush, so a sleep
+    // can never land between two chunks of a frame; the DMA tail of the last
+    // flush is drained before the first command. Idempotent both ways.
+    void setPanelPowered(bool on)
+    {
+      if (on == panelPowered_.load(std::memory_order_acquire))
+        return;
+      if (!panel().initialized())
+      {
+        // Before init there is no panel to command; init() brings it up lit.
+        return;
+      }
+      if (!waitForFlushCompleteSpin())
+        ESP_LOGW(kTag, "panel power: LCD DMA still busy, commanding anyway");
+      if (on)
+        wakePanel();
+      else
+        sleepPanel();
+    }
+
+    // The CPU_FREQ_MAX lock that keeps every awake frame at the default clock
+    // once DFS is configured. Taken before esp_pm_configure, so no frame ever
+    // runs at the floor.
+    void setupPanelPowerManagement()
+    {
+#if CONFIG_PM_ENABLE
+      if (pmCpuMaxLock_)
+        return;
+      if (esp_pm_lock_create(ESP_PM_CPU_FREQ_MAX, 0, "gea_panel", &pmCpuMaxLock_) != ESP_OK)
+      {
+        pmCpuMaxLock_ = nullptr;
+        ESP_LOGW(kTag, "panel power: no PM lock, DFS left unconfigured");
+        return;
+      }
+      esp_pm_lock_acquire(pmCpuMaxLock_);
+      esp_pm_config_t config = {};
+      config.max_freq_mhz = CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ;
+      config.min_freq_mhz = GEA_EMBEDDED_DISPLAY_SLEEP_CPU_MHZ;
+      config.light_sleep_enable = false;
+      const esp_err_t err = esp_pm_configure(&config);
+      ESP_LOGI(kTag, "panel power: DFS %d..%d MHz (held at max while the panel is awake): %s",
+               config.min_freq_mhz, config.max_freq_mhz, esp_err_to_name(err));
+#endif
+    }
+
+  private:
+    static void waitUntilUs(int64_t deadlineUs)
+    {
+      const int64_t nowUs = esp_timer_get_time();
+      if (nowUs < deadlineUs)
+        vTaskDelay(pdMS_TO_TICKS(static_cast<uint32_t>((deadlineUs - nowUs + 999) / 1000)));
+    }
+
+    static constexpr int64_t kSleepSettleUs = static_cast<int64_t>(GEA_EMBEDDED_DISPLAY_SLEEP_SETTLE_MS) * 1000;
+
+    void sleepPanel()
+    {
+      const int64_t startUs = esp_timer_get_time();
+      // A wake still waiting for Display On: the panel is out of sleep but dark.
+      // Sleep In must still wait out the Sleep Out settle.
+      const bool wasPending = displayOnPending_;
+      displayOnPending_ = false;
+      if (wasPending)
+        waitUntilUs(sleepOutAtUs_ + kSleepSettleUs);
+      // Dark first, so nothing the panel does on the way down is visible.
+      esp_err_t err = ESP_OK;
+      if (!wasPending)
+      {
+        err = panel().setBrightness(0);
+        if (err == ESP_OK)
+          err = panel().setDisplayOn(false);
+        vTaskDelay(pdMS_TO_TICKS(GEA_EMBEDDED_DISPLAY_OFF_SETTLE_MS));
+      }
+      if (err == ESP_OK)
+        err = panel().setSleep(true);
+      if (err != ESP_OK)
+        ESP_LOGW(kTag, "panel sleep command failed: %s", esp_err_to_name(err));
+      sleepInAtUs_ = esp_timer_get_time();
+      panelWriteSkipped_ = false;
+      panelPowered_.store(false, std::memory_order_release);
+      displayOn_ = false;
+
+      // The TE line stops with the scan. Hand the frame clock back to the
+      // scheduler's timer and slow it: nothing reaches the glass, so the frame
+      // loop only has to keep the app's timers and input moving.
+      if (vsyncEnabled_)
+        gea::framework::services::FrameScheduler::setVsyncDriven(false);
+      if (teSync_)
+        gpio_intr_disable(gea::platform::board::display.te);
+      if (!wasPending)
+        awakeFrameIntervalMs_ = gea::framework::services::FrameScheduler::frameIntervalMs();
+      if (awakeFrameIntervalMs_ < GEA_EMBEDDED_DISPLAY_SLEEP_FRAME_INTERVAL_MS)
+        gea::framework::services::FrameScheduler::setFrameIntervalMs(GEA_EMBEDDED_DISPLAY_SLEEP_FRAME_INTERVAL_MS);
+#if CONFIG_PM_ENABLE
+      if (pmCpuMaxLock_)
+        esp_pm_lock_release(pmCpuMaxLock_);
+#endif
+      ESP_LOGI(kTag, "panel asleep in %lld us (frame interval %d -> %d ms)",
+               static_cast<long long>(sleepInAtUs_ - startUs), awakeFrameIntervalMs_,
+               gea::framework::services::FrameScheduler::frameIntervalMs());
+    }
+
+    // Wake in two halves. Here: Sleep Out, and the frame skipped while asleep
+    // back into GRAM. The panel stays dark through the Sleep Out settle; the
+    // frame that called wake() renders its new state meanwhile, and the
+    // trailing flush that ends it (flush() -> finishPendingWake) turns the
+    // panel on once the settle is over -- so what lights up is the fresh
+    // frame, never the stale one, and the frame task is not parked for the
+    // whole settle inside the app's handler.
+    void wakePanel()
+    {
+      wakeStartUs_ = esp_timer_get_time();
+#if CONFIG_PM_ENABLE
+      if (pmCpuMaxLock_)
+        esp_pm_lock_acquire(pmCpuMaxLock_);
+#endif
+      // Restore the awake cadence unless the app chose another one meanwhile.
+      if (gea::framework::services::FrameScheduler::frameIntervalMs() == GEA_EMBEDDED_DISPLAY_SLEEP_FRAME_INTERVAL_MS &&
+          awakeFrameIntervalMs_ > 0 && awakeFrameIntervalMs_ < GEA_EMBEDDED_DISPLAY_SLEEP_FRAME_INTERVAL_MS)
+        gea::framework::services::FrameScheduler::setFrameIntervalMs(awakeFrameIntervalMs_);
+
+      waitUntilUs(sleepInAtUs_ + kSleepSettleUs);
+      const esp_err_t err = panel().setSleep(false);
+      if (err != ESP_OK)
+        ESP_LOGW(kTag, "panel sleep-out failed: %s", esp_err_to_name(err));
+      sleepOutAtUs_ = esp_timer_get_time();
+      panelPowered_.store(true, std::memory_order_release);
+
+      // GRAM survived Sleep In, so with nothing skipped it already holds the
+      // current frame. Otherwise put the whole frame back while the panel
+      // powers up (GRAM takes writes during the settle).
+      wakeRepainted_ = panelWriteSkipped_;
+      panelWriteSkipped_ = false;
+      if (wakeRepainted_)
+        repaintAfterSleep();
+      wakeRepaintUs_ = esp_timer_get_time() - sleepOutAtUs_;
+      displayOnPending_ = true;
+    }
+
+    void finishPendingWake()
+    {
+      displayOnPending_ = false;
+      waitUntilUs(sleepOutAtUs_ + kSleepSettleUs);
+      esp_err_t err = panel().setDisplayOn(true);
+      if (err == ESP_OK)
+        err = panel().setBrightness(brightness_);
+      if (err != ESP_OK)
+        ESP_LOGW(kTag, "panel display-on failed: %s", esp_err_to_name(err));
+      displayOn_ = true;
+      if (vsyncEnabled_)
+        gea::framework::services::FrameScheduler::setVsyncDriven(true);
+      armTeInterrupt();
+      const int64_t nowUs = esp_timer_get_time();
+      ESP_LOGI(kTag, "panel awake: wake()->display-on %lld us (sleep-out->on %lld us, repaint %s %lld us, frame interval %d ms)",
+               static_cast<long long>(nowUs - wakeStartUs_), static_cast<long long>(nowUs - sleepOutAtUs_),
+               wakeRepainted_ ? "full" : "none", static_cast<long long>(wakeRepaintUs_),
+               gea::framework::services::FrameScheduler::frameIntervalMs());
+    }
+
+    // Puts back on the glass every frame skipped while asleep. A framebuffer
+    // app's whole frame is in the framebuffer; a present-path (canvas command)
+    // app's is not, so its next present goes out whole instead.
+    void repaintAfterSleep()
+    {
+      previousPresentValid_ = false;
+      invalidateRequested_ = true;
+      if (lastPanelUpdateWasPresent_ || !frameBuffer_)
+        return;
+      canvas_.markDirty(0, 0, logicalDisplayWidth() - 1, logicalDisplayHeight() - 1);
+      flushFramebuffer();
+    }
+
+  public:
+#endif
 
     void setFlushConfig(int chunkRows, int queueDepth)
     {
@@ -1774,6 +2015,18 @@ namespace gea::platform::esp32::display
 
     void flush()
     {
+      GEA_DISPLAY_SKIP_WHILE_ASLEEP();
+      flushFramebuffer();
+#if GEA_EMBEDDED_DISPLAY_PANEL_POWER
+      // The frame scheduler ends every frame with this flush: a wake waiting
+      // for its first fresh frame turns the panel on here, after it is in GRAM.
+      if (displayOnPending_)
+        finishPendingWake();
+#endif
+    }
+
+    void flushFramebuffer()
+    {
 #if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT
       // Nothing drawn since the last present (the frame scheduler's trailing
       // flush after the app's own): return before panel(), which would wait
@@ -1901,6 +2154,7 @@ namespace gea::platform::esp32::display
     {
       if (!rects || count <= 0)
         return;
+      GEA_DISPLAY_SKIP_WHILE_ASLEEP();
       if (!panel().initialized() || !frameBuffer_ || !flushBuffers_[0] || !flushSlots_ || flushQueueDepth_ <= 0)
         return;
 
@@ -2061,6 +2315,7 @@ namespace gea::platform::esp32::display
 
     bool present(const platform_display::DisplayPresentCommand *commands, int commandCount)
     {
+      GEA_DISPLAY_SKIP_WHILE_ASLEEP(true);
 #if GEA_EMBEDDED_DISPLAY_SOFTWARE_LANDSCAPE_PRIMARY
 #if GEA_EMBEDDED_DISPLAY_RUNTIME_SOFTWARE_ORIENTATION
       // Runtime software orientation always keeps the retained framebuffer as
@@ -2388,6 +2643,7 @@ namespace gea::platform::esp32::display
     {
       if (!raster || w <= 0 || h <= 0)
         return false;
+      GEA_DISPLAY_SKIP_WHILE_ASLEEP(true);
       if (!panel().initialized() || !flushBuffers_[0] || !flushSlots_ || flushQueueDepth_ <= 0)
         return false;
 
@@ -2741,6 +2997,9 @@ namespace gea::platform::esp32::display
       }
       setBrightness(brightness_);
       setupTeVsync();
+#if GEA_EMBEDDED_DISPLAY_PANEL_POWER
+      setupPanelPowerManagement();
+#endif
 
 #if GEA_BOARD_PANEL_BRINGUP_FILL
       // Bring-up only: paint a solid band straight through the panel binding,
@@ -5963,6 +6222,22 @@ namespace gea::platform::esp32::display
     int cursorRow_ = 0;
     int cursorColumn_ = 0;
     int brightness_ = 100;
+#if GEA_EMBEDDED_DISPLAY_PANEL_POWER
+    std::atomic<bool> panelPowered_{true};
+    // A panel write was skipped while asleep: wake() must repaint.
+    bool panelWriteSkipped_ = false;
+    int64_t sleepInAtUs_ = 0;
+    int64_t sleepOutAtUs_ = 0;
+    int64_t wakeStartUs_ = 0;
+    int64_t wakeRepaintUs_ = 0;
+    bool wakeRepainted_ = false;
+    // wake() has run Sleep Out; Display On waits for the frame's trailing flush.
+    bool displayOnPending_ = false;
+    int awakeFrameIntervalMs_ = 0;
+#if CONFIG_PM_ENABLE
+    esp_pm_lock_handle_t pmCpuMaxLock_ = nullptr;
+#endif
+#endif
     bool highBrightnessMode_ = false;
     bool displayOn_ = false;
     bool previousPresentValid_ = false;
@@ -6150,6 +6425,13 @@ void platform_display::Display::blitImageScaled(const gea::framework::graphics::
 {
   DisplayBackend::instance().blitImageScaled(src, alpha, srcWidth, srcHeight, dx, dy, dstWidth, dstHeight);
 }
+
+#if GEA_EMBEDDED_DISPLAY_PANEL_POWER
+// Strong definitions of the host's weak panel power hooks (host/display.cpp),
+// behind Display.sleep()/wake()/awake().
+extern "C" void gea_display_set_powered(int on) { DisplayBackend::instance().setPanelPowered(on != 0); }
+extern "C" int gea_display_powered(void) { return DisplayBackend::instance().panelPowered() ? 1 : 0; }
+#endif
 
 #if GEA_EMBEDDED_DISPLAY_SOFTWARE_LANDSCAPE_PRIMARY
 namespace gea::platform::display
