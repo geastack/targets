@@ -289,6 +289,29 @@
           "allowAny": false
         }
       }
+    },
+    "watchos": {
+      "supported": [
+        "compiler.staticCssRules",
+        "compiler.staticCssTape",
+        "compiler.staticCssTapeMinChunk",
+        "compiler.translationUnits",
+        "compiler.storeRelowering",
+        "compiler.heapMiB",
+        "compiler.moduleGraph",
+        "compiler.allowAny"
+      ],
+      "defaults": {
+        "compiler": {
+          "staticCssRules": true,
+          "staticCssTape": true,
+          "staticCssTapeMinChunk": 5,
+          "translationUnits": "default",
+          "storeRelowering": true,
+          "moduleGraph": "auto",
+          "allowAny": false
+        }
+      }
     }
   },
   "boards": {
