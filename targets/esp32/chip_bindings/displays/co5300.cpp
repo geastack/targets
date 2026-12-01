@@ -399,6 +399,17 @@ namespace gea::platform::esp32::chip_bindings::co5300
     return txParam(0x66, hbm, sizeof(hbm));
   }
 
+  // Plain SLPIN/SLPOUT through the panel IO, not esp_lcd_panel_disp_sleep():
+  // esp_lcd_co5300 2.2 follows SLPIN with deep standby (DSTBON) whenever a reset
+  // pin is wired, which drops GRAM and forces a hardware reset plus the whole
+  // init sequence on wake. Ordinary sleep keeps GRAM, so wake is SLPOUT + settle.
+  esp_err_t Panel::setSleep(bool sleep)
+  {
+    if (!panelIo_)
+      return ESP_ERR_INVALID_STATE;
+    return txParam(sleep ? 0x10 : 0x11, nullptr, 0);
+  }
+
   esp_err_t Panel::drawBitmap(int x0, int y0, int x1Exclusive, int y1Exclusive,
                               const void* pixels) {
     if (!panel_) {

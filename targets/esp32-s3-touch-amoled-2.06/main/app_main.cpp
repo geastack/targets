@@ -13,6 +13,7 @@
 #endif
 #if CONFIG_BT_ENABLED && defined(GEA_EMBEDDED_APP_USES_BLE)
 #include "connectivity/ble_hid.h"
+#include "connectivity/phone_link.h"
 #endif
 #endif
 #include "display.h"
@@ -267,6 +268,9 @@ extern "C" void app_main(void)
 	// whether this driver is linked and registered; the analyzer macro stays narrow.
 #if CONFIG_BT_ENABLED && defined(GEA_EMBEDDED_APP_USES_BLE)
 	gea::targets::esp32::ble::registerHidDriver();
+	// PhoneLink rides the same NimBLE host; it stays inert (no GATT or
+	// advertising change) unless the app calls PhoneLink.start().
+	gea::targets::esp32::ble::registerPhoneLinkDriver();
 #ifdef GEA_EMBEDDED_BLE_OTA
 	gea::targets::esp32::ble::startOtaServer();
 #endif

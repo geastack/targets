@@ -1,4 +1,5 @@
 #include "connectivity/ble_hid.h"
+#include "connectivity/phone_link.h"
 
 #include "ble.h"
 #include "bluetooth/hid_profile.h"
@@ -230,6 +231,13 @@ public:
 	                                struct ble_gatt_attr *attr, void *arg);
 #endif
 
+	// Phone-link (or any other) peripheral extension; see connectivity/phone_link.h.
+	void setExtension(PeripheralExtension *extension) { ext_ = extension; }
+	bool extensionActive() const { return ext_ && ext_->active(); }
+	bool initForExtension(const char *name);
+	bool hostSynced() const { return hostSynced_; }
+	bool extensionServicesRegistered() const { return extServicesRegistered_; }
+
 	static void onSyncCallback() { instance().onSync(); }
 	static void onResetCallback(int reason) { instance().onReset(reason); }
 
@@ -380,6 +388,7 @@ private:
 	bool hostSynced_ = false;
 	bool controllerInited_ = false;
 	bool hostInited_ = false;
+	bool nimblePortInited_ = false;  // esp_nimble_init + GATT registration done
 	bool enabled_ = true;
 
 	bool connected_ = false;  // >=1 inbound (peripheral-role) link
@@ -556,6 +565,15 @@ private:
 		SemaphoreHandle_t done;
 	};
 	static void bleFirstInitTrampoline(void *arg);
+
+	// Peripheral extension (phone link). While active() at first host init,
+	// the GATT table is extTable_: battery, config, OTA, then the extension's
+	// services -- no HID/IMU/MIDI, so a phone never mistakes the device for a
+	// keyboard. Apps that never activate an extension keep gattServices_.
+	const struct ble_gatt_svc_def *buildExtensionTable();
+	PeripheralExtension *ext_ = nullptr;
+	bool extServicesRegistered_ = false;
+	struct ble_gatt_svc_def extTable_[12] = {};
 };
 
 const char HidServer::kTag[] = "gea_embedded_ble";
@@ -1496,6 +1514,7 @@ int HidServer::handleGapEvent(struct ble_gap_event *event)
 				// so the keyboard/mouse still pair host-driven via BLE_GAP_EVENT_ENC_CHANGE /
 				// REPEAT_PAIRING. Host-driven pairing only; the peripheral never asks.
 				gea::framework::services::BluetoothService::notifyConnected();
+				if (extensionActive()) ext_->onConnect(event->connect.conn_handle);
 #if CONFIG_BT_NIMBLE_MAX_CONNECTIONS > 1
 				// Keep advertising so a second host (a DAW after the desktop, or
 				// vice versa) can still connect while link slots remain.
@@ -1553,6 +1572,7 @@ int HidServer::handleGapEvent(struct ble_gap_event *event)
 		if (configCtrlConn_ == h) configCtrlConn_ = kNoConn;
 		if (otaCtrlConn_ == h) otaCtrlConn_ = kNoConn;
 		configClearConn(h);  // drop this conn's AUTH unlock
+		if (ext_) ext_->onDisconnect(h, event->disconnect.reason);
 #if GEA_BLE_CENTRAL
 		if (h == midiPeerConn_) {
 			midiPeerConn_ = kNoConn;
@@ -1622,6 +1642,8 @@ int HidServer::handleGapEvent(struct ble_gap_event *event)
 			bind(configCtrlConn_);  // portal subscribed to CTRL status notifications
 		} else if (attr == otaCtrlAttrHandle_) {
 			bind(otaCtrlConn_);
+		} else if (extensionActive()) {
+			ext_->onSubscribe(conn, attr, on);
 		}
 		if (kbdConn_ != kNoConn || mouseConn_ != kNoConn) {
 			gea::framework::services::BluetoothService::notifyBound();
@@ -1649,6 +1671,7 @@ int HidServer::handleGapEvent(struct ble_gap_event *event)
 			hidHostNextReport(hidHostConn_);
 		}
 #endif
+		if (extensionActive()) ext_->onEncChange(event->enc_change.conn_handle, event->enc_change.status);
 		break;
 	}
 
@@ -1662,9 +1685,14 @@ int HidServer::handleGapEvent(struct ble_gap_event *event)
 		break;
 
 	case BLE_GAP_EVENT_NOTIFY_RX:
+		if (extensionActive() && ext_->onNotifyRx(*event)) break;
 		handleHostNotify(event);
 		break;
 #endif
+
+	case BLE_GAP_EVENT_PASSKEY_ACTION:
+		if (extensionActive()) return ext_->onPasskeyAction(*event);
+		break;
 
 	case BLE_GAP_EVENT_REPEAT_PAIRING: {
 		// macOS re-issues an SMP pairing request on a BONDED reconnect in common HOGP
@@ -1692,6 +1720,7 @@ int HidServer::handleGapEvent(struct ble_gap_event *event)
 	case BLE_GAP_EVENT_MTU:
 		ESP_LOGI(kTag, "MTU update: conn_handle=%d, mtu=%d",
 		         event->mtu.conn_handle, event->mtu.value);
+		if (extensionActive()) ext_->onMtu(event->mtu.conn_handle, event->mtu.value);
 		break;
 	}
 
@@ -1709,6 +1738,12 @@ void HidServer::startAdvertising()
 	if (scanMode_ != ScanMode::None) return;  // scan and adv can't coexist; resumes on scan stop
 	if (ble_gap_adv_active()) return;
 #endif
+
+	if (extensionActive()) {
+		const uint8_t ext_addr_type = macAddress_[0] ? BLE_OWN_ADDR_RANDOM : BLE_OWN_ADDR_PUBLIC;
+		ext_->advertise(ext_addr_type, gapEventCallback);
+		return;
+	}
 
 	struct ble_gap_adv_params adv_params = {0};
 	struct ble_hs_adv_fields fields = {0};
@@ -2706,46 +2741,57 @@ void HidServer::init(const char *device_name, uint16_t appearance, const char *m
 		if (!controllerInited_) return;
 	}
 
-	hostSynced_ = false;
+	// A retry after the host task failed to start (internal RAM was short)
+	// resumes at the task creation: the NimBLE port and GATT table are already
+	// initialised, and initialising them twice crashes.
+	if (!nimblePortInited_) {
+		hostSynced_ = false;
 
-	esp_err_t err = esp_nimble_init();
-	if (err != ESP_OK) {
-		ESP_LOGE(kTag, "esp_nimble_init failed: %s", esp_err_to_name(err));
-		return;
-	}
+		esp_err_t err = esp_nimble_init();
+		if (err != ESP_OK) {
+			ESP_LOGE(kTag, "esp_nimble_init failed: %s", esp_err_to_name(err));
+			return;
+		}
 
-	ble_hs_cfg.reset_cb = onResetCallback;
-	ble_hs_cfg.sync_cb = onSyncCallback;
-	ble_hs_cfg.sm_io_cap = BLE_HS_IO_NO_INPUT_OUTPUT;
-	ble_hs_cfg.sm_bonding = 1;
-	ble_hs_cfg.sm_mitm = 0;
-	ble_hs_cfg.sm_sc = 1;
-	ble_hs_cfg.sm_our_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
-	ble_hs_cfg.sm_their_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
+		ble_hs_cfg.reset_cb = onResetCallback;
+		ble_hs_cfg.sync_cb = onSyncCallback;
+		ble_hs_cfg.sm_io_cap = BLE_HS_IO_NO_INPUT_OUTPUT;
+		ble_hs_cfg.sm_bonding = 1;
+		ble_hs_cfg.sm_mitm = 0;
+		ble_hs_cfg.sm_sc = 1;
+		ble_hs_cfg.sm_our_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
+		ble_hs_cfg.sm_their_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
 
-	ble_hs_cfg.store_read_cb = ble_store_config_read;
-	ble_hs_cfg.store_write_cb = ble_store_config_write;
-	ble_hs_cfg.store_delete_cb = ble_store_config_delete;
-	ble_hs_cfg.store_status_cb = ble_store_util_status_rr;
+		ble_hs_cfg.store_read_cb = ble_store_config_read;
+		ble_hs_cfg.store_write_cb = ble_store_config_write;
+		ble_hs_cfg.store_delete_cb = ble_store_config_delete;
+		ble_hs_cfg.store_status_cb = ble_store_util_status_rr;
 
-	ble_store_config_init();
+		ble_store_config_init();
 
-	ble_svc_gap_init();
-	ble_svc_gatt_init();
+		ble_svc_gap_init();
+		ble_svc_gatt_init();
 
-	int rc = ble_gatts_count_cfg(gattServices_);
-	if (rc != 0) {
-		ESP_LOGE(kTag, "ble_gatts_count_cfg failed: %d", rc);
-		return;
-	}
-	rc = ble_gatts_add_svcs(gattServices_);
-	if (rc != 0) {
-		ESP_LOGE(kTag, "ble_gatts_add_svcs failed: %d", rc);
-		return;
-	}
+		const struct ble_gatt_svc_def *services = gattServices_;
+		if (extensionActive()) {
+			services = buildExtensionTable();
+			extServicesRegistered_ = true;
+		}
+		int rc = ble_gatts_count_cfg(services);
+		if (rc != 0) {
+			ESP_LOGE(kTag, "ble_gatts_count_cfg failed: %d", rc);
+			return;
+		}
+		rc = ble_gatts_add_svcs(services);
+		if (rc != 0) {
+			ESP_LOGE(kTag, "ble_gatts_add_svcs failed: %d", rc);
+			return;
+		}
 
-	ble_svc_gap_device_name_set(deviceName_);
-	ble_svc_gap_device_appearance_set(appearance_);
+		ble_svc_gap_device_name_set(deviceName_);
+		ble_svc_gap_device_appearance_set(appearance_);
+		nimblePortInited_ = true;
+	}  // !nimblePortInited_
 
 	BaseType_t task_ok = xTaskCreatePinnedToCore(
 		hostTask,
@@ -2757,7 +2803,9 @@ void HidServer::init(const char *device_name, uint16_t appearance, const char *m
 		NIMBLE_CORE
 	);
 	if (task_ok != pdPASS) {
-		ESP_LOGE(kTag, "failed to create NimBLE host task");
+		ESP_LOGE(kTag, "failed to create NimBLE host task (stack=%u, internal free=%u largest=%u)",
+		         (unsigned)NIMBLE_HS_STACK_SIZE, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+		         (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
 		return;
 	}
 
@@ -2883,6 +2931,61 @@ void HidServer::setBatteryLevel(uint8_t level)
 	if (om) {
 		ble_gatts_notify_custom(batteryConn_, batteryAttrHandle_, om);
 	}
+}
+
+const struct ble_gatt_svc_def *HidServer::buildExtensionTable()
+{
+	int n = 0;
+	constexpr int kCap = sizeof(extTable_) / sizeof(extTable_[0]);
+	extTable_[n++] = gattServices_[1];  // battery
+	extTable_[n++] = gattServices_[4];  // config
+#ifdef GEA_EMBEDDED_BLE_OTA
+	extTable_[n++] = gattServices_[5];  // OTA
+#endif
+	if (const struct ble_gatt_svc_def *extra = ext_->gattServices()) {
+		for (int i = 0; extra[i].type != 0 && n < kCap - 1; i++) extTable_[n++] = extra[i];
+	}
+	extTable_[n] = {};
+	return extTable_;
+}
+
+bool HidServer::initForExtension(const char *name)
+{
+	// appearance 0: the shared "not a HID device" contract (see startAdvertising).
+	init(name, 0, nullptr);
+	if (!hostInited_) return false;
+	enabled_ = true;
+	return true;
+}
+
+void setPeripheralExtension(PeripheralExtension *extension)
+{
+	HidServer::instance().setExtension(extension);
+}
+
+bool serverInitForExtension(const char *name)
+{
+	return HidServer::instance().initForExtension(name);
+}
+
+void serverStartAdvertising()
+{
+	HidServer::instance().startAdvertising();
+}
+
+void serverStopAdvertising()
+{
+	HidServer::instance().stopAdvertising();
+}
+
+bool serverHostSynced()
+{
+	return HidServer::instance().hostSynced();
+}
+
+bool serverExtensionServicesRegistered()
+{
+	return HidServer::instance().extensionServicesRegistered();
 }
 
 namespace {
