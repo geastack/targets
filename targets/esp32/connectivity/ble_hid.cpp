@@ -4,6 +4,7 @@
 #include "ble.h"
 #include "bluetooth/hid_profile.h"
 #include "imu.h"
+#include "platform/internal_stack.h"
 #include "services/bluetooth_service.h"
 #include "services/ota.h"
 #include "wifi.h"
@@ -2713,6 +2714,15 @@ void HidServer::init(const char *device_name, uint16_t appearance, const char *m
 			// free block, vs the old 16 KB). If it still can't be allocated, skip
 			// BLE — NEVER run the flash ops inline on the PSRAM stack (the crash).
 			constexpr uint32_t kWorkerStackBytes = 6144;
+			// An app that does flash I/O already reserved the shared
+			// internal-stack worker at boot. Borrow it: a second, transient 6 KB
+			// stack held during bring-up is exactly what left the NimBLE host
+			// task's 4 KB unallocatable on the AMOLED 2.06.
+			if (gea::platform::internalStackWorkerReady()) {
+				gea::platform::onInternalStack(
+				    [&] { init(device_name, appearance, mac_address); }, kWorkerStackBytes);
+				return;
+			}
 			SemaphoreHandle_t done = xSemaphoreCreateBinary();
 			if (!done) {
 				ESP_LOGE(kTag, "ble_init: semaphore create failed; skipping BLE");

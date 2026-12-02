@@ -390,6 +390,14 @@ message(STATUS "Gea app capabilities: network=${GEA_EMBEDDED_CAPABILITY_NETWORK}
 if(GEA_EMBEDDED_CAPABILITY_BLE)
     list(APPEND GEA_EMBEDDED_BLE_COMPILE_DEFINITIONS GEA_EMBEDDED_APP_USES_BLE=1)
 endif()
+# Flash I/O (Files, cache files, localStorage, image files, recordings) and the
+# Wi-Fi access-point path run on the internal-stack worker when the app task
+# stack is in PSRAM. app_main reserves that worker at boot, before display DMA
+# claims the remaining internal RAM, but only for apps that can reach it.
+if("${_GEA_EMBEDDED_HOST_BINDINGS}" MATCHES "(^|;)(storage|image|wifi|http|fetch|websocket|rtc)($|;)"
+        OR "${_GEA_EMBEDDED_HOST_FEATURES}" MATCHES "(^|;)(https|audio-capture)($|;)")
+    list(APPEND GEA_EMBEDDED_CAPABILITY_COMPILE_DEFINITIONS GEA_EMBEDDED_APP_USES_FLASH_IO=1)
+endif()
 # One name for "this build compiles the BLE OTA path", so the source lists below
 # gate on the same condition that defines the macro ble_hid.cpp compiles under.
 set(GEA_EMBEDDED_BLE_OTA_ENABLED 0)
@@ -552,6 +560,8 @@ if(NOT GEA_APP_CANVAS_ONLY)
             "${GEA_EMBEDDED_ROOT}/targets/esp32/chip_bindings/power/axp2101.cpp"
             "${GEA_EMBEDDED_ROOT}/targets/esp32/chip_bindings/touch/ft3168.cpp"
             "${GEA_EMBEDDED_ROOT}/targets/esp32/chip_bindings/imu/qmi8658.cpp"
+            # Haptics: this board's motor on GPIO18 (composed boards have none).
+            "${CMAKE_CURRENT_LIST_DIR}/vibration_motor.cpp"
         )
     endif()
     list(APPEND GEA_EMBEDDED_TARGET_SERVICE_SOURCES
@@ -658,6 +668,7 @@ if(NOT GEA_APP_CANVAS_ONLY)
         esp_event
         nvs_flash
         spiffs
+        joltwallet__littlefs
         esp_driver_i2c
         esp_driver_usb_serial_jtag
         esp_driver_sdmmc
@@ -712,7 +723,7 @@ idf_component_register(
 target_compile_options(${COMPONENT_LIB} PRIVATE -iquote "${GENERATED_APP_DIR}")
 
 # Persist the app-facing localStorage blob (config profiles, learned mappings)
-# to the `storage` SPIFFS partition on the 32MB flash instead of the tiny, full
+# to the `storage` LittleFS partition on the 32MB flash instead of the tiny, full
 # NVS blob. See targets/esp32/services/storage_service.cpp and partitions.csv.
 target_compile_definitions(${COMPONENT_LIB} PRIVATE GEA_STORAGE_SPIFFS=1)
 # The canvas-only runtime links no button service.

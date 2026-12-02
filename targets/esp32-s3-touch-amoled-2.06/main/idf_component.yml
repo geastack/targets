@@ -6,6 +6,8 @@ dependencies:
   # Custom QSPI boards may select the existing SH8601 binding.
   espressif/esp_lcd_sh8601: '==2.0.1~1'
   esp_lcd_panel_io_additions: '^1'
+  # The `storage` partition is LittleFS (services/storage_service.cpp).
+  joltwallet/littlefs: '==1.23.1'
   # chip_bindings/audio/es8311.cpp
   idf:
     version: '>=5.3'
