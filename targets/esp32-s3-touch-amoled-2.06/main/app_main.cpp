@@ -32,6 +32,7 @@ void registerDriver();
 }
 #endif
 #include "memory_config.h"
+#include "platform/internal_stack.h"
 #include "runtime.h"
 #if GEA_EMBEDDED_FULL_BOOT_SERVICES
 #include "services/buttons.h"
@@ -318,6 +319,21 @@ extern "C" void app_main(void)
 	// would take a working instrument down with the screen. Log it, skip the loop
 	// task, and let app_main return: the app's own tasks keep running, and its
 	// maintenance path stays reachable.
+	//
+	// The loop task's stack is external, so every flash access the app makes
+	// later (Files, images, storage) runs on the internal-stack worker. Create
+	// it NOW: with BLE up, bring-up leaves this board under 12 KB of internal
+	// RAM, and the display's flush pipeline sizes its DMA buffers to whatever is
+	// left. Created lazily, the worker's 10 KB stack no longer fit by the time
+	// the app's first file read ran, and that read aborted the app on every boot.
+	// Only apps that reach flash I/O (GEA_EMBEDDED_APP_USES_FLASH_IO) pay for it.
+#if GEA_EMBEDDED_APP_USES_FLASH_IO
+	if (!gea::platform::reserveInternalStackWorker()) {
+		ESP_LOGW(kTag, "internal-stack worker not reserved (internal free=%u largest=%u); flash I/O retries it on use",
+		         static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+		         static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
+	}
+#endif
 	if (!gea::framework::Runtime::boot(runtimeOptions())) {
 		ESP_LOGE(kTag, "Gea bring-up failed; the UI will not start (the app's own tasks keep running)");
 		return;
