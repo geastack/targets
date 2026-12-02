@@ -71,6 +71,7 @@ where that definition names the display.
 | `esp32-s3` | ESP32-S3 | `esp32-s3-touch-amoled-2.06` |  | composable base |
 | `esp32-s3-devkit-n16r8` | ESP32-S3 | `esp32-s3-touch-amoled-2.06` | headless |  |
 | `esp32-s3-waveshare-touch-lcd-7` | ESP32-S3 | `esp32-s3-touch-amoled-2.06` | rgb_panel RGB 800×480 |  |
+| `esp32-s3-elecrow-crowpanel-advance-5.0` | ESP32-S3 | `esp32-s3-touch-amoled-2.06` | rgb_panel RGB 800×480 |  |
 | `esp32-s3-elecrow-crowpanel-advance-7.0` | ESP32-S3 | `esp32-s3-touch-amoled-2.06` | rgb_panel RGB 800×480 |  |
 | `esp32-s3-touch-amoled-2.06` | ESP32-S3 | `esp32-s3-touch-amoled-2.06` |  |  |
 | `esp32-s3-touch-amoled-1.8` | ESP32-S3 | `esp32-s3-touch-amoled-1.8` |  |  |
