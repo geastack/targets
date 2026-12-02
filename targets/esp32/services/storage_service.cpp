@@ -13,6 +13,11 @@
 #if defined(GEA_STORAGE_SPIFFS)
 #include "esp_partition.h"
 #include "esp_spiffs.h"
+// A board whose `storage` partition is LittleFS links joltwallet/littlefs.
+#if __has_include("esp_littlefs.h")
+#include "esp_littlefs.h"
+#define GEA_STORAGE_HAS_LITTLEFS 1
+#endif
 #endif
 
 namespace gea::framework::services {
@@ -27,17 +32,17 @@ constexpr const char *kNamespace = "gea";
 constexpr const char *kLocalStorageKey = "ls_kv";
 
 #if defined(GEA_STORAGE_SPIFFS)
-// Persist the whole localStorage blob to a file on a dedicated SPIFFS partition
-// on the main flash. The stock NVS partition is only 24KB (shared with BLE
-// bonds) and fills up, silently dropping saved config/profiles on reboot; a
-// SPIFFS partition on the 32MB flash has real room. Targets without a `storage`
+// Persist the whole localStorage blob to a file on a dedicated `storage`
+// partition (LittleFS or SPIFFS) on the main flash. The stock NVS partition is
+// only 24KB (shared with BLE bonds) and fills up, silently dropping saved
+// config/profiles on reboot; a flash filesystem has real room. Targets without a `storage`
 // partition (or without GEA_STORAGE_SPIFFS) keep using the NVS blob below.
-constexpr const char *kSpiffsBase = "/storage";
-constexpr const char *kSpiffsPartition = "storage";
+constexpr const char *kStorageBase = "/storage";
+constexpr const char *kStoragePartition = "storage";
 constexpr const char *kKvPath = "/storage/ls_kv.blob";
-bool g_spiffs_ok = false;
+bool g_storage_ok = false;
 
-bool flashStorageMounted() { return g_spiffs_ok; }
+bool flashStorageMounted() { return g_storage_ok; }
 #endif
 
 } // namespace
@@ -55,24 +60,54 @@ bool StorageService::init() {
   }
 #if defined(GEA_STORAGE_SPIFFS)
   // A base shared by several boards compiles this in for all of them; only a
-  // partition table that carries `storage` gets the mount.
-  if (!esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, kSpiffsPartition))
+  // partition table that carries `storage` gets the mount. Its subtype picks
+  // the filesystem: LittleFS where the board's table says so, else SPIFFS.
+  // SPIFFS on a 16MB partition took ~3s to rewrite a small file (the AMOLED
+  // 2.06 relay config); LittleFS is the faster choice for new tables.
+  const esp_partition_t *partition =
+      esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, kStoragePartition);
+  if (!partition)
     return true;
-  esp_vfs_spiffs_conf_t conf = {};
-  conf.base_path = kSpiffsBase;
-  conf.partition_label = kSpiffsPartition;
-  conf.max_files = 4;
-  conf.format_if_mount_failed = true;
-  const esp_err_t sret = esp_vfs_spiffs_register(&conf);
-  g_spiffs_ok = (sret == ESP_OK);
+  const char *fsName = "SPIFFS";
+  esp_err_t sret = ESP_ERR_NOT_SUPPORTED;
+  if (partition->subtype == ESP_PARTITION_SUBTYPE_DATA_LITTLEFS) {
+    fsName = "LittleFS";
+#if defined(GEA_STORAGE_HAS_LITTLEFS)
+    esp_vfs_littlefs_conf_t conf = {};
+    conf.base_path = kStorageBase;
+    conf.partition_label = kStoragePartition;
+    conf.format_if_mount_failed = true;
+    conf.dont_mount = false;
+    sret = esp_vfs_littlefs_register(&conf);
+#else
+    ESP_LOGE(kTag, "storage partition is LittleFS but this build has no esp_littlefs");
+#endif
+  } else if (partition->subtype == ESP_PARTITION_SUBTYPE_DATA_SPIFFS) {
+    esp_vfs_spiffs_conf_t conf = {};
+    conf.base_path = kStorageBase;
+    conf.partition_label = kStoragePartition;
+    conf.max_files = 4;
+    conf.format_if_mount_failed = true;
+    sret = esp_vfs_spiffs_register(&conf);
+  } else {
+    return true;
+  }
+  g_storage_ok = (sret == ESP_OK);
   gea::platform::storage::setFallbackMountProvider(&flashStorageMounted);
-  if (g_spiffs_ok) {
+  if (g_storage_ok) {
     std::size_t total = 0, used = 0;
-    if (esp_spiffs_info(kSpiffsPartition, &total, &used) == ESP_OK)
-      ESP_LOGI(kTag, "SPIFFS mounted: %u/%u bytes used",
+    esp_err_t info = ESP_FAIL;
+#if defined(GEA_STORAGE_HAS_LITTLEFS)
+    if (partition->subtype == ESP_PARTITION_SUBTYPE_DATA_LITTLEFS)
+      info = esp_littlefs_info(kStoragePartition, &total, &used);
+    else
+#endif
+      info = esp_spiffs_info(kStoragePartition, &total, &used);
+    if (info == ESP_OK)
+      ESP_LOGI(kTag, "%s mounted: %u/%u bytes used", fsName,
                static_cast<unsigned>(used), static_cast<unsigned>(total));
   } else {
-    ESP_LOGW(kTag, "SPIFFS mount failed: %s (localStorage falls back to NVS)",
+    ESP_LOGW(kTag, "%s mount failed: %s (localStorage falls back to NVS)", fsName,
              esp_err_to_name(sret));
   }
 #endif
@@ -109,7 +144,7 @@ bool StorageService::setString(const char *key, const char *value) {
 bool StorageService::loadKv(std::string &out) {
   out.clear();
 #if defined(GEA_STORAGE_SPIFFS)
-  if (g_spiffs_ok) {
+  if (g_storage_ok) {
     FILE *f = std::fopen(kKvPath, "rb");
     if (!f)
       return true; // no file yet == empty store (not an error)
@@ -144,7 +179,7 @@ bool StorageService::loadKv(std::string &out) {
 
 void StorageService::saveKv(const std::string &blob) {
 #if defined(GEA_STORAGE_SPIFFS)
-  if (g_spiffs_ok) {
+  if (g_storage_ok) {
     if (blob.empty()) {
       std::remove(kKvPath);
       return;

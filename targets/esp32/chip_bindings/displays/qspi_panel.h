@@ -39,6 +39,11 @@ namespace gea::platform::esp32::chip_bindings::displays
     // above its normal-mode ceiling. Not every controller has one, so the
     // default reports "unsupported" rather than being pure-virtual.
     virtual esp_err_t setHighBrightnessMode(bool /*enabled*/) { return ESP_ERR_NOT_SUPPORTED; }
+    // Sleep In (0x10) / Sleep Out (0x11): the panel's DC/DC, oscillator and
+    // scan stop while GRAM and the register state are kept, so a woken panel
+    // shows what it held. Pure command, no delays: the caller owns the settle
+    // times its board's controller needs. Unsupported by default.
+    virtual esp_err_t setSleep(bool /*sleep*/) { return ESP_ERR_NOT_SUPPORTED; }
     virtual esp_err_t drawBitmap(int x0, int y0, int x1Exclusive, int y1Exclusive, const void *pixels) = 0;
     virtual esp_err_t setWindow(int x0, int y0, int x1, int y1) = 0;
     virtual esp_err_t txColor(int command, const void *color, std::size_t colorSize) = 0;
