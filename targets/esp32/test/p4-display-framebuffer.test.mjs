@@ -61,11 +61,11 @@ assert.match(
   'P4 canvas binding should use the active logical width as row stride'
 )
 
-// The panel is double-buffered now: num_fbs = kDpiFrameBufferCount, and both
-// scanout buffers are claimed in one call so present() can flip between them.
+// Three scanout buffers (num_fbs = kDpiFrameBufferCount), all claimed in one
+// call so present() can flip to whichever is neither scanned nor queued.
 assert.match(
   displaySource,
-  /esp_lcd_dpi_panel_get_frame_buffer\(\s*panel_,\s*kDpiFrameBufferCount,\s*&fb0,\s*&fb1\s*\)/,
+  /esp_lcd_dpi_panel_get_frame_buffer\(\s*panel_,\s*kDpiFrameBufferCount,\s*&fb0,\s*&fb1,\s*&fb2\s*\)/,
   'P4 display should retrieve every MIPI DPI scanout framebuffer from ESP-IDF'
 )
 
@@ -78,24 +78,28 @@ assert.match(
 
 assert.match(
   displaySource,
-  /std::uint16_t\s+\*panelFrameBuffers_\[2\]\s*=\s*\{nullptr,\s*nullptr\}\s*;/,
-  'both scanout buffers must be retained so the flip can pick the non-scanned one'
+  /std::uint16_t\s+\*panelFrameBuffers_\[kDpiFrameBufferCount\]\s*=\s*\{\}\s*;/,
+  'every scanout buffer must be retained so the flip can pick one that is neither scanned nor queued'
 )
 
 // Composition NEVER targets the buffer the DSI is scanning out, in any
-// orientation -- portrait included. Rasterizing straight into the live scanout
-// buffer put the runtime's multi-millisecond raster inside the scan window and
-// tore the whole frame; composing off-screen and PPA-blitting the dirty region
-// leaves only a sub-millisecond hardware copy exposed. Pinned because "portrait
-// can render directly, it's a no-op rotation" is the exact shortcut that
-// reintroduces the tear.
+// orientation. Rasterizing into the live scanout buffer puts the runtime's
+// multi-millisecond raster inside the scan window and tears the whole frame.
+// Portrait renders straight into a panel buffer only when the DSI is neither
+// scanning it nor still releasing it (the third buffer makes one free), and
+// falls back to the owned off-screen framebuffer otherwise.
 const preferredFrameBuffer =
-  displaySource.match(/std::uint16_t \*preferredFrameBuffer\(\) const\n\t\{[\s\S]*?\n\t\}/)?.[0] ?? ''
+  displaySource.match(/std::uint16_t \*preferredFrameBuffer\(\)(?: const)?\n\t\{[\s\S]*?\n\t\}/)?.[0] ?? ''
 assert.ok(preferredFrameBuffer, 'preferredFrameBuffer() not found')
 assert.match(
   preferredFrameBuffer,
+  /current != scannedFbIndex_ &&\s*current != pendingReleasedFbIndex_/,
+  'P4 display may compose into a panel buffer only when it is neither scanned nor being released'
+)
+assert.match(
+  preferredFrameBuffer,
   /return ownedFrameBuffer_;/,
-  'P4 display should compose into an owned off-screen framebuffer'
+  'P4 display should fall back to the owned off-screen framebuffer when no panel buffer is free'
 )
 assert.doesNotMatch(
   preferredFrameBuffer,
@@ -151,22 +155,28 @@ assert.match(
   'P4 ILI9881C driver should use the panel-facing bit depth'
 )
 
-// Two scanout buffers, not one. A single buffer cannot tear-free present a
-// full-screen change, but two only work if the stale-content problem is solved
-// explicitly: after a flip the newly scanned buffer holds the PREVIOUS frame,
-// so the code must republish UI writes onto the buffer now being scanned rather
-// than assuming a partial draw_bitmap landed everywhere. Both halves are pinned
-// together -- raising the count without the follow-the-scanned-buffer step is
-// what leaves stale frames visible.
+// Three scanout buffers. With two, every flip waited for the refresh that
+// released the old front; the third lets the next frame start while the panel
+// still sends it. More than one buffer only works if the stale-content problem
+// is solved explicitly: each buffer records what it missed while it was not the
+// one drawn into, and only those areas are repainted when it is reused. Both
+// halves are pinned together -- raising the count without the per-buffer stale
+// tracking is what leaves stale frames visible.
 assert.match(
   displaySource,
-  /constexpr\s+int\s+kDpiFrameBufferCount\s*=\s*2\s*;/,
-  'P4 DPI should double-buffer scanout so a full-screen present can flip instead of tearing'
+  /constexpr\s+int\s+kDpiFrameBufferCount\s*=\s*3\s*;/,
+  'P4 DPI should triple-buffer scanout so a flip never waits for the old front to be released'
 )
 
 assert.match(
   displaySource,
-  /panelFrameBuffer_ = panelFrameBuffers_\[back\];/,
+  /panelBufferStaleCount_\[kDpiFrameBufferCount\]/,
+  'every scanout buffer must track the areas it missed while another buffer was drawn into'
+)
+
+assert.match(
+  displaySource,
+  /panelFrameBuffer_ = panelFrameBuffers_\[index\];/,
   'after a flip, UI writes must follow the buffer the DSI is now scanning'
 )
 
@@ -256,10 +266,12 @@ assert.doesNotMatch(
 // shape: an added second call would otherwise slip past a shape-only match.
 const drawBitmapCalls = displaySource.match(/esp_lcd_panel_draw_bitmap\([^;]*\)/g) ?? []
 assert.equal(drawBitmapCalls.length, 1, 'the only draw_bitmap on this board is the scanout flip')
+const flipToBuffer =
+  displaySource.match(/bool flipPanelToBufferLocked\(std::uint16_t \*buffer, bool syncFullFrame\)\n\t\{[\s\S]*?\n\t\}/)?.[0] ?? ''
 assert.match(
-  drawBitmapCalls[0],
-  /esp_lcd_panel_draw_bitmap\(panel_, 0, 0, kNativeWidth, kNativeHeight, panelFrameBuffers_\[back\]\)/,
-  'the flip must hand the driver one of its own full-size scanout buffers'
+  flipToBuffer,
+  /const int index = panelFrameBufferIndex\(buffer\);\s*if \(index < 0\) return false;[\s\S]*?esp_lcd_panel_draw_bitmap\(panel_, 0, 0, xEnd, yEnd, buffer\)/,
+  'the flip must hand the driver one of its own scanout buffers, never other memory'
 )
 
 assert.match(
@@ -270,7 +282,7 @@ assert.match(
 
 assert.match(
   displaySource,
-  /presentClearFillCirclesFrame\(\s*current\s*\)/,
+  /presentClearFillCirclesFrame\(\s*current\s*,/,
   'P4 clear+circle animation should draw into the active framebuffer and present by cache sync or PPA'
 )
 
@@ -286,18 +298,15 @@ assert.doesNotMatch(
   'P4 clear+circle animation should not split direct scanout into thousands of cache-line writebacks or render through the slow non-cacheable PSRAM alias'
 )
 
-// The fast path is now additionally gated on being WORTH taking -- an
-// incremental circle redraw loses to a plain raster once the dirty area grows --
-// so match the predicate, not the exact conjunction.
 assert.match(
   displaySource,
-  /if\s*\(isFastClearFillCirclesFrame\(current\)\s*&&\s*incrementalCirclePathBeneficial\(current\)\)/,
+  /isFastClearFillCirclesFrame\(current\)\)\s*\{\s*prepareDrawingTarget\(false\);\s*const bool ok = presentClearFillCirclesFrame\(current,/,
   'P4 present fast path should render directly into the active framebuffer when it is worth it'
 )
 
 assert.match(
   displaySource,
-  /rasterPresentRegion\(current,\s*region\);\s*ok\s*=\s*flushNativeLogicalRect\(region\);/,
+  /rasterPresentRegion\(current,\s*region\);\s*(?:const bool )?ok\s*=\s*flushPreparedLogicalRects\(&region,\s*1\);/,
   'P4 generic present should raster into the active framebuffer and then flush/sync that framebuffer'
 )
 
@@ -344,7 +353,7 @@ assert.doesNotMatch(
 // still writes straight into the active framebuffer with no staging copy.
 assert.match(
   displaySource,
-  /std::uint16_t \*rasterTarget =\s*\n\s*frameBuffer_ \+ static_cast<std::size_t>\(part\.torus\.y0 \+ r\) \* logicalStride_ \+ part\.torus\.x0;[\s\S]*?rasterFrameRowsStrided\(rasterTarget,/,
+  /PresentRasterBand job\{\s*frameBuffer_ \+ static_cast<std::size_t>\(part\.torus\.y0\) \* logicalStride_ \+ part\.torus\.x0,\s*logicalStride_,/,
   'P4 generic present should raster every dirty region directly into the active framebuffer'
 )
 
@@ -386,7 +395,7 @@ assert.match(
 
 assert.match(
   displaySource,
-  /if\s*\(\s*needsFullPhysicalFlush_\s*\)\s*\{[\s\S]*?flushNativeLogicalRect\(\s*\{0,\s*0,\s*logicalWidth\(\)\s*-\s*1,\s*logicalHeight\(\)\s*-\s*1\}\s*\)/,
+  /if\s*\(\s*needsFullPhysicalFlush_\s*\)\s*\{[\s\S]*?present::Rect fullRect\{0,\s*0,\s*logicalWidth\(\)\s*-\s*1,\s*logicalHeight\(\)\s*-\s*1\};\s*const bool ok = flushPreparedLogicalRects\(&fullRect,\s*1\)/,
   'P4 Display::flushRects should also turn the first partial flush into a full physical flush'
 )
 

@@ -39,9 +39,6 @@ bool mountSdCard()
 {
 	if (g_attempted) return g_mounted;
 	g_attempted = true;
-#if GEA_CUSTOM_TARGET_ACTIVE && !GEA_BOARD_HAS_MICROSD
-	return false;
-#endif
 
 	// Reuse an existing mount (e.g. the camera already mounted /sdcard).
 	struct stat st {};
@@ -53,22 +50,6 @@ bool mountSdCard()
 	sdmmc_host_t host = SDMMC_HOST_DEFAULT();
 	host.slot = SDMMC_HOST_SLOT_0;             // the SD's slot (the hosted WiFi has slot 1)
 	sdmmc_slot_config_t slot = SDMMC_SLOT_CONFIG_DEFAULT();
-#if GEA_CUSTOM_TARGET_ACTIVE
-	// A composed board's slot (storage.microSD): SD_MMC 1-bit at the 20 MHz
-	// default speed over board-length lines, the card on VDD_3V3 rather than an
-	// on-chip LDO channel. Only CLK, CMD and D0 come from the definition.
-	host.max_freq_khz = SDMMC_FREQ_DEFAULT;
-	host.flags = SDMMC_HOST_FLAG_1BIT;
-	slot.width = 1;
-	slot.clk = gea::platform::board::storage.clk;
-	slot.cmd = gea::platform::board::storage.cmd;
-	slot.d0 = gea::platform::board::storage.data0;
-	slot.d1 = GPIO_NUM_NC;
-	slot.d2 = GPIO_NUM_NC;
-	slot.d3 = GPIO_NUM_NC;
-	slot.cd = SDMMC_SLOT_NO_CD;
-	slot.wp = SDMMC_SLOT_NO_WP;
-#else
 	host.max_freq_khz = SDMMC_FREQ_HIGHSPEED;  // 40 MHz
 	// On-chip LDO (chan 4) powers the SD I/O rail; card init drives voltage through it.
 	sd_pwr_ctrl_ldo_config_t ldo = {};
@@ -84,7 +65,6 @@ bool mountSdCard()
 	slot.d1 = static_cast<gpio_num_t>(40);
 	slot.d2 = static_cast<gpio_num_t>(41);
 	slot.d3 = static_cast<gpio_num_t>(42);
-#endif
 	slot.flags |= SDMMC_SLOT_FLAG_INTERNAL_PULLUP;
 
 	// Add slot 0 to the EXISTING controller (esp_hosted's). NOT sdmmc_host_init().
