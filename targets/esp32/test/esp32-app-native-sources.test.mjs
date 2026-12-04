@@ -55,9 +55,19 @@ assert.match(
 // generated at build time, so it has no checked-in sdkconfig.defaults and never
 // should. Presence of a top-level CMakeLists.txt is what makes a directory a
 // project, so filter on that rather than on the esp32- name prefix alone.
+// Boards live at <chip>/<vendor>/<board> and chip bases at <chip>/base, so the
+// projects are found by walking each esp32-<chip> folder, not by its top level.
+const findProjects = (rel, depth) =>
+  readdirSync(join(targetsRoot, rel), { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && !['main', 'build', 'test', 'tools', 'managed_components'].includes(entry.name))
+    .flatMap((entry) => {
+      const name = join(rel, entry.name)
+      if (existsSync(join(targetsRoot, name, 'CMakeLists.txt'))) return [{ name }]
+      return depth > 1 ? findProjects(name, depth - 1) : []
+    })
 const esp32TargetDirectories = readdirSync(targetsRoot, { withFileTypes: true })
   .filter((entry) => entry.isDirectory() && entry.name.startsWith('esp32-'))
-  .filter((entry) => existsSync(join(targetsRoot, entry.name, 'CMakeLists.txt')))
+  .flatMap((entry) => findProjects(entry.name, 2))
 
 assert.ok(esp32TargetDirectories.length > 0, 'expected at least one ESP32 IDF project directory')
 

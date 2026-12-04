@@ -20,8 +20,8 @@ for (const [name, target] of Object.entries(targets)) {
 
 const hostSources = readFileSync(join(repoRoot, 'targets/esp32/host_sources.cmake'), 'utf8').replace(/\r\n/g, '\n')
 const rp2350Targets = [
-  'targets/rp2350-tufty-2350/CMakeLists.txt',
-  'targets/rp2350-waveshare-touch-amoled-2.41/CMakeLists.txt'
+  'targets/rp2350/pimoroni/tufty-2350/CMakeLists.txt',
+  'targets/rp2350/waveshare/touch-amoled-2.41/CMakeLists.txt'
 ].map((file) => readFileSync(join(repoRoot, file), 'utf8').replace(/\r\n/g, '\n')).join('\n')
 assert.match(hostSources, /"\$\{GEA_HOST\}\/host\/fetch\.cpp"/, 'ESP32 host sources should come from @geastack/host')
 assert.doesNotMatch(hostSources, /lib\/gea-embedded/, 'ESP32 host sources should not assume a source checkout')
