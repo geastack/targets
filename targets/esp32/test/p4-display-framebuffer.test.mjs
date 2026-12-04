@@ -5,15 +5,15 @@ const nativeWidth = 720
 const nativeHeight = 1280
 const framebufferPixels = nativeWidth * nativeHeight
 const displaySource = readFileSync(
-  new URL('../../../targets/esp32-p4-waveshare-touch-lcd-7/main/display.cpp', import.meta.url),
+  new URL('../../../targets/esp32-p4/waveshare/touch-lcd-7/main/display.cpp', import.meta.url),
   'utf8'
 ).replace(/\r\n/g, '\n')
 const boardCmake = readFileSync(
-  new URL('../../../targets/esp32-p4-waveshare-touch-lcd-7/main/CMakeLists.txt', import.meta.url),
+  new URL('../../../targets/esp32-p4/waveshare/touch-lcd-7/main/CMakeLists.txt', import.meta.url),
   'utf8'
 ).replace(/\r\n/g, '\n')
 const sdkconfigDefaults = readFileSync(
-  new URL('../../../targets/esp32-p4-waveshare-touch-lcd-7/sdkconfig.defaults', import.meta.url),
+  new URL('../../../targets/esp32-p4/waveshare/touch-lcd-7/sdkconfig.defaults', import.meta.url),
   'utf8'
 ).replace(/\r\n/g, '\n')
 const frameSchedulerSource = readFileSync(

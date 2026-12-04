@@ -75,29 +75,29 @@ where that definition names the display.
 | `esp32-s3-elecrow-crowpanel-advance-7.0` | ESP32-S3 | `esp32-s3-touch-amoled-2.06` | rgb_panel RGB 800×480 |  |
 | `esp32-s3-touch-amoled-2.06` | ESP32-S3 | `esp32-s3-touch-amoled-2.06` |  |  |
 | `esp32-s3-touch-amoled-1.8` | ESP32-S3 | `esp32-s3-touch-amoled-1.8` |  |  |
-| `esp32-s3-lilygo-t-display-s3-long` | ESP32-S3 | `esp32-s3-lilygo-t-display-s3-long` |  | [README](targets/esp32-s3-lilygo-t-display-s3-long/README.md) |
+| `esp32-s3-lilygo-t-display-s3-long` | ESP32-S3 | `esp32-s3-lilygo-t-display-s3-long` |  | [README](targets/esp32-s3/lilygo/t-display-s3-long/README.md) |
 | `esp32-s3-touch-amoled-1.75` | ESP32-S3 | `esp32-s3-touch-amoled-1.75` |  |  |
 | `esp32-s3-touch-amoled-1.75c` | ESP32-S3 | `esp32-s3-touch-amoled-1.75c` |  |  |
 | `esp32-s3-epaper-1.54` | ESP32-S3 | `esp32-s3-epaper-1.54` |  |  |
 | `esp32-s3-lilygo-t5-epaper-4.7` | ESP32-S3 | `esp32-s3-lilygo-t5-epaper-4.7` |  |  |
-| `esp32-m5stack-m5paper` | ESP32 | `esp32-m5stack-m5paper` |  | [README](targets/esp32-m5stack-m5paper/README.md) |
-| `esp32-s3-m5stack-sticks3` | ESP32-S3 | `esp32-s3-m5stack-sticks3` |  | [README](targets/esp32-s3-m5stack-sticks3/README.md) |
+| `esp32-m5stack-m5paper` | ESP32 | `esp32-m5stack-m5paper` |  | [README](targets/esp32-classic/m5stack/m5paper/README.md) |
+| `esp32-s3-m5stack-sticks3` | ESP32-S3 | `esp32-s3-m5stack-sticks3` |  | [README](targets/esp32-s3/m5stack/sticks3/README.md) |
 | `esp32-s3-elecrow-rotary-2.1` | ESP32-S3 | `esp32-s3-elecrow-rotary-2.1` |  |  |
 | `esp32-p4-waveshare-touch-lcd-7` | ESP32-P4 | `esp32-p4-waveshare-touch-lcd-7` |  |  |
-| `esp32-p4-m5stack-tab5` | ESP32-P4 | `esp32-p4-m5stack-tab5` |  | [README](targets/esp32-p4-m5stack-tab5/README.md) |
+| `esp32-p4-m5stack-tab5` | ESP32-P4 | `esp32-p4-m5stack-tab5` |  | [README](targets/esp32-p4/m5stack/tab5/README.md) |
 | `esp32-p4-waveshare-touch-lcd-3.5` | ESP32-P4 | `esp32-p4-waveshare-touch-lcd-3.5` |  |  |
 | `esp32-p4` | ESP32-P4 | `esp32-p4` |  | composable base |
 | `esp32-p4-elecrow-crowpanel-advanced-5.0` | ESP32-P4 | `esp32-p4` | rgb_panel RGB 800×480 |  |
-| `rp2350-waveshare-touch-amoled-2.41` | RP2350 | `rp2350-waveshare-touch-amoled-2.41` |  | [README](targets/rp2350-waveshare-touch-amoled-2.41/README.md) |
-| `rp2350-tufty-2350` | RP2350 | `rp2350-tufty-2350` |  | [README](targets/rp2350-tufty-2350/README.md) |
-| `esp32-s3-m5stack-papers3` | ESP32-S3 | `esp32-s3-m5stack-papers3` |  | [README](targets/esp32-s3-m5stack-papers3/README.md) |
-| `esp32-s3-touch-amoled-2.41` | ESP32-S3 | `esp32-s3-touch-amoled-2.41` |  | [README](targets/esp32-s3-touch-amoled-2.41/README.md) |
+| `rp2350-waveshare-touch-amoled-2.41` | RP2350 | `rp2350-waveshare-touch-amoled-2.41` |  | [README](targets/rp2350/waveshare/touch-amoled-2.41/README.md) |
+| `rp2350-tufty-2350` | RP2350 | `rp2350-tufty-2350` |  | [README](targets/rp2350/pimoroni/tufty-2350/README.md) |
+| `esp32-s3-m5stack-papers3` | ESP32-S3 | `esp32-s3-m5stack-papers3` |  | [README](targets/esp32-s3/m5stack/papers3/README.md) |
+| `esp32-s3-touch-amoled-2.41` | ESP32-S3 | `esp32-s3-touch-amoled-2.41` |  | [README](targets/esp32-s3/waveshare/touch-amoled-2.41/README.md) |
 | `esp32-s3-waveshare-touch-lcd-4b` | ESP32-S3 | `esp32-s3-touch-amoled-2.06` | rgb_panel RGB 480×480 | [docs/WAVESHARE-LCD-4B.md](docs/WAVESHARE-LCD-4B.md) |
 | `esp32-s3-touch-lcd-3.5b` | ESP32-S3 | `esp32-s3-touch-lcd-3.5b` |  |  |
 | `esp32-s3-touch-lcd-3.49` | ESP32-S3 | `esp32-s3-touch-lcd-3.49` |  |  |
-| `esp32-s31-espressif-mosaico` | ESP32-S31 | `esp32-s31-espressif-mosaico` |  | [README](targets/esp32-s31-espressif-mosaico/README.md) |
-| `esp32-s3-m5stack-stopwatch` | ESP32-S3 | `esp32-s3-m5stack-stopwatch` |  | [README](targets/esp32-s3-m5stack-stopwatch/README.md) |
-| `esp32-s3-touch-lcd-1.54` | ESP32-S3 | `esp32-s3-touch-lcd-1.54` |  | [README](targets/esp32-s3-touch-lcd-1.54/README.md) |
+| `esp32-s31-espressif-mosaico` | ESP32-S31 | `esp32-s31-espressif-mosaico` |  | [README](targets/esp32-s31/espressif/mosaico/README.md) |
+| `esp32-s3-m5stack-stopwatch` | ESP32-S3 | `esp32-s3-m5stack-stopwatch` |  | [README](targets/esp32-s3/m5stack/stopwatch/README.md) |
+| `esp32-s3-touch-lcd-1.54` | ESP32-S3 | `esp32-s3-touch-lcd-1.54` |  | [README](targets/esp32-s3/waveshare/touch-lcd-1.54/README.md) |
 | `esp32-s3-touch-amoled-2.06-sh8601` | ESP32-S3 | `esp32-s3-touch-amoled-2.06` | sh8601 QSPI 410×502 | [panel variant](#amoled-206-panel-variant) |
 
 ## App-local custom targets

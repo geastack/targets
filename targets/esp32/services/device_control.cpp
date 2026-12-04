@@ -2704,7 +2704,7 @@ void handleDiagnosticUpload(char *&cursor)
 // Optional per-target GEADEV command extension. The weak default (defined at the
 // end of this file, outside the namespace) returns false; a target that wants
 // extra commands — e.g. the ESP32-P4 camera capture (CAMSTILL / CAMCLIP) in
-// targets/esp32-p4-waveshare-touch-lcd-7/main/camera.cpp — provides a strong
+// targets/esp32-p4/waveshare/touch-lcd-7/main/camera.cpp — provides a strong
 // override. Receives the command token plus the remaining argument cursor.
 extern "C" bool geaHandleExtraDevCommand(const char *command, char *args);
 

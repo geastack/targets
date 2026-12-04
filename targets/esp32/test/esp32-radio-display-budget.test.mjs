@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 const repoRoot = fileURLToPath(new URL('../../..', import.meta.url)).replace(/[\\/]$/, '')
 const display = readFileSync(`${repoRoot}/targets/esp32/display.cpp`, 'utf8').replace(/\r\n/g, '\n')
 const launcher = readFileSync(
-  `${repoRoot}/targets/esp32-s3-touch-amoled-2.06/main/launcher_button.cpp`,
+  `${repoRoot}/targets/esp32-s3/waveshare/touch-amoled-2.06/main/launcher_button.cpp`,
   'utf8'
 ).replace(/\r\n/g, '\n')
 
