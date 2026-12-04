@@ -216,7 +216,7 @@
   },
   "esp32-p4": {
     "adapter": "esp32-idf",
-    "targetPath": "targets/esp32-p4-waveshare-touch-lcd-7",
+    "targetPath": "targets/esp32-p4",
     "flashSize": "32MB",
     "appPlatform": "esp32",
     "idfTarget": "esp32p4",
@@ -226,7 +226,7 @@
   },
   "esp32-p4-elecrow-crowpanel-advanced-5.0": {
     "adapter": "esp32-idf",
-    "targetPath": "targets/esp32-p4-waveshare-touch-lcd-7",
+    "targetPath": "targets/esp32-p4",
     "definition": "targets/esp32-p4-elecrow-crowpanel-advanced-5.0.json",
     "flashSize": "16MB",
     "appPlatform": "esp32",

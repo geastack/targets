@@ -2,9 +2,18 @@
 CONFIG_IDF_TARGET="esp32p4"
 CONFIG_IDF_TARGET_ESP32P4=y
 
-# Flash: 32 MB (Waveshare ESP32-P4-WIFI6-Touch-LCD-7)
+# Flash: 32 MB (Waveshare ESP32-P4-WIFI6-Touch-LCD-7). Flash, code placement and
+# cache as Waveshare's own firmware for this board runs them
+# (ESP32-P4-WIFI6-Touch-LCD-X examples/esp-idf/08_lvgl_demo_v9): QIO at 80 MHz,
+# code and rodata executed from PSRAM, the 256 KB L2 cache with 128-byte lines.
+# At DIO 40 MHz without them a moving bubble-grid frame took 25-35 ms to raster;
+# with them 13-21 ms.
 CONFIG_ESPTOOLPY_FLASHSIZE_32MB=y
-CONFIG_ESPTOOLPY_FLASHFREQ_40M=y
+CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
+CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+CONFIG_SPIRAM_XIP_FROM_PSRAM=y
+CONFIG_CACHE_L2_CACHE_256KB=y
+CONFIG_CACHE_L2_CACHE_LINE_128B=y
 
 # The first Waveshare ESP32-P4-WIFI6-Touch-LCD-7 unit reports ESP32-P4 rev
 # v1.3. ESP-IDF defaults to rev v3.1+, whose bootloader rejects this board.

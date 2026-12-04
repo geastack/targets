@@ -8,11 +8,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <new>
 #include <utility>
+#include <vector>
 
 #include "driver/ledc.h"
 #include "driver/ppa.h"
@@ -27,32 +29,24 @@
 #include "esp_ldo_regulator.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_private/esp_cache_private.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "hal/cache_hal.h"
+#include "hal/cache_ll.h"
 
 namespace platform_display = gea::platform::display;
 namespace orientation_detail = gea::framework::display::detail;
 namespace pixel = gea::framework::graphics::pixel;
 namespace present = gea::framework::display_present;
 
+extern "C" bool gea_render_parallel_submit(void (*fn)(void *, int, int), void *ctx, int y0, int y1);
+extern "C" void gea_render_parallel_wait();
+
 namespace gea::platform::esp32_p4_waveshare::display {
 
 namespace {
-
-// Floor square root, the one engine/canvas.cpp's CanvasMath uses for a circle
-// row's half width, so a batched circle covers the pixels the canvas would.
-int integerSqrt(int n)
-{
-	if (n <= 0) return 0;
-	int x = n;
-	int y = (x + 1) / 2;
-	while (y < x) {
-		x = y;
-		y = (x + n / x) / 2;
-	}
-	return x;
-}
 
 constexpr const char *kTag = "waveshare_p4_display";
 constexpr int kNativeWidth = platform_display::kNativeWidth;
@@ -61,37 +55,85 @@ constexpr int kMaxLogicalWidth = kNativeHeight > kNativeWidth ? kNativeHeight : 
 constexpr int kMaxLogicalHeight = kNativeHeight;
 constexpr int kMaxPixels = kNativeWidth * kNativeHeight;
 constexpr int kFlushRowsDefault = 64;
+// Portrait tile frames raster in bands small enough to stay in L1 (720 px x
+// 16 rows = 23 KB): the base clear and the draws over it then touch each PSRAM
+// line once, instead of the clear fetching lines a 92 KB band evicts before
+// the draws rewrite them.
+constexpr int kTileBandRows = 16;
 constexpr int kDsiLaneCount = 2;
 constexpr float kDsiLaneBitrateMbps = 1000.0f;
 constexpr float kDpiClockMhz = 80.0f;
 constexpr pixel::Format kFramebufferPixelFormat = pixel::Format::Rgb565;
 constexpr pixel::Format kDsiOutputPixelFormat = pixel::Format::Rgb565;
 constexpr int kPanelBitsPerPixel = pixel::bitsPerPixel(kDsiOutputPixelFormat);
-// Two DPI scanout framebuffers: a full-screen producer (the camera) can write the
-// non-scanned (back) buffer and flip it in at vblank — tear-free — instead of writing
-// the live buffer mid-scan. The UI / windowed modes keep using whichever buffer is
-// currently scanned (single-buffer), so only a full-screen direct producer pays for
-// the second buffer's PSRAM.
-constexpr int kDpiFrameBufferCount = 2;
+// Three DPI scanout framebuffers. Native portrait UI renders into a buffer that is
+// neither scanned nor queued, syncs touched row bands, then swaps the DPI framebuffer
+// index; full-screen direct producers (camera/tile paths) use the same back-buffer
+// flip model. With two, every flip waited for the refresh that released the old
+// front; the third lets the next frame start while the panel still sends it.
+constexpr int kDpiFrameBufferCount = 3;
 constexpr int kDsiPhyLdoChannel = 3;
 constexpr int kDsiPhyLdoVoltageMv = 2500;
 constexpr ledc_channel_t kBacklightLedcChannel = LEDC_CHANNEL_1;
 constexpr ledc_timer_t kBacklightLedcTimer = LEDC_TIMER_1;
 constexpr int kBacklightLedcMaxDuty = 1023;
 constexpr int kMaxPresentRects = 16;
+constexpr int kMaxFlushRects = 64;
+constexpr int kCircleDeltaMax = 96;
+constexpr int kCircleDeltaMaxShift = 16;
+constexpr int kCircleSpanCacheMaxRadius = 256;
+constexpr int kCpuPanelMapFlushMaxPixels = 4096;
 constexpr int kOwnedFrameBufferPixels = kMaxPixels;
+#ifndef GEA_EMBEDDED_RENDER_PARALLEL_MIN_ROWS
+#define GEA_EMBEDDED_RENDER_PARALLEL_MIN_ROWS 96
+#endif
+#ifndef GEA_EMBEDDED_RENDER_PARALLEL_MIN_PIXELS
+#define GEA_EMBEDDED_RENDER_PARALLEL_MIN_PIXELS 65536
+#endif
+constexpr int kPresentParallelMinRows = GEA_EMBEDDED_RENDER_PARALLEL_MIN_ROWS;
+constexpr int kPresentParallelMinPixels = GEA_EMBEDDED_RENDER_PARALLEL_MIN_PIXELS;
+constexpr std::uint32_t kAsyncPresentStackBytes = 12288;
 
 struct PanelCoord {
 	int x = 0;
 	int y = 0;
 };
 
-struct PanelInitCommand {
-	int cmd = 0;
-	std::uint8_t data[3] = {};
-	std::size_t dataBytes = 0;
-	unsigned int delayMs = 0;
+struct PresentRasterBand {
+	std::uint16_t *base = nullptr;
+	int stridePixels = 0;
+	int regionX0 = 0;
+	int regionWidth = 0;
+	int logicalY0 = 0;
+	int displayHeight = 0;
+	int maxRows = 1;
+	const present::Frame *frame = nullptr;
 };
+
+void rasterPresentBandRows(PresentRasterBand &job, int row0, int row1)
+{
+	if (!job.base || !job.frame || job.regionWidth <= 0 || job.maxRows <= 0 || row0 > row1) return;
+	for (int r = row0; r <= row1; r += job.maxRows) {
+		int rows = job.maxRows;
+		if (r + rows > row1 + 1) rows = row1 - r + 1;
+		std::uint16_t *target = job.base + static_cast<std::size_t>(r) * job.stridePixels;
+		present::rasterFrameRowsStrided(target,
+		                                job.stridePixels,
+		                                job.regionX0,
+		                                job.regionWidth,
+		                                job.logicalY0 + r,
+		                                rows,
+		                                job.displayHeight,
+		                                *job.frame);
+	}
+}
+
+void rasterPresentBandThunk(void *ctx, int y0, int y1)
+{
+	auto *job = static_cast<PresentRasterBand *>(ctx);
+	if (!job) return;
+	rasterPresentBandRows(*job, y0, y1);
+}
 
 constexpr lcd_color_format_t lcdColorFormat(pixel::Format format)
 {
@@ -106,6 +148,13 @@ constexpr lcd_color_format_t lcdColorFormat(pixel::Format format)
 	}
 	return LCD_COLOR_FMT_RGB565;
 }
+
+struct PanelInitCommand {
+	int cmd = 0;
+	std::uint8_t data[3] = {};
+	std::size_t dataBytes = 0;
+	unsigned int delayMs = 0;
+};
 
 static constexpr PanelInitCommand kWaveshareIli9881cInitCommands[] = {
 	{0xFF, {0x98, 0x81, 0x03}, 3, 0},
@@ -366,6 +415,18 @@ present::Rect clampLogicalRect(present::Rect rect, int width, int height)
 	return rect;
 }
 
+int integerSqrt(int n)
+{
+	if (n <= 0) return 0;
+	int x = n;
+	int y = (x + 1) / 2;
+	while (y < x) {
+		x = y;
+		y = (x + n / x) / 2;
+	}
+	return x;
+}
+
 present::Rect physicalBoundsForLogicalRect(const present::Rect &logical)
 {
 	if (!present::valid(logical)) return {};
@@ -383,6 +444,12 @@ present::Rect physicalBoundsForLogicalRect(const present::Rect &logical)
 		if (corner.y > out.y1) out.y1 = corner.y;
 	}
 	return present::clampAndAlign(out, kNativeWidth, kNativeHeight);
+}
+
+long long rectArea64(const present::Rect &rect)
+{
+	if (!present::valid(rect)) return 0;
+	return static_cast<long long>(rect.x1 - rect.x0 + 1) * (rect.y1 - rect.y0 + 1);
 }
 
 }  // namespace
@@ -437,13 +504,16 @@ public:
 
 	gea::framework::graphics::Canvas *canvas()
 	{
-		if (!frameBuffer_) init();
+		waitForAsyncPresent();
+		notePanelWrite();
+		prepareDrawingTarget();
 		return &replayCanvas();
 	}
 
 	// Public accessor: is canvas() the panel scanout buffer (no logical->panel
 	// rotation)? Used by the camera direct-present to skip the rotate-flush.
 	bool framebufferIsPanelDirect() const { return usingPanelFrameBufferDirectly(); }
+	bool snapshotPrefersPresented() const { return panelDirectActive_ && panelFrameBuffers_[scannedFbIndex_] != nullptr; }
 
 	// The portrait scanout buffer the camera can PPA straight into for its preview
 	// rect. Valid whenever the panel framebuffer is the un-rotated portrait scanout
@@ -452,6 +522,7 @@ public:
 	bool panelScanoutSurface(std::uint16_t **outBuffer, int *outW, int *outH) const
 	{
 		using gea::framework::display::DisplayOrientation;
+		notePanelWrite();
 		if (!panelFrameBuffer_ ||
 		    orientation_detail::DisplayOrientationState::orientation() != DisplayOrientation::PortraitPrimary ||
 		    logicalStride_ != kNativeWidth) {
@@ -473,6 +544,7 @@ public:
 	                       int *outRotSteps, int *outFlip) const
 	{
 		if (!panelFrameBuffer_) return false;
+		notePanelWrite();
 		present::Rect logical{logicalX, logicalY, logicalX + logicalW - 1, logicalY + logicalH - 1};
 		logical = clampLogicalRect(logical, logicalWidth(), logicalHeight());
 		if (!present::valid(logical)) return false;
@@ -487,7 +559,14 @@ public:
 		// carrying the surrounding UI into the back buffer, so it writes the live buffer.
 		const bool coversPanel = panel.x0 == 0 && panel.y0 == 0 && panelW == kNativeWidth && panelH == kNativeHeight;
 		const bool canFlip = coversPanel && panelFrameBuffers_[1] != nullptr;
-		if (outBuf) *outBuf = canFlip ? panelFrameBuffers_[1 - scannedFbIndex_] : panelFrameBuffer_;
+		if (outBuf) {
+			std::uint16_t *target = panelFrameBuffer_;
+			if (canFlip) {
+				const int writable = const_cast<DisplayBackend *>(this)->selectWritablePanelFrameBufferLocked(true);
+				if (writable >= 0) target = panelFrameBuffers_[writable];
+			}
+			*outBuf = target;
+		}
 		if (outFlip) *outFlip = canFlip ? 1 : 0;
 		if (outBufW) *outBufW = kNativeWidth;
 		if (outBufH) *outBufH = kNativeHeight;
@@ -507,32 +586,53 @@ public:
 	}
 
 	// Flip the just-written back buffer in at the next vblank (tear-free). The producer
-	// PPA-wrote panelFrameBuffers_[1 - scannedFbIndex_] (returned by panelDirectTarget with
+	// PPA-wrote a writable panel framebuffer (returned by panelDirectTarget with
 	// outFlip=1); draw_bitmap with a pointer inside an internal fb does no copy, it cache-
 	// syncs the rows and swaps cur_fb_index, which the DSI DMA picks up at the frame restart.
 	void flipPanelToBack()
 	{
 		if (!panel_ || panelFrameBuffers_[1] == nullptr) return;
-		const int back = 1 - scannedFbIndex_;
-		esp_lcd_panel_draw_bitmap(panel_, 0, 0, kNativeWidth, kNativeHeight, panelFrameBuffers_[back]);
-		scannedFbIndex_ = back;
-		panelFrameBuffer_ = panelFrameBuffers_[back];  // UI writes follow the scanned buffer
+		notePanelWrite();
+		const int back = selectWritablePanelFrameBufferLocked(true);
+		if (back < 0) return;
+		if (flipPanelToBufferLocked(panelFrameBuffers_[back], true)) {
+			resetPanelBackBufferCoherenceLocked();
+			lastFlipUs_ = esp_timer_get_time();
+		}
+	}
+
+	void flipPanelToBack(std::uint16_t *buffer)
+	{
+		if (!panel_ || panelFrameBuffers_[1] == nullptr || !buffer) return;
+		const int index = panelFrameBufferIndex(buffer);
+		if (index < 0 || index == scannedFbIndex_) return;
+		if (flipPanelToBufferLocked(buffer, true)) {
+			resetPanelBackBufferCoherenceLocked();
+			lastFlipUs_ = esp_timer_get_time();
+			panelDirectActive_ = true;
+			previousPresentValid_ = false;
+			frameBufferCoherent_ = false;
+		}
 	}
 
 	gea::framework::graphics::Canvas *drawingCanvas()
 	{
-		if (!frameBuffer_) init();
+		waitForAsyncPresent();
+		notePanelWrite();
+		prepareDrawingTarget();
 		return &replayCanvas();
 	}
 
 	void applyOrientation()
 	{
+		notePanelWrite();
 		take();
 		bindCanvasLocked();
 		if (!frameBuffer_) {
 			give();
 			return;
 		}
+		resetPanelBackBufferCoherenceLocked();
 		std::memset(frameBuffer_, 0, static_cast<std::size_t>(kMaxPixels) * sizeof(std::uint16_t));
 		canvas_.markDirty(0, 0, logicalWidth() - 1, logicalHeight() - 1);
 		previousPresentValid_ = false;
@@ -552,8 +652,11 @@ public:
 
 	void clearNoFlush()
 	{
+		notePanelWrite();
 		if (!frameBuffer_) init();
 		take();
+		bindCanvasLocked();
+		resetPanelBackBufferCoherenceLocked();
 		std::memset(frameBuffer_, 0, static_cast<std::size_t>(kMaxPixels) * sizeof(std::uint16_t));
 		canvas_.markDirty(0, 0, logicalWidth() - 1, logicalHeight() - 1);
 		previousPresentValid_ = false;
@@ -577,24 +680,33 @@ public:
 	void flush()
 	{
 		if (!init()) return;
+		if (asyncPresentInFlight_.load(std::memory_order_acquire)) return;
 		// While the panel-direct tile path owns the screen (full-frame flips of
 		// the scanout back buffer), the composed logical canvas is STALE — a
 		// flush here would paint it over the fresh tiles, alternating
 		// fresh/stale frames (white flicker while panning). The transition out
 		// of panel-direct re-arms a full flush explicitly.
 		if (panelDirectActive_) return;
+		notePanelWrite();
 		pathExternalFlush_++;
 		const bool fullPhysicalFlush = needsFullPhysicalFlush_;
 		if (!fullPhysicalFlush && !canvas_.dirty(nullptr, nullptr, nullptr, nullptr)) return;
 		const std::int64_t started = esp_timer_get_time();
-		gea::framework::graphics::CanvasDirtyRect dirtyRects[gea::framework::graphics::Canvas::kMaxDirtyRects];
+		present::Rect dirtyRects[kMaxFlushRects];
 		int dirtyCount = 0;
 		if (fullPhysicalFlush) {
 			dirtyRects[0] = {0, 0, logicalWidth() - 1, logicalHeight() - 1};
 			dirtyCount = 1;
 			ESP_LOGI(kTag, "first physical flush covers full logical frame %dx%d", logicalWidth(), logicalHeight());
 		} else {
-			dirtyCount = canvas_.dirtyRects(dirtyRects, gea::framework::graphics::Canvas::kMaxDirtyRects);
+			gea::framework::graphics::CanvasDirtyRect canvasRects[gea::framework::graphics::Canvas::kMaxDirtyRects];
+			const int canvasDirtyCount = canvas_.dirtyRects(canvasRects, gea::framework::graphics::Canvas::kMaxDirtyRects);
+			for (int i = 0; i < canvasDirtyCount; ++i) {
+				appendFlushRect(dirtyRects,
+				                &dirtyCount,
+				                kMaxFlushRects,
+				                {canvasRects[i].x0, canvasRects[i].y0, canvasRects[i].x1, canvasRects[i].y1});
+			}
 		}
 		if (!fullPhysicalFlush && dirtyCount <= 0) {
 			int x0 = 0;
@@ -602,19 +714,12 @@ public:
 			int x1 = -1;
 			int y1 = -1;
 			if (canvas_.dirty(&x0, &y0, &x1, &y1)) {
-				dirtyRects[0] = {x0, y0, x1, y1};
-				dirtyCount = 1;
+				appendFlushRect(dirtyRects, &dirtyCount, kMaxFlushRects, {x0, y0, x1, y1});
 			}
 		}
 		bool ok = true;
 		flushStats_.callCount++;
-		for (int i = 0; i < dirtyCount; ++i) {
-			const auto &rect = dirtyRects[i];
-			if (!flushNativeLogicalRect({rect.x0, rect.y0, rect.x1, rect.y1})) {
-				ok = false;
-				break;
-			}
-		}
+		ok = flushPreparedLogicalRects(dirtyRects, dirtyCount);
 		flushStats_.totalUs += esp_timer_get_time() - started;
 		if (ok) {
 			canvas_.resetDirty();
@@ -624,13 +729,16 @@ public:
 
 	void flushRects(const platform_display::DisplayFlushRect *rects, int count)
 	{
+		notePanelWrite();
+		waitForAsyncPresent();
 		if (!rects || count <= 0) return;
 		if (!init()) return;
 		if (needsFullPhysicalFlush_) {
 			const std::int64_t started = esp_timer_get_time();
 			flushStats_.callCount++;
 			ESP_LOGI(kTag, "first physical flush covers full logical frame %dx%d", logicalWidth(), logicalHeight());
-			const bool ok = flushNativeLogicalRect({0, 0, logicalWidth() - 1, logicalHeight() - 1});
+			present::Rect fullRect{0, 0, logicalWidth() - 1, logicalHeight() - 1};
+			const bool ok = flushPreparedLogicalRects(&fullRect, 1);
 			flushStats_.totalUs += esp_timer_get_time() - started;
 			if (ok) {
 				canvas_.resetDirty();
@@ -641,21 +749,24 @@ public:
 		const std::int64_t started = esp_timer_get_time();
 		bool ok = true;
 		flushStats_.callCount++;
+		present::Rect dirtyRects[kMaxFlushRects];
+		int dirtyCount = 0;
 		for (int i = 0; i < count; ++i) {
 			const auto &rect = rects[i];
-			if (!flushNativeLogicalRect({rect.x0, rect.y0, rect.x1, rect.y1})) {
-				ok = false;
-				break;
-			}
+			appendFlushRectExact(dirtyRects, &dirtyCount, kMaxFlushRects, {rect.x0, rect.y0, rect.x1, rect.y1});
 		}
+		ok = flushPreparedLogicalRects(dirtyRects, dirtyCount);
 		flushStats_.totalUs += esp_timer_get_time() - started;
 		if (ok) canvas_.resetDirty();
 	}
 
 	bool streamRect(int x, int y, int w, int h, platform_display::DisplayStreamRasterFn raster, void *user)
 	{
+		notePanelWrite();
+		waitForAsyncPresent();
 		if (!raster || w <= 0 || h <= 0) return false;
 		if (!init()) return false;
+		prepareDrawingTarget();
 		const int x0 = std::max(0, x);
 		const int y0 = std::max(0, y);
 		const int x1 = std::min(logicalWidth() - 1, x + w - 1);
@@ -690,10 +801,6 @@ public:
 	{
 		if (!commands || commandCount <= 0 || !init()) return false;
 		presentCalls_++;
-		if (presentCalls_ <= 3 || (presentCalls_ & 31) == 1) {
-			ESP_LOGI(kTag, "present paths: total=%d direct=%d general=%d externalFlush=%d rejected=%d",
-			         presentCalls_, pathDirect_, pathGeneral_, pathExternalFlush_, pathRejected_);
-		}
 		present::Frame current;
 		if (!present::extractFrame(commands, commandCount, current)) {
 			pathRejected_++;
@@ -748,74 +855,105 @@ public:
 			// If it was recent, wait for one refresh boundary before writing the
 			// buffer it released — otherwise the base fill paints the LIVE frame
 			// (white flashes while panning).
-			if (refreshDoneSem_ && lastFlipUs_ != 0 && esp_timer_get_time() - lastFlipUs_ < 20000) {
-				xSemaphoreTake(refreshDoneSem_, pdMS_TO_TICKS(40));
+			// Unchanged frame: the scanned buffer already shows it (an idle grid
+			// re-presents the same commands every tick; re-rastering it cost ~29ms
+			// of PSRAM writes per tick for no visible change).
+			if (tileRepeatGen_ == panelWriteGen_ && tileRepeatFb_ == scannedFbIndex_ &&
+			    lastTileFrame_.commands.size() == current.commands.size()) {
+				bool same = true;
+				for (std::size_t i = 0; i < current.commands.size() && same; ++i)
+					same = present::commandsEqual(current.commands[i], lastTileFrame_.commands[i]);
+				if (same) {
+					pathDirect_++;
+					canvas_.resetDirty();
+					return true;
+				}
 			}
-			std::uint16_t *back = panelFrameBuffers_[1 - scannedFbIndex_];
+			const int backIndex = selectWritablePanelFrameBufferLocked(true);
+			if (backIndex < 0) return false;
+			std::uint16_t *back = panelFrameBuffers_[backIndex];
+			const std::int64_t selectedUs = esp_timer_get_time();
 			const int height = logicalHeight();
 			const int width = logicalWidth();
-			const int maxRows = std::max(1, kFlushRowsDefault);
-			for (int row = 0; row < height; row += maxRows) {
-				int rows = maxRows;
-				if (row + rows > height) rows = height - row;
-				// Occlusion: when the band is fully covered by opaque tile blits,
-				// skip the base fill (command 0) — at ~100MB/s PSRAM bandwidth the
-				// fill's 1.8MB of throwaway writes per frame cost ~12ms alone.
-				std::size_t firstCommand = 0;
-				{
-					// Interval-union over x of commands spanning ALL of this band.
-					int covered = 0;
-					int spans[16][2];
-					int spanCount = 0;
-					for (std::size_t i = 1; i < current.commands.size() && spanCount < 16; ++i) {
-						const present::Command &c = current.commands[i];
-						const present::Rect b = present::commandBounds(c, width, height);
-						if (!present::valid(b) || b.y0 > row || b.y1 < row + rows - 1) continue;
-						spans[spanCount][0] = std::max(0, b.x0);
-						spans[spanCount][1] = std::min(width - 1, b.x1);
-						spanCount++;
-					}
-					// Sort the few spans by start (insertion sort) and union them.
-					for (int a = 1; a < spanCount; ++a) {
-						for (int b2 = a; b2 > 0 && spans[b2][0] < spans[b2 - 1][0]; --b2) {
-							std::swap(spans[b2][0], spans[b2 - 1][0]);
-							std::swap(spans[b2][1], spans[b2 - 1][1]);
-						}
-					}
-					int reach = 0;
-					for (int a = 0; a < spanCount; ++a) {
-						if (spans[a][0] > reach) break;
-						if (spans[a][1] + 1 > reach) reach = spans[a][1] + 1;
-					}
-					covered = reach >= width ? 1 : 0;
-					if (covered) firstCommand = 1;
+			const int maxRows = kTileBandRows;
+			// Incremental base clear: this buffer still holds the tile frame it was
+			// last flipped with (no other writer touched any panel buffer since --
+			// panelWriteGen_ unchanged), i.e. the clear color everywhere except that
+			// frame's command rects. Re-clearing just those rects replaces a 1.8MB
+			// memset (~13.6ms of PSRAM writes) with a few hundred KB.
+			TileInk &ink = tileInk_[backIndex];
+			const present::Command &base = current.commands[0];
+			TileBandJob job;
+			job.self = this;
+			job.frame = &current;
+			job.back = back;
+			job.width = width;
+			job.height = height;
+			job.maxRows = maxRows;
+			job.ink = (base.type == gea::platform::display::DisplayPresentCommandType::Clear && ink.gen == panelWriteGen_ &&
+			           ink.count >= 0 && ink.color == base.color)
+			              ? &ink
+			              : nullptr;
+			if (job.ink) tileIncrementalClears_++;
+			tileBounds_.resize(current.commands.size());
+			for (std::size_t i = 0; i < current.commands.size(); ++i)
+				tileBounds_[i] = present::commandBounds(current.commands[i], width, height);
+			job.bounds = tileBounds_.data();
+			// Both cores: the other core rasters the top half while this one
+			// rasters the bottom half (bands write disjoint rows; commands are
+			// read-only). PSRAM write latency, not bandwidth, bounds one core.
+			const std::int64_t rasterStartUs = esp_timer_get_time();
+			bool parallel = false;
+			gea_render_parallel_wait();
+			if (gea_render_parallel_submit(tileBandThunk, &job, 0, height - 1)) {
+				rasterTileBands(job, 1);
+				gea_render_parallel_wait();
+				parallel = true;
+			}
+			if (!parallel) rasterTileBands(job, 1);
+			// A continuous pan keeps this core busy with no blocking wait (the
+			// flip never has to wait for a refresh at this frame rate): let
+			// IDLE0 feed the task watchdog.
+			if (rasterStartUs - tileLastYieldUs_ > 500000) {
+				tileLastYieldUs_ = rasterStartUs;
+				vTaskDelay(1);
+			}
+			const std::int64_t frameRasterUs = esp_timer_get_time() - rasterStartUs;
+			const std::int64_t frameClearUs = std::max(job.clearUs[0], job.clearUs[1]);
+			flushStats_.rasterUs += frameRasterUs;
+			// Record what this buffer now holds for its next incremental clear.
+			ink.gen = panelWriteGen_;
+			ink.color = base.color;
+			ink.count = base.type == gea::platform::display::DisplayPresentCommandType::Clear ? 0 : -1;
+			for (std::size_t i = 1; i < current.commands.size() && ink.count >= 0; ++i) {
+				const present::Rect b = clampLogicalRect(tileBounds_[i], width, height);
+				if (!present::valid(b)) continue;
+				if (ink.count >= kTileInkMaxRects) {
+					ink.count = -1;
+					break;
 				}
-				std::uint16_t *target = back + static_cast<std::size_t>(row) * kNativeWidth;
-				const std::int64_t rasterStartUs = esp_timer_get_time();
-				gea::framework::graphics::Canvas bandCanvas;
-				bandCanvas.bindPixels(target, kNativeWidth, rows, kNativeWidth);
-				for (std::size_t i = firstCommand; i < current.commands.size(); ++i) {
-					const present::Command &cmd = current.commands[i];
-					// Band pre-skip: without it every command rasters against every
-					// 64-row chunk — ~25 sidebar text commands x 20 chunks walked
-					// glyph loops 500x per frame (+110ms measured).
-					if (cmd.type != gea::platform::display::DisplayPresentCommandType::Clear) {
-						const present::Rect bounds = present::commandBounds(cmd, width, height);
-						if (!present::valid(bounds) || bounds.y1 < row || bounds.y0 > row + rows - 1) continue;
-					}
-					present::rasterCommandRows(bandCanvas, target, 0, kNativeWidth, row, rows, height, cmd);
-				}
-				flushStats_.rasterUs += esp_timer_get_time() - rasterStartUs;
+				// A clipped disc is no longer a full disc row-wise: keep it a rect.
+				ink.round[ink.count] = commandIsDisc(current.commands[i]) && b.x0 == tileBounds_[i].x0 &&
+				                       b.x1 == tileBounds_[i].x1 && b.y0 == tileBounds_[i].y0 &&
+				                       b.y1 == tileBounds_[i].y1;
+				ink.rects[ink.count++] = b;
 			}
 			take();
 			const std::int64_t flipStartUs = esp_timer_get_time();
 			// Drain a stale refresh grant so the post-flip wait (next frame's
 			// pre-raster) observes a boundary that happened AFTER this flip.
-			if (refreshDoneSem_) xSemaphoreTake(refreshDoneSem_, 0);
-			flipPanelToBack();
+			drainRefreshDoneLocked();
+			// Flip the buffer just rastered. flipPanelToBack() re-runs the writable
+			// pick, and after the drain above the previous scanout is no longer
+			// "pending release" -- with three buffers that pick can name a buffer
+			// holding a frame from two presents ago, and the panel alternates
+			// fresh and stale frames (flicker + jumping bubbles while panning).
+			flipPanelToBack(back);
 			lastFlipUs_ = esp_timer_get_time();
 			flushStats_.copyUs += lastFlipUs_ - flipStartUs;
 			give();
+			tileRepeatFb_ = scannedFbIndex_ == backIndex ? backIndex : -1;
+			tileRepeatGen_ = panelWriteGen_;
 			flushStats_.totalUs += esp_timer_get_time() - started;
 			flushStats_.chunkCount++;
 			flushStats_.pixelCount += logicalWidth() * height;
@@ -823,8 +961,11 @@ public:
 			directHits++;
 			pathDirect_++;
 			if ((directHits & 15) == 1) {
-				ESP_LOGI(kTag, "panel-direct tile frame #%d total=%lldus", directHits,
-				         static_cast<long long>(esp_timer_get_time() - started));
+				ESP_LOGI(kTag, "panel-direct tile frame #%d total=%lldus select=%lldus raster=%lldus clear=%lldus flip=%lldus cmds=%u par=%d incr=%u", directHits,
+				         static_cast<long long>(esp_timer_get_time() - started),
+				         static_cast<long long>(selectedUs - started), static_cast<long long>(frameRasterUs),
+				         static_cast<long long>(frameClearUs), static_cast<long long>(lastFlipUs_ - flipStartUs), static_cast<unsigned>(current.commands.size()),
+				         parallel ? 1 : 0, static_cast<unsigned>(tileIncrementalClears_));
 			}
 			// Mark the mode: the composed (owned) framebuffer is now STALE. The
 			// canvas flush is suppressed while active; the transition out
@@ -833,8 +974,12 @@ public:
 			previousPresentValid_ = false;
 			frameBufferCoherent_ = false;
 			canvas_.resetDirty();
+			lastTileFrame_ = std::move(current);
 			return true;
 		}
+		// Every other present path below may write a panel buffer: the tile
+		// path's per-buffer ink records and repeat check no longer hold.
+		notePanelWrite();
 		// LANDSCAPE PANEL-NATIVE PRESENT: the panel is portrait-native and the
 		// PPA's 90-degree rotation costs ~150ms/frame (measured) — no pipelining
 		// can hide that. Instead, tiles are PRE-ROTATED once at decode (worker
@@ -885,13 +1030,12 @@ public:
 				// Scan alignment (same as the portrait path).
 				{
 					const std::int64_t alignStart = esp_timer_get_time();
-					if (refreshDoneSem_ && lastFlipUs_ != 0 && esp_timer_get_time() - lastFlipUs_ < 20000) {
-						xSemaphoreTake(refreshDoneSem_, pdMS_TO_TICKS(40));
-					}
+					waitForReleasedPanelBufferLocked();
 					landAlignUs_ = static_cast<int>(esp_timer_get_time() - alignStart);
 				}
-				std::uint16_t *back = panelFrameBuffers_[1 - scannedFbIndex_];
-				std::uint16_t *front = panelFrameBuffers_[scannedFbIndex_];
+				const int backIndex = selectWritablePanelFrameBufferLocked(true);
+				if (backIndex < 0) return false;
+				std::uint16_t *back = panelFrameBuffers_[backIndex];
 				const int height = kNativeHeight;
 				const int width = kNativeWidth;
 				// PAN FAST PATH: when every image command moved by ONE common
@@ -908,7 +1052,6 @@ public:
 				present::Rect dirtyRects[64];
 				int dirtyCount = 0;
 				const std::int64_t panDetectStart = esp_timer_get_time();
-				const int backIndex = 1 - scannedFbIndex_;
 				const std::uint32_t railHash = railContentHash(current, kNativeWidth, kNativeHeight);
 				if (kPanFastPathEnabled && !landPrevValid_[backIndex]) {
 					panBailReason_ = 1;
@@ -1159,8 +1302,8 @@ public:
 				}
 				take();
 				const std::int64_t flipStartUs = esp_timer_get_time();
-				if (refreshDoneSem_) xSemaphoreTake(refreshDoneSem_, 0);
-				flipPanelToBack();
+				drainRefreshDoneLocked();
+				flipPanelToBack(back);  // the buffer just rastered; see the portrait tile path
 				lastFlipUs_ = esp_timer_get_time();
 				flushStats_.copyUs += lastFlipUs_ - flipStartUs;
 				landFlipUs_ = static_cast<int>(lastFlipUs_ - flipStartUs);
@@ -1190,107 +1333,135 @@ public:
 			panelDirectActive_ = false;
 			previousPresentValid_ = false;
 			needsFullPhysicalFlush_ = true;
-			landPrevValid_[0] = false;
-			landPrevValid_[1] = false;
+			resetPanelBackBufferCoherenceLocked();
+			for (int i = 0; i < kDpiFrameBufferCount; ++i) landPrevValid_[i] = false;
 		}
+			constexpr bool kUsePanelBufferLocalCirclePrev = false;
+			if (kUsePanelBufferLocalCirclePrev &&
+			    !asyncPresentInFlight_.load(std::memory_order_acquire) &&
+			    isFastClearFillCirclesFrame(current) &&
+			    canUseNativePanelBackBufferPath()) {
+				int backIndex = -1;
+				if (prepareNativePanelBackBufferForCircleFrame(&backIndex)) {
+					const present::Frame *previousForBuffer =
+						(backIndex >= 0 && backIndex < kDpiFrameBufferCount && panelCirclePrevValid_[backIndex] &&
+						 isFastClearFillCirclesFrame(panelCirclePrevFrame_[backIndex]) && !needsFullPhysicalFlush_)
+							? &panelCirclePrevFrame_[backIndex]
+							: nullptr;
+					const bool ok = presentClearFillCirclesFrame(current, previousForBuffer);
+					if (ok) {
+						if (backIndex >= 0 && backIndex < kDpiFrameBufferCount) {
+							panelCirclePrevFrame_[backIndex] = std::move(current);
+							panelCirclePrevValid_[backIndex] = true;
+						}
+						previousPresentValid_ = false;
+						needsFullPhysicalFlush_ = false;
+						frameBufferCoherent_ = true;
+						canvas_.resetDirty();
+					}
+					return ok;
+				}
+			}
+		invalidatePanelCircleFrames();
 		{
 			using gea::framework::display::DisplayOrientation;
 			using Type = gea::platform::display::DisplayPresentCommandType;
-			const bool rotatedMode = !(orientation_detail::DisplayOrientationState::orientation() == DisplayOrientation::PortraitPrimary &&
-			                           usingPanelFrameBufferDirectly());
-			int shiftDx = 0;
-			int shiftDy = 0;
-			const int absLimitX = logicalWidth() / 2;
-			const int absLimitY = logicalHeight() / 2;
-			const bool panPreconditions = tileShape && rotatedMode && previousPresentValid_ && !needsFullPhysicalFlush_ && frameBufferCoherent_;
-			const bool panShiftFound = panPreconditions && detectUniformShift(previousPresentFrame_, current, &shiftDx, &shiftDy);
-			if (panPreconditions && !panShiftFound) {
-				static int panMisses = 0;
-				panMisses++;
-				if ((panMisses & 31) == 1) ESP_LOGI(kTag, "torus MISS #%d (no uniform shift; cmds=%d)", panMisses, static_cast<int>(current.commands.size()));
-			}
-			if (panShiftFound &&
-			    (shiftDx < 0 ? -shiftDx : shiftDx) < absLimitX && (shiftDy < 0 ? -shiftDy : shiftDy) < absLimitY) {
-				// PAN FAST PATH: the frame is the previous one uniformly shifted.
-				// Move the torus origin, raster ONLY the exposed strips and any
-				// commands without a shifted twin, then rebuild the panel with
-				// 1-4 big PPA rotate ops. ~30-80k rastered pixels instead of 921k.
-				static int panHits = 0;
-				panHits++;
-				const std::int64_t rasterUs0 = flushStats_.rasterUs;
-				const std::int64_t copyUs0 = flushStats_.copyUs;
-				const std::int64_t txUs0 = flushStats_.txUs;
-				const std::int64_t started = esp_timer_get_time();
-				flushStats_.callCount++;
-				scrollOriginX_ = wrapCoord(scrollOriginX_ - shiftDx, logicalWidth());
-				scrollOriginY_ = wrapCoord(scrollOriginY_ - shiftDy, logicalHeight());
-				present::Rect rects[kMaxPresentRects];
-				int rectCount = 0;
-				if (shiftDx > 0)
-					present::addRect(rects, &rectCount, kMaxPresentRects, {0, 0, shiftDx - 1, logicalHeight() - 1}, logicalWidth(), logicalHeight());
-				else if (shiftDx < 0)
-					present::addRect(rects, &rectCount, kMaxPresentRects, {logicalWidth() + shiftDx, 0, logicalWidth() - 1, logicalHeight() - 1},
-					                 logicalWidth(), logicalHeight());
-				if (shiftDy > 0)
-					present::addRect(rects, &rectCount, kMaxPresentRects, {0, 0, logicalWidth() - 1, shiftDy - 1}, logicalWidth(), logicalHeight());
-				else if (shiftDy < 0)
-					present::addRect(rects, &rectCount, kMaxPresentRects, {0, logicalHeight() + shiftDy, logicalWidth() - 1, logicalHeight() - 1},
-					                 logicalWidth(), logicalHeight());
-				for (std::size_t i = 1; i < current.commands.size(); ++i) {
-					const present::Command &c = current.commands[i];
-					bool matchedCmd = false;
-					for (std::size_t j = 1; j < previousPresentFrame_.commands.size() && !matchedCmd; ++j) {
-						const present::Command &p = previousPresentFrame_.commands[j];
-						matchedCmd = p.type == c.type && p.pixels == c.pixels && p.srcWidth == c.srcWidth &&
-						             p.srcHeight == c.srcHeight &&
-						             (c.type != Type::DrawImageScaled || (p.w == c.w && p.h == c.h)) &&
-						             p.x + shiftDx == c.x && p.y + shiftDy == c.y;
+			if (tileShape) {
+				prepareDrawingTarget();
+				const bool rotatedMode = !(orientation_detail::DisplayOrientationState::orientation() == DisplayOrientation::PortraitPrimary &&
+				                           usingPanelFrameBufferDirectly());
+				int shiftDx = 0;
+				int shiftDy = 0;
+				const int absLimitX = logicalWidth() / 2;
+				const int absLimitY = logicalHeight() / 2;
+				const bool panPreconditions = rotatedMode && frameBuffer_ == ownedFrameBuffer_ &&
+				                              previousPresentValid_ && !needsFullPhysicalFlush_ && frameBufferCoherent_;
+				const bool panShiftFound = panPreconditions && detectUniformShift(previousPresentFrame_, current, &shiftDx, &shiftDy);
+					if (panShiftFound &&
+					    (shiftDx < 0 ? -shiftDx : shiftDx) < absLimitX && (shiftDy < 0 ? -shiftDy : shiftDy) < absLimitY) {
+						// PAN FAST PATH: the frame is the previous one uniformly shifted.
+						// Move the torus origin, raster ONLY the exposed strips and any
+						// commands without a shifted twin, then rebuild the panel with
+						// 1-4 big PPA rotate ops. ~30-80k rastered pixels instead of 921k.
+						static int panHits = 0;
+						panHits++;
+						const std::int64_t rasterUs0 = flushStats_.rasterUs;
+						const std::int64_t copyUs0 = flushStats_.copyUs;
+						const std::int64_t txUs0 = flushStats_.txUs;
+						const std::int64_t started = esp_timer_get_time();
+						flushStats_.callCount++;
+						scrollOriginX_ = wrapCoord(scrollOriginX_ - shiftDx, logicalWidth());
+						scrollOriginY_ = wrapCoord(scrollOriginY_ - shiftDy, logicalHeight());
+						present::Rect rects[kMaxPresentRects];
+						int rectCount = 0;
+						if (shiftDx > 0)
+							present::addRect(rects, &rectCount, kMaxPresentRects, {0, 0, shiftDx - 1, logicalHeight() - 1}, logicalWidth(), logicalHeight());
+						else if (shiftDx < 0)
+							present::addRect(rects, &rectCount, kMaxPresentRects, {logicalWidth() + shiftDx, 0, logicalWidth() - 1, logicalHeight() - 1},
+							                 logicalWidth(), logicalHeight());
+						if (shiftDy > 0)
+							present::addRect(rects, &rectCount, kMaxPresentRects, {0, 0, logicalWidth() - 1, shiftDy - 1}, logicalWidth(), logicalHeight());
+						else if (shiftDy < 0)
+							present::addRect(rects, &rectCount, kMaxPresentRects, {0, logicalHeight() + shiftDy, logicalWidth() - 1, logicalHeight() - 1},
+							                 logicalWidth(), logicalHeight());
+						for (std::size_t i = 1; i < current.commands.size(); ++i) {
+							const present::Command &c = current.commands[i];
+							bool matchedCmd = false;
+							for (std::size_t j = 1; j < previousPresentFrame_.commands.size() && !matchedCmd; ++j) {
+								const present::Command &p = previousPresentFrame_.commands[j];
+								matchedCmd = p.type == c.type && p.pixels == c.pixels && p.srcWidth == c.srcWidth &&
+								             p.srcHeight == c.srcHeight &&
+								             (c.type != Type::DrawImageScaled || (p.w == c.w && p.h == c.h)) &&
+								             p.x + shiftDx == c.x && p.y + shiftDy == c.y;
+							}
+							if (!matchedCmd)
+								present::addCommandBounds(c, rects, &rectCount, kMaxPresentRects, logicalWidth(), logicalHeight());
+						}
+						bool ok = true;
+						for (int i = 0; i < rectCount && ok; ++i) {
+							present::Rect region = clampLogicalRect(rects[i], logicalWidth(), logicalHeight());
+							if (!present::valid(region)) continue;
+							rasterPresentRegion(current, region);
+							TorusPart parts[4];
+							const int partCount = splitLogicalRectToTorus(region, parts);
+							const std::int64_t syncStartUs = esp_timer_get_time();
+							for (int p = 0; p < partCount && ok; ++p) ok = syncTorusPartToMemory(parts[p]);
+							flushStats_.copyUs += esp_timer_get_time() - syncStartUs;
+						}
+						if (ok && !panelSyncedForTorus_) {
+							ok = syncPanelFrameBufferRectToMemory({0, 0, kNativeWidth - 1, kNativeHeight - 1});
+							panelSyncedForTorus_ = true;
+						}
+						if (ok) ok = flushFullPanelFromTorus();
+						flushStats_.totalUs += esp_timer_get_time() - started;
+						if ((panHits & 15) == 1) {
+							ESP_LOGI(kTag, "torus pan #%d dx=%d dy=%d rects=%d total=%lldus raster=%lldus sync=%lldus ppa=%lldus",
+							         panHits, shiftDx, shiftDy, rectCount,
+							         static_cast<long long>(esp_timer_get_time() - started),
+							         static_cast<long long>(flushStats_.rasterUs - rasterUs0),
+							         static_cast<long long>(flushStats_.copyUs - copyUs0),
+							         static_cast<long long>(flushStats_.txUs - txUs0));
+						}
+						if (ok) {
+							previousPresentFrame_ = std::move(current);
+							previousPresentValid_ = true;
+							frameBufferCoherent_ = true;
+							canvas_.resetDirty();
+						} else {
+							scrollOriginX_ = 0;
+							scrollOriginY_ = 0;
+							panelSyncedForTorus_ = false;
+							previousPresentValid_ = false;
+							needsFullPhysicalFlush_ = true;
+						}
+						return ok;
 					}
-					if (!matchedCmd)
-						present::addCommandBounds(c, rects, &rectCount, kMaxPresentRects, logicalWidth(), logicalHeight());
 				}
-				bool ok = true;
-				for (int i = 0; i < rectCount && ok; ++i) {
-					present::Rect region = clampLogicalRect(rects[i], logicalWidth(), logicalHeight());
-					if (!present::valid(region)) continue;
-					rasterPresentRegion(current, region);
-					TorusPart parts[4];
-					const int partCount = splitLogicalRectToTorus(region, parts);
-					const std::int64_t syncStartUs = esp_timer_get_time();
-					for (int p = 0; p < partCount && ok; ++p) ok = syncTorusPartToMemory(parts[p]);
-					flushStats_.copyUs += esp_timer_get_time() - syncStartUs;
-				}
-				if (ok && !panelSyncedForTorus_) {
-					ok = syncPanelFrameBufferRectToMemory({0, 0, kNativeWidth - 1, kNativeHeight - 1});
-					panelSyncedForTorus_ = true;
-				}
-				if (ok) ok = flushFullPanelFromTorus();
-				flushStats_.totalUs += esp_timer_get_time() - started;
-				if ((panHits & 15) == 1) {
-					ESP_LOGI(kTag, "torus pan #%d dx=%d dy=%d rects=%d total=%lldus raster=%lldus sync=%lldus ppa=%lldus",
-					         panHits, shiftDx, shiftDy, rectCount,
-					         static_cast<long long>(esp_timer_get_time() - started),
-					         static_cast<long long>(flushStats_.rasterUs - rasterUs0),
-					         static_cast<long long>(flushStats_.copyUs - copyUs0),
-					         static_cast<long long>(flushStats_.txUs - txUs0));
-				}
-				if (ok) {
-					previousPresentFrame_ = std::move(current);
-					previousPresentValid_ = true;
-					frameBufferCoherent_ = true;
-					canvas_.resetDirty();
-				} else {
-					scrollOriginX_ = 0;
-					scrollOriginY_ = 0;
-					panelSyncedForTorus_ = false;
-					previousPresentValid_ = false;
-					needsFullPhysicalFlush_ = true;
-				}
-				return ok;
 			}
-		}
-		if (isFastClearFillCirclesFrame(current) && incrementalCirclePathBeneficial(current)) {
-			const bool ok = presentClearFillCirclesFrame(current);
+		if (!asyncPresentInFlight_.load(std::memory_order_acquire) &&
+		    isFastClearFillCirclesFrame(current)) {
+			prepareDrawingTarget(false);
+			const bool ok = presentClearFillCirclesFrame(current, &previousPresentFrame_);
 			if (ok) {
 				previousPresentFrame_ = std::move(current);
 				previousPresentValid_ = true;
@@ -1299,9 +1470,17 @@ public:
 			}
 			return ok;
 		}
+		const bool forceFullPanelBackRepaint = shouldForceFullPanelBackRepaint(current);
+		if (forceFullPanelBackRepaint && scheduleAsyncFullPanelBackRepaint(std::move(current))) {
+			return true;
+		}
+		if (!waitForAsyncPresent()) return false;
 		present::Rect regions[kMaxPresentRects];
 		int regionCount = 0;
-		if (previousPresentValid_) {
+		if (forceFullPanelBackRepaint) {
+			regions[0] = {0, 0, logicalWidth() - 1, logicalHeight() - 1};
+			regionCount = 1;
+		} else if (previousPresentValid_) {
 			regionCount = present::dirtyRects(&previousPresentFrame_,
 			                                  current,
 			                                  regions,
@@ -1317,6 +1496,7 @@ public:
 			previousPresentValid_ = true;
 			return true;
 		}
+		prepareDrawingTarget(!regionsCoverLogicalFrame(regions, regionCount));
 
 		const std::int64_t started = esp_timer_get_time();
 		bool ok = true;
@@ -1330,6 +1510,8 @@ public:
 		// the driver ever grows a no-sync/explicit-sync mode.
 		constexpr bool kUsePpaTileBlits = false;
 		const bool ppaTiles = kUsePpaTileBlits && framePpaTileEligible(current);
+		present::Rect flushedRects[kMaxPresentRects];
+		int flushedCount = 0;
 		for (int i = 0; i < regionCount; ++i) {
 			present::Rect region = clampLogicalRect(regions[i], logicalWidth(), logicalHeight());
 			if (!present::valid(region)) continue;
@@ -1340,12 +1522,9 @@ public:
 				flushStats_.rasterUs += esp_timer_get_time() - ppaStartUs;
 			}
 			if (!rastered) rasterPresentRegion(current, region);
-			ok = flushNativeLogicalRect(region);
-			if (!ok) {
-				ok = false;
-				break;
-			}
+			present::addRect(flushedRects, &flushedCount, kMaxPresentRects, region, logicalWidth(), logicalHeight());
 		}
+		ok = flushPreparedLogicalRects(flushedRects, flushedCount);
 		flushStats_.totalUs += esp_timer_get_time() - started;
 		if (ok) {
 			previousPresentFrame_ = std::move(current);
@@ -1355,20 +1534,35 @@ public:
 			canvas_.resetDirty();
 		}
 		return ok;
+		}
+
+	bool shouldForceFullPanelBackRepaint(const present::Frame &current) const
+	{
+		if (!canUseNativePanelBackBufferPath() || scrollOriginX_ != 0 || scrollOriginY_ != 0) return false;
+		if (!present::frameHasOpaqueBase(current, logicalWidth(), logicalHeight())) return false;
+		if (!isFastClearFillCirclesFrame(current) || current.commands[1].circlesCount < 256) return false;
+		return true;
 	}
 
-	// A frame whose base layer is [Clear, FillCircles]. Commands AFTER the circle
-	// batch (FPS text, a HUD rect, ...) are overlays drawn on top — they ride the
-	// incremental path via a per-frame overlay re-raster, so they no longer
-	// disqualify it. (Previously this required EXACTLY two commands, which dropped
-	// any circle frame carrying an FPS counter onto the slow full-screen path.)
-	static bool isFastClearFillCirclesFrame(const present::Frame &frame)
+	// A frame whose base layer is [Clear-or-full-fill, FillCircles]. Commands AFTER
+	// the circle batch (FPS text, a HUD rect, ...) are overlays drawn on top — they
+	// ride the incremental path via a per-frame overlay re-raster, so they no longer
+	// disqualify it. Direct-canvas ctx.clear() currently emits a full-screen fill
+	// rect, so accepting both base forms keeps generated apps on this path.
+	bool isFastClearFillCirclesFrame(const present::Frame &frame) const
 	{
 		using Type = gea::platform::display::DisplayPresentCommandType;
 		if (frame.commands.size() < 2) return false;
-		const present::Command &clear = frame.commands[0];
+		const present::Command &base = frame.commands[0];
 		const present::Command &circles = frame.commands[1];
-		if (clear.type != Type::Clear || circles.type != Type::FillCirclesRgb565) return false;
+		const bool clearBase = base.type == Type::Clear;
+		const bool fillBase = base.type == Type::FillRectRgb565 &&
+		                      base.alpha == 255 &&
+		                      base.x <= 0 &&
+		                      base.y <= 0 &&
+		                      base.x + base.w >= logicalWidth() &&
+		                      base.y + base.h >= logicalHeight();
+		if ((!clearBase && !fillBase) || circles.type != Type::FillCirclesRgb565) return false;
 		if (circles.alpha != 255 || circles.radius <= 0 || circles.circlesCount < 0) return false;
 		return circles.hasCircleEntries();
 	}
@@ -1379,69 +1573,118 @@ public:
 	// dense/full-screen ball field the general chunked rasterizer is faster (measured
 	// 21.6 vs 18.2fps for 1000 balls). So gate the incremental path on the would-be
 	// dirty area, mirroring the amoled's geometric band-collapse decision.
+	bool incrementalCirclePathBeneficial(const present::Frame &previous, const present::Frame &current) const
+	{
+		if (!isFastClearFillCirclesFrame(previous)) return false;
+		if (previous.commands[0].color != current.commands[0].color) return false;
+		present::Rect dirtyRects[kMaxFlushRects];
+		int dirtyCount = 0;
+		addCommandDirtyRectsTight(previous.commands[1], dirtyRects, &dirtyCount, kMaxFlushRects);
+		addCommandDirtyRectsTight(current.commands[1], dirtyRects, &dirtyCount, kMaxFlushRects);
+		for (std::size_t i = 2; i < current.commands.size(); ++i)
+			addCommandDirtyRectsTight(current.commands[i], dirtyRects, &dirtyCount, kMaxFlushRects);
+		for (std::size_t i = 2; i < previous.commands.size(); ++i)
+			addCommandDirtyRectsTight(previous.commands[i], dirtyRects, &dirtyCount, kMaxFlushRects);
+		if (dirtyCount <= 0) return true;  // nothing moved — trivially cheap
+		const long long dirtyArea = rectAreaSum(dirtyRects, dirtyCount);
+		const long long screenArea = static_cast<long long>(logicalWidth()) * logicalHeight();
+		return dirtyArea < screenArea;
+	}
+
 	bool incrementalCirclePathBeneficial(const present::Frame &current) const
 	{
 		if (!previousPresentValid_ || needsFullPhysicalFlush_) return false;
-		if (!isFastClearFillCirclesFrame(previousPresentFrame_)) return false;
-		if (previousPresentFrame_.commands[0].color != current.commands[0].color) return false;
-		present::Rect dirty = present::unite(circleBatchBounds(previousPresentFrame_.commands[1]),
-		                                     circleBatchBounds(current.commands[1]));
-		for (std::size_t i = 2; i < current.commands.size(); ++i)
-			dirty = present::unite(dirty, present::commandBounds(current.commands[i], logicalWidth(), logicalHeight()));
-		for (std::size_t i = 2; i < previousPresentFrame_.commands.size(); ++i)
-			dirty = present::unite(dirty, present::commandBounds(previousPresentFrame_.commands[i], logicalWidth(), logicalHeight()));
-		dirty = clampLogicalRect(dirty, logicalWidth(), logicalHeight());
-		if (!present::valid(dirty)) return true;  // nothing moved — trivially cheap
-		const long long dirtyArea = static_cast<long long>(dirty.x1 - dirty.x0 + 1) * (dirty.y1 - dirty.y0 + 1);
-		const long long screenArea = static_cast<long long>(logicalWidth()) * logicalHeight();
-		return dirtyArea * 3 < screenArea;  // only when < ~1/3 of the screen is touched
+		return incrementalCirclePathBeneficial(previousPresentFrame_, current);
 	}
 
-	bool presentClearFillCirclesFrame(const present::Frame &current)
+	bool smallCircleDeltaEligible(const present::Frame &previous, const present::Frame &current) const
+	{
+		if (!isFastClearFillCirclesFrame(previous) || !isFastClearFillCirclesFrame(current)) return false;
+		const present::Command &oldCircles = previous.commands[1];
+		const present::Command &newCircles = current.commands[1];
+		return oldCircles.radius == newCircles.radius &&
+		       oldCircles.circlesCount <= kCircleDeltaMax &&
+		       newCircles.circlesCount <= kCircleDeltaMax;
+	}
+
+	bool presentClearFillCirclesFrame(const present::Frame &current, const present::Frame *previousForBuffer)
 	{
 		const present::Command &clear = current.commands[0];
 		const present::Command &circles = current.commands[1];
+		const bool previousFast =
+			previousForBuffer &&
+			isFastClearFillCirclesFrame(*previousForBuffer) &&
+			previousForBuffer->commands[0].color == clear.color;
+		const bool smallDelta = previousFast && smallCircleDeltaEligible(*previousForBuffer, current);
 		const bool canIncremental =
-			previousPresentValid_ &&
-			isFastClearFillCirclesFrame(previousPresentFrame_) &&
-			previousPresentFrame_.commands[0].color == clear.color;
+			previousFast &&
+			(smallDelta || incrementalCirclePathBeneficial(*previousForBuffer, current));
+		constexpr bool kUseIncrementalCircleDirty = false;
+		const bool incremental = kUseIncrementalCircleDirty && canIncremental && !needsFullPhysicalFlush_;
 
 		// Overlays = every command past the circle batch (e.g. the FPS text). They
 		// sit on top of the balls and don't move with them, so their box — current
 		// AND previous (to erase the stale overlay) — is repainted independently and
 		// re-composited from scratch. Empty when the frame is pure [Clear, FillCircles].
-		present::Rect overlayDirty{};
-		for (std::size_t i = 2; i < current.commands.size(); ++i)
-			overlayDirty = present::unite(overlayDirty, present::commandBounds(current.commands[i], logicalWidth(), logicalHeight()));
-		if (canIncremental)
-			for (std::size_t i = 2; i < previousPresentFrame_.commands.size(); ++i)
-				overlayDirty = present::unite(overlayDirty, present::commandBounds(previousPresentFrame_.commands[i], logicalWidth(), logicalHeight()));
-		overlayDirty = clampLogicalRect(overlayDirty, logicalWidth(), logicalHeight());
+		present::Rect overlayRects[kMaxFlushRects];
+		int overlayCount = 0;
+		const bool scalarCircleDelta = incremental && scalarCircleOverlayDeltaEligible(*previousForBuffer, current);
+		for (std::size_t i = 2; i < current.commands.size(); ++i) {
+			if (incremental) {
+				if (scalarCircleDelta && isScalarCircleOverlayCommand(current.commands[i])) continue;
+			} else if (isCircleOverlayCommand(current.commands[i])) {
+				continue;
+			}
+			addCommandDirtyRectsTight(current.commands[i], overlayRects, &overlayCount, kMaxFlushRects);
+		}
+		if (incremental)
+			for (std::size_t i = 2; i < previousForBuffer->commands.size(); ++i) {
+				if (scalarCircleDelta && isScalarCircleOverlayCommand(previousForBuffer->commands[i])) continue;
+				addCommandDirtyRectsTight(previousForBuffer->commands[i], overlayRects, &overlayCount, kMaxFlushRects);
+			}
 
-		present::Rect dirty = present::fullScreen(logicalWidth(), logicalHeight());
-		if (canIncremental && !needsFullPhysicalFlush_) {
-			dirty = present::unite(circleBatchBounds(previousPresentFrame_.commands[1]), circleBatchBounds(circles));
-			if (present::valid(overlayDirty)) dirty = present::unite(dirty, overlayDirty);
-			dirty = clampLogicalRect(dirty, logicalWidth(), logicalHeight());
-			if (!present::valid(dirty)) return true;
+		present::Rect dirtyRects[kMaxFlushRects];
+		int dirtyCount = 0;
+		if (!incremental) {
+			dirtyRects[0] = present::fullScreen(logicalWidth(), logicalHeight());
+			dirtyCount = 1;
 		}
 
 		const std::int64_t started = esp_timer_get_time();
 		flushStats_.callCount++;
 		const std::int64_t rasterStartUs = esp_timer_get_time();
-		if (canIncremental && !needsFullPhysicalFlush_) {
-			drawCircleBatchRaw(previousPresentFrame_.commands[1], clear.color, true);
+		if (incremental) {
+			const bool deltaDrawn = drawCircleBatchDeltaRaw(previousForBuffer->commands[1],
+			                                                circles,
+			                                                clear.color,
+			                                                dirtyRects,
+			                                                &dirtyCount,
+			                                                kMaxFlushRects);
+			if (!deltaDrawn) {
+				addCommandDirtyRectsTight(previousForBuffer->commands[1], dirtyRects, &dirtyCount, kMaxFlushRects);
+				addCommandDirtyRectsTight(circles, dirtyRects, &dirtyCount, kMaxFlushRects);
+				drawCircleBatchRaw(previousForBuffer->commands[1], clear.color, true);
+				drawCircleBatchRaw(circles, 0, false);
+			}
+			if (scalarCircleDelta)
+				drawScalarCircleOverlayDelta(*previousForBuffer, current, clear.color, dirtyRects, &dirtyCount, kMaxFlushRects);
 		} else {
 			clearFrameBufferRows(0, logicalHeight() - 1, clear.color);
+			drawCircleBatchRaw(circles, 0, false);
+			drawScalarCircleOverlaysRaw(current);
 		}
-		drawCircleBatchRaw(circles, 0, false);
 		// Composite overlays: re-raster their box from the full frame (clear + the
 		// balls behind them + the overlay itself), so the old overlay is erased and
 		// the new one lands on top of whatever balls sit behind it.
-		if (present::valid(overlayDirty)) rasterPresentRegion(current, overlayDirty);
+		for (int i = 0; i < overlayCount; ++i) {
+			rasterPresentRegion(current, overlayRects[i]);
+			if (incremental)
+				addRectTight(dirtyRects, &dirtyCount, kMaxFlushRects, overlayRects[i], logicalWidth(), logicalHeight());
+		}
 		flushStats_.rasterUs += esp_timer_get_time() - rasterStartUs;
 
-		const bool ok = flushNativeLogicalRect(dirty);
+		if (dirtyCount <= 0) return true;
+		const bool ok = flushPreparedLogicalRects(dirtyRects, dirtyCount);
 		flushStats_.totalUs += esp_timer_get_time() - started;
 		if (ok) frameBufferCoherent_ = true;
 		return ok;
@@ -1459,6 +1702,35 @@ public:
 			                                              command.radius));
 		}
 		return bounds;
+	}
+
+	void addCommandDirtyRectsTight(const present::Command &command,
+	                               present::Rect *rects,
+	                               int *count,
+	                               int capacity) const
+	{
+		using Type = gea::platform::display::DisplayPresentCommandType;
+		if (command.type == Type::FillCirclesRgb565) {
+			const auto *circles = command.circleEntries();
+			if (!circles || command.circlesCount <= 0) return;
+			for (int i = 0; i < command.circlesCount; ++i) {
+				addRectTight(rects,
+				             count,
+				             capacity,
+				             present::circleBounds(static_cast<int>(circles[i].x),
+				                                   static_cast<int>(circles[i].y),
+				                                   command.radius),
+				             logicalWidth(),
+				             logicalHeight());
+			}
+			return;
+		}
+		addRectTight(rects,
+		             count,
+		             capacity,
+		             present::commandBounds(command, logicalWidth(), logicalHeight()),
+		             logicalWidth(),
+		             logicalHeight());
 	}
 
 	void clearFrameBufferRows(int y0, int y1, std::uint16_t color)
@@ -1483,6 +1755,474 @@ public:
 		}
 	}
 
+	int circleHalfWidth(int r, int dy)
+	{
+		if (r <= 0) return 0;
+		const int ady = dy < 0 ? -dy : dy;
+		if (ady > r) return 0;
+		if (r <= kCircleSpanCacheMaxRadius) {
+			if (circleSpanCacheRadius_ != r) {
+				for (int y = 0; y <= r; ++y) {
+					circleSpanHalfWidths_[y] = integerSqrt(r * r - y * y);
+				}
+				circleSpanCacheRadius_ = r;
+			}
+			return circleSpanHalfWidths_[ady];
+		}
+		return integerSqrt(r * r - dy * dy);
+	}
+
+	void fillFrameBufferSpanRaw(int y, int x0, int x1, std::uint16_t color)
+	{
+		if (!frameBuffer_ || y < 0 || y >= logicalHeight()) return;
+		if (x0 < 0) x0 = 0;
+		if (x1 >= logicalWidth()) x1 = logicalWidth() - 1;
+		if (x0 > x1) return;
+		std::uint16_t *dst = frameBuffer_ + static_cast<std::size_t>(y) * logicalStride_ + x0;
+		const int count = x1 - x0 + 1;
+		if (color == 0) std::memset(dst, 0, static_cast<std::size_t>(count) * sizeof(std::uint16_t));
+		else std::fill_n(dst, count, color);
+	}
+
+	void fillFrameBufferColumnRaw(int x, int y0, int y1, std::uint16_t color)
+	{
+		if (!frameBuffer_ || x < 0 || x >= logicalWidth()) return;
+		if (y0 < 0) y0 = 0;
+		if (y1 >= logicalHeight()) y1 = logicalHeight() - 1;
+		if (y0 > y1) return;
+		std::uint16_t *dst = frameBuffer_ + static_cast<std::size_t>(y0) * logicalStride_ + x;
+		const int stride = logicalStride_;
+		for (int y = y0; y <= y1; ++y) {
+			*dst = color;
+			dst += stride;
+		}
+	}
+
+	void drawCircleRaw(int cx, int cy, int r, std::uint16_t color)
+	{
+		if (!frameBuffer_ || r <= 0) return;
+		int dy0 = -r;
+		int dy1 = r;
+		if (cy + dy0 < 0) dy0 = -cy;
+		if (cy + dy1 >= logicalHeight()) dy1 = logicalHeight() - 1 - cy;
+		if (dy0 > dy1) return;
+		for (int dy = dy0; dy <= dy1; ++dy) {
+			const int halfWidth = circleHalfWidth(r, dy);
+			fillFrameBufferSpanRaw(cy + dy, cx - halfWidth, cx + halfWidth, color);
+		}
+	}
+
+	void drawCircleDifferenceRaw(int cx, int cy, int r, int otherCx, int otherCy, int otherR, std::uint16_t color)
+	{
+		if (!frameBuffer_ || r <= 0) return;
+		int y0 = cy - r;
+		int y1 = cy + r;
+		if (y0 < 0) y0 = 0;
+		if (y1 >= logicalHeight()) y1 = logicalHeight() - 1;
+		if (y0 > y1) return;
+		for (int y = y0; y <= y1; ++y) {
+			const int dy = y - cy;
+			const int halfWidth = circleHalfWidth(r, dy);
+			int x0 = cx - halfWidth;
+			int x1 = cx + halfWidth;
+			const int ody = y - otherCy;
+			const int aody = ody < 0 ? -ody : ody;
+			if (otherR <= 0 || aody > otherR) {
+				fillFrameBufferSpanRaw(y, x0, x1, color);
+				continue;
+			}
+			const int otherHalfWidth = circleHalfWidth(otherR, ody);
+			const int ox0 = otherCx - otherHalfWidth;
+			const int ox1 = otherCx + otherHalfWidth;
+			if (x0 < ox0) fillFrameBufferSpanRaw(y, x0, std::min(x1, ox0 - 1), color);
+			if (x1 > ox1) fillFrameBufferSpanRaw(y, std::max(x0, ox1 + 1), x1, color);
+		}
+	}
+
+	void drawCircleDifferenceRaw(int cx, int cy, int otherCx, int otherCy, int r, std::uint16_t color)
+	{
+		drawCircleDifferenceRaw(cx, cy, r, otherCx, otherCy, r, color);
+	}
+
+	bool drawHorizontalCircleShiftDeltaRaw(int oldCx,
+	                                       int oldCy,
+	                                       int newCx,
+	                                       int newCy,
+	                                       int r,
+	                                       std::uint16_t clearColor,
+	                                       std::uint16_t newColor)
+	{
+		if (!frameBuffer_ || r <= 0 || oldCy != newCy) return false;
+		const int dx = newCx - oldCx;
+		const int adx = dx < 0 ? -dx : dx;
+		if (adx <= 0 || adx > kCircleDeltaMaxShift) return false;
+		if (dx > 0) {
+			for (int i = 0; i < dx; ++i) {
+				const int clearX = oldCx - r + i;
+				const int clearHalfHeight = circleHalfWidth(r, clearX - oldCx);
+				fillFrameBufferColumnRaw(clearX, oldCy - clearHalfHeight, oldCy + clearHalfHeight, clearColor);
+				const int drawX = oldCx + r + 1 + i;
+				const int drawHalfHeight = circleHalfWidth(r, drawX - newCx);
+				fillFrameBufferColumnRaw(drawX, newCy - drawHalfHeight, newCy + drawHalfHeight, newColor);
+			}
+		} else {
+			for (int i = 0; i < adx; ++i) {
+				const int clearX = oldCx + r - i;
+				const int clearHalfHeight = circleHalfWidth(r, clearX - oldCx);
+				fillFrameBufferColumnRaw(clearX, oldCy - clearHalfHeight, oldCy + clearHalfHeight, clearColor);
+				const int drawX = oldCx - r - 1 - i;
+				const int drawHalfHeight = circleHalfWidth(r, drawX - newCx);
+				fillFrameBufferColumnRaw(drawX, newCy - drawHalfHeight, newCy + drawHalfHeight, newColor);
+			}
+		}
+		return true;
+	}
+
+	bool appendCircleShiftDirtyRects(int oldCx,
+	                                 int oldCy,
+	                                 int newCx,
+	                                 int newCy,
+	                                 int r,
+	                                 present::Rect *rects,
+	                                 int *count,
+	                                 int capacity) const
+	{
+		const int dx = newCx - oldCx;
+		const int dy = newCy - oldCy;
+		const int adx = dx < 0 ? -dx : dx;
+		const int ady = dy < 0 ? -dy : dy;
+		if (dx == 0 && dy == 0) return true;
+		if (dy == 0 && adx <= kCircleDeltaMaxShift) {
+			if (dx > 0) {
+				addRectTight(rects, count, capacity, {oldCx - r, oldCy - r, oldCx - r + dx - 1, oldCy + r}, logicalWidth(), logicalHeight());
+				addRectTight(rects, count, capacity, {oldCx + r + 1, oldCy - r, oldCx + r + dx, oldCy + r}, logicalWidth(), logicalHeight());
+			} else {
+				addRectTight(rects, count, capacity, {oldCx + r + dx + 1, oldCy - r, oldCx + r, oldCy + r}, logicalWidth(), logicalHeight());
+				addRectTight(rects, count, capacity, {oldCx + dx - r, oldCy - r, oldCx - r - 1, oldCy + r}, logicalWidth(), logicalHeight());
+			}
+			return true;
+		}
+		if (dx == 0 && ady <= kCircleDeltaMaxShift) {
+			if (dy > 0) {
+				addRectTight(rects, count, capacity, {oldCx - r, oldCy - r, oldCx + r, oldCy - r + dy - 1}, logicalWidth(), logicalHeight());
+				addRectTight(rects, count, capacity, {oldCx - r, oldCy + r + 1, oldCx + r, oldCy + r + dy}, logicalWidth(), logicalHeight());
+			} else {
+				addRectTight(rects, count, capacity, {oldCx - r, oldCy + r + dy + 1, oldCx + r, oldCy + r}, logicalWidth(), logicalHeight());
+				addRectTight(rects, count, capacity, {oldCx - r, oldCy + dy - r, oldCx + r, oldCy - r - 1}, logicalWidth(), logicalHeight());
+			}
+			return true;
+		}
+		return false;
+	}
+
+	bool isScalarCircleOverlayCommand(const present::Command &command) const
+	{
+		using Type = gea::platform::display::DisplayPresentCommandType;
+		return command.type == Type::FillCircleRgb565 && command.alpha == 255 && command.radius > 0;
+	}
+
+	bool isCircleOverlayCommand(const present::Command &command) const
+	{
+		using Type = gea::platform::display::DisplayPresentCommandType;
+		if (isScalarCircleOverlayCommand(command)) return true;
+		return command.type == Type::FillCirclesRgb565 &&
+		       command.alpha == 255 &&
+		       command.radius > 0 &&
+		       command.circlesCount > 0 &&
+		       command.hasCircleEntries();
+	}
+
+	int collectScalarCircleOverlayIndices(const present::Frame &frame, int *indices, int capacity) const
+	{
+		if (!indices || capacity <= 0) return 0;
+		int count = 0;
+		for (std::size_t i = 2; i < frame.commands.size(); ++i) {
+			if (!isScalarCircleOverlayCommand(frame.commands[i])) continue;
+			if (count >= capacity) return capacity + 1;
+			indices[count++] = static_cast<int>(i);
+		}
+		return count;
+	}
+
+	bool scalarCircleOverlayDeltaEligible(const present::Frame &previous, const present::Frame &current) const
+	{
+		int previousIndices[kCircleDeltaMax];
+		int currentIndices[kCircleDeltaMax];
+		const int previousCount = collectScalarCircleOverlayIndices(previous, previousIndices, kCircleDeltaMax);
+		const int currentCount = collectScalarCircleOverlayIndices(current, currentIndices, kCircleDeltaMax);
+		return previousCount <= kCircleDeltaMax && currentCount <= kCircleDeltaMax;
+	}
+
+	void appendCircleDeltaDirtyRects(int oldCx,
+	                                 int oldCy,
+	                                 int oldR,
+	                                 int newCx,
+	                                 int newCy,
+	                                 int newR,
+	                                 present::Rect *rects,
+	                                 int *count,
+	                                 int capacity) const
+	{
+		if (oldCx == newCx && oldCy == newCy && oldR == newR) return;
+		if (oldR == newR &&
+		    appendCircleShiftDirtyRects(oldCx, oldCy, newCx, newCy, oldR, rects, count, capacity)) {
+			return;
+		}
+		const int dx = newCx - oldCx;
+		const int dy = newCy - oldCy;
+		const int dr = newR - oldR;
+		const int adx = dx < 0 ? -dx : dx;
+		const int ady = dy < 0 ? -dy : dy;
+		const int adr = dr < 0 ? -dr : dr;
+		if (adx + adr <= kCircleDeltaMaxShift && ady + adr <= kCircleDeltaMaxShift) {
+			const int ux0 = std::min(oldCx - oldR, newCx - newR);
+			const int uy0 = std::min(oldCy - oldR, newCy - newR);
+			const int ux1 = std::max(oldCx + oldR, newCx + newR);
+			const int uy1 = std::max(oldCy + oldR, newCy + newR);
+			const int sideW = adx + adr;
+			const int sideH = ady + adr;
+			if (sideW > 0) {
+				addRectTight(rects, count, capacity, {ux0, uy0, ux0 + sideW - 1, uy1}, logicalWidth(), logicalHeight());
+				addRectTight(rects, count, capacity, {ux1 - sideW + 1, uy0, ux1, uy1}, logicalWidth(), logicalHeight());
+			}
+			if (sideH > 0) {
+				addRectTight(rects, count, capacity, {ux0, uy0, ux1, uy0 + sideH - 1}, logicalWidth(), logicalHeight());
+				addRectTight(rects, count, capacity, {ux0, uy1 - sideH + 1, ux1, uy1}, logicalWidth(), logicalHeight());
+			}
+			return;
+		}
+		addRectTight(rects, count, capacity, present::circleBounds(oldCx, oldCy, oldR), logicalWidth(), logicalHeight());
+		addRectTight(rects, count, capacity, present::circleBounds(newCx, newCy, newR), logicalWidth(), logicalHeight());
+	}
+
+	void drawScalarCircleOverlaysRaw(const present::Frame &current)
+	{
+		using Type = gea::platform::display::DisplayPresentCommandType;
+		for (std::size_t i = 2; i < current.commands.size(); ++i) {
+			const present::Command &command = current.commands[i];
+			if (isScalarCircleOverlayCommand(command)) {
+				drawCircleRaw(command.x, command.y, command.radius, command.color);
+				continue;
+			}
+			if (command.type == Type::FillCirclesRgb565 && command.alpha == 255) {
+				drawCircleBatchRaw(command, 0, false);
+			}
+		}
+	}
+
+	void drawScalarCircleOverlayDelta(const present::Frame &previous,
+	                                  const present::Frame &current,
+	                                  std::uint16_t clearColor,
+	                                  present::Rect *dirtyRects,
+	                                  int *dirtyCount,
+	                                  int dirtyCapacity)
+	{
+		int previousIndices[kCircleDeltaMax];
+		int currentIndices[kCircleDeltaMax];
+		const int previousCount = collectScalarCircleOverlayIndices(previous, previousIndices, kCircleDeltaMax);
+		const int currentCount = collectScalarCircleOverlayIndices(current, currentIndices, kCircleDeltaMax);
+		if (previousCount > kCircleDeltaMax || currentCount > kCircleDeltaMax) return;
+
+		int oldToNew[kCircleDeltaMax];
+		int newToOld[kCircleDeltaMax];
+		std::int8_t oldMode[kCircleDeltaMax];
+		for (int i = 0; i < kCircleDeltaMax; ++i) {
+			oldToNew[i] = -1;
+			newToOld[i] = -1;
+			oldMode[i] = 0;
+		}
+
+		for (int i = 0; i < previousCount; ++i) {
+			const present::Command &oldCircle = previous.commands[previousIndices[i]];
+			int best = -1;
+			int bestDistance = 0x7fffffff;
+			for (int j = 0; j < currentCount; ++j) {
+				if (newToOld[j] >= 0) continue;
+				const present::Command &newCircle = current.commands[currentIndices[j]];
+				if (newCircle.color != oldCircle.color) continue;
+				const int dx = newCircle.x - oldCircle.x;
+				const int dy = newCircle.y - oldCircle.y;
+				const int dr = newCircle.radius - oldCircle.radius;
+				const int distance = (dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy) + (dr < 0 ? -dr : dr);
+				if (distance < bestDistance) {
+					bestDistance = distance;
+					best = j;
+				}
+			}
+			if (best >= 0) {
+				oldToNew[i] = best;
+				newToOld[best] = i;
+			}
+		}
+
+		for (int i = 0; i < previousCount; ++i) {
+			const present::Command &oldCircle = previous.commands[previousIndices[i]];
+			const int j = oldToNew[i];
+			if (j < 0) {
+				addRectTight(dirtyRects,
+				             dirtyCount,
+				             dirtyCapacity,
+				             present::circleBounds(oldCircle.x, oldCircle.y, oldCircle.radius),
+				             logicalWidth(),
+				             logicalHeight());
+				drawCircleRaw(oldCircle.x, oldCircle.y, oldCircle.radius, clearColor);
+				continue;
+			}
+			const present::Command &newCircle = current.commands[currentIndices[j]];
+			if (oldCircle.x == newCircle.x && oldCircle.y == newCircle.y && oldCircle.radius == newCircle.radius) {
+				oldMode[i] = 1;
+				continue;
+			}
+			oldMode[i] = 2;
+			appendCircleDeltaDirtyRects(oldCircle.x,
+			                            oldCircle.y,
+			                            oldCircle.radius,
+			                            newCircle.x,
+			                            newCircle.y,
+			                            newCircle.radius,
+			                            dirtyRects,
+			                            dirtyCount,
+			                            dirtyCapacity);
+			drawCircleDifferenceRaw(oldCircle.x,
+			                        oldCircle.y,
+			                        oldCircle.radius,
+			                        newCircle.x,
+			                        newCircle.y,
+			                        newCircle.radius,
+			                        clearColor);
+		}
+
+		for (int j = 0; j < currentCount; ++j) {
+			const present::Command &newCircle = current.commands[currentIndices[j]];
+			const int i = newToOld[j];
+			if (i < 0) {
+				addRectTight(dirtyRects,
+				             dirtyCount,
+				             dirtyCapacity,
+				             present::circleBounds(newCircle.x, newCircle.y, newCircle.radius),
+				             logicalWidth(),
+				             logicalHeight());
+				drawCircleRaw(newCircle.x, newCircle.y, newCircle.radius, newCircle.color);
+				continue;
+			}
+			if (oldMode[i] == 1) continue;
+			const present::Command &oldCircle = previous.commands[previousIndices[i]];
+			drawCircleDifferenceRaw(newCircle.x,
+			                        newCircle.y,
+			                        newCircle.radius,
+			                        oldCircle.x,
+			                        oldCircle.y,
+			                        oldCircle.radius,
+			                        newCircle.color);
+		}
+	}
+
+	bool drawCircleBatchDeltaRaw(const present::Command &previous,
+	                             const present::Command &current,
+	                             std::uint16_t clearColor,
+	                             present::Rect *dirtyRects,
+	                             int *dirtyCount,
+	                             int dirtyCapacity)
+	{
+		if (!frameBuffer_ || previous.radius <= 0 || current.radius != previous.radius) return false;
+		if (previous.circlesCount < 0 || current.circlesCount < 0 ||
+		    previous.circlesCount > kCircleDeltaMax || current.circlesCount > kCircleDeltaMax) {
+			return false;
+		}
+		const auto *oldCircles = previous.circleEntries();
+		const auto *newCircles = current.circleEntries();
+		if ((previous.circlesCount > 0 && !oldCircles) || (current.circlesCount > 0 && !newCircles)) return false;
+
+		int oldToNew[kCircleDeltaMax];
+		int newToOld[kCircleDeltaMax];
+		std::int8_t oldMode[kCircleDeltaMax];
+		for (int i = 0; i < kCircleDeltaMax; ++i) {
+			oldToNew[i] = -1;
+			newToOld[i] = -1;
+			oldMode[i] = 0;
+		}
+
+		for (int i = 0; i < previous.circlesCount; ++i) {
+			const auto &oldCircle = oldCircles[i];
+			int best = -1;
+			int bestDistance = 0x7fffffff;
+			for (int j = 0; j < current.circlesCount; ++j) {
+				if (newToOld[j] >= 0) continue;
+				const auto &newCircle = newCircles[j];
+				if (newCircle.color != oldCircle.color) continue;
+				const int dx = static_cast<int>(newCircle.x) - static_cast<int>(oldCircle.x);
+				const int dy = static_cast<int>(newCircle.y) - static_cast<int>(oldCircle.y);
+				const int distance = (dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy);
+				if (distance < bestDistance) {
+					bestDistance = distance;
+					best = j;
+				}
+			}
+			if (best >= 0) {
+				oldToNew[i] = best;
+				newToOld[best] = i;
+			}
+		}
+
+		const int r = current.radius;
+		for (int i = 0; i < previous.circlesCount; ++i) {
+			const auto &oldCircle = oldCircles[i];
+			const int oldCx = static_cast<int>(oldCircle.x);
+			const int oldCy = static_cast<int>(oldCircle.y);
+			const int j = oldToNew[i];
+			if (j < 0) {
+				addRectTight(dirtyRects, dirtyCount, dirtyCapacity, present::circleBounds(oldCx, oldCy, r), logicalWidth(), logicalHeight());
+				drawCircleRaw(oldCx, oldCy, r, clearColor);
+				continue;
+			}
+			const auto &newCircle = newCircles[j];
+			const int newCx = static_cast<int>(newCircle.x);
+			const int newCy = static_cast<int>(newCircle.y);
+			if (oldCx == newCx && oldCy == newCy) {
+				oldMode[i] = 1;
+				continue;
+			}
+			if (appendCircleShiftDirtyRects(oldCx, oldCy, newCx, newCy, r, dirtyRects, dirtyCount, dirtyCapacity)) {
+				if (drawHorizontalCircleShiftDeltaRaw(oldCx,
+				                                      oldCy,
+				                                      newCx,
+				                                      newCy,
+				                                      r,
+				                                      clearColor,
+				                                      newCircle.color)) {
+					oldMode[i] = 4;
+				} else {
+					oldMode[i] = 2;
+					drawCircleDifferenceRaw(oldCx, oldCy, newCx, newCy, r, clearColor);
+				}
+			} else {
+				oldMode[i] = 3;
+				addRectTight(dirtyRects, dirtyCount, dirtyCapacity, present::circleBounds(oldCx, oldCy, r), logicalWidth(), logicalHeight());
+				addRectTight(dirtyRects, dirtyCount, dirtyCapacity, present::circleBounds(newCx, newCy, r), logicalWidth(), logicalHeight());
+				drawCircleRaw(oldCx, oldCy, r, clearColor);
+			}
+		}
+
+		for (int j = 0; j < current.circlesCount; ++j) {
+			const auto &newCircle = newCircles[j];
+			const int newCx = static_cast<int>(newCircle.x);
+			const int newCy = static_cast<int>(newCircle.y);
+			const int i = newToOld[j];
+			if (i < 0) {
+				addRectTight(dirtyRects, dirtyCount, dirtyCapacity, present::circleBounds(newCx, newCy, r), logicalWidth(), logicalHeight());
+				drawCircleRaw(newCx, newCy, r, newCircle.color);
+				continue;
+			}
+			if (oldMode[i] == 1 || oldMode[i] == 4) continue;
+			const auto &oldCircle = oldCircles[i];
+			if (oldMode[i] == 2)
+				drawCircleDifferenceRaw(newCx, newCy, static_cast<int>(oldCircle.x), static_cast<int>(oldCircle.y), r, newCircle.color);
+			else
+				drawCircleRaw(newCx, newCy, r, newCircle.color);
+		}
+		return true;
+	}
+
 	void drawCircleBatchRaw(const present::Command &command, std::uint16_t overrideColor, bool useOverrideColor)
 	{
 		if (!frameBuffer_ || command.radius <= 0 || command.circlesCount <= 0) return;
@@ -1501,7 +2241,7 @@ public:
 			if (cy + dy1 >= height) dy1 = height - 1 - cy;
 			if (dy0 > dy1) continue;
 			for (int dy = dy0; dy <= dy1; ++dy) {
-				const int halfWidth = integerSqrt(r * r - dy * dy);
+				const int halfWidth = circleHalfWidth(r, dy);
 				int x0 = cx - halfWidth;
 				int x1 = cx + halfWidth;
 				if (x0 < 0) x0 = 0;
@@ -1633,7 +2373,91 @@ private:
 	int logicalWidth() const { return orientation_detail::DisplayOrientationState::width(); }
 	int logicalHeight() const { return orientation_detail::DisplayOrientationState::height(); }
 	bool onWorkerCore() const { return renderCoreId_ >= 0 && xPortGetCoreID() != renderCoreId_; }
+	bool onAsyncPresentWorker() const { return asyncPresentTask_ && xTaskGetCurrentTaskHandle() == asyncPresentTask_; }
 	gea::framework::graphics::Canvas &replayCanvas() { return onWorkerCore() ? workerCanvas_ : canvas_; }
+
+	static void asyncPresentTaskEntry(void *arg)
+	{
+		static_cast<DisplayBackend *>(arg)->asyncPresentTaskLoop();
+	}
+
+	void asyncPresentTaskLoop()
+	{
+		for (;;) {
+			ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+			const bool ok = presentFullPanelBackRepaint(std::move(asyncPresentFrame_));
+			asyncPresentOk_ = ok;
+			asyncPresentInFlight_.store(false, std::memory_order_release);
+			if (asyncPresentDoneSem_) xSemaphoreGive(asyncPresentDoneSem_);
+		}
+	}
+
+	bool ensureAsyncPresentTask()
+	{
+		if (asyncPresentTask_) return true;
+		if (!asyncPresentDoneSem_) asyncPresentDoneSem_ = xSemaphoreCreateBinary();
+		if (!asyncPresentDoneSem_) return false;
+		const BaseType_t appCore = xPortGetCoreID();
+		const BaseType_t workerCore = (appCore == 0) ? 1 : 0;
+		const UBaseType_t priority = uxTaskPriorityGet(nullptr);
+		const BaseType_t created = xTaskCreatePinnedToCore(asyncPresentTaskEntry,
+		                                                   "gea_present",
+		                                                   kAsyncPresentStackBytes,
+		                                                   this,
+		                                                   priority,
+		                                                   &asyncPresentTask_,
+		                                                   workerCore);
+		if (created != pdPASS || !asyncPresentTask_) {
+			ESP_LOGE(kTag, "async present task creation failed: %d", static_cast<int>(created));
+		}
+		return created == pdPASS && asyncPresentTask_;
+	}
+
+	bool waitForAsyncPresent()
+	{
+		if (onAsyncPresentWorker()) return asyncPresentOk_;
+		while (asyncPresentInFlight_.load(std::memory_order_acquire)) {
+			if (asyncPresentDoneSem_)
+				xSemaphoreTake(asyncPresentDoneSem_, pdMS_TO_TICKS(100));
+			else
+				taskYIELD();
+		}
+		return asyncPresentOk_;
+	}
+
+	bool scheduleAsyncFullPanelBackRepaint(present::Frame &&current)
+	{
+		waitForAsyncPresent();
+		if (!ensureAsyncPresentTask()) {
+			return presentFullPanelBackRepaint(std::move(current));
+		}
+		if (asyncPresentDoneSem_) xSemaphoreTake(asyncPresentDoneSem_, 0);
+		asyncPresentFrame_ = std::move(current);
+		asyncPresentOk_ = true;
+		asyncPresentInFlight_.store(true, std::memory_order_release);
+		xTaskNotifyGive(asyncPresentTask_);
+		return true;
+	}
+
+	bool presentFullPanelBackRepaint(present::Frame &&current)
+	{
+		present::Rect region{0, 0, logicalWidth() - 1, logicalHeight() - 1};
+		prepareDrawingTarget(false);
+		const std::int64_t started = esp_timer_get_time();
+		pathGeneral_++;
+		flushStats_.callCount++;
+		rasterPresentRegion(current, region);
+		const bool ok = flushPreparedLogicalRects(&region, 1);
+		flushStats_.totalUs += esp_timer_get_time() - started;
+		if (ok) {
+			previousPresentFrame_ = std::move(current);
+			previousPresentValid_ = true;
+			needsFullPhysicalFlush_ = false;
+			frameBufferCoherent_ = true;
+			canvas_.resetDirty();
+		}
+		return ok;
+	}
 
 	std::uint16_t *fullScreenScratch(std::uint16_t *&buffer, bool &attempted, int *capPx, const char *label)
 	{
@@ -1675,15 +2499,79 @@ private:
 		workerCanvas_.bindPixels(frameBuffer_, width, height, logicalStride_);
 	}
 
-	std::uint16_t *preferredFrameBuffer() const
+	std::uint16_t *preferredFrameBuffer()
 	{
-		// Always compose into the off-screen owned buffer (never directly into the
-		// scanned-out panel framebuffer). The flush then PPA-blits the dirty region
-		// owned->panel: the runtime's multi-ms rasterization no longer touches the
-		// live scanout buffer, so the only write the DSI can catch mid-scan is the
-		// fast hardware PPA copy — shrinking the tear window from the whole frame's
-		// raster down to a sub-ms blit. (Portrait is a 0deg PPA copy.)
+		using gea::framework::display::DisplayOrientation;
+		if (orientation_detail::DisplayOrientationState::orientation() == DisplayOrientation::PortraitPrimary &&
+		    panelFrameBuffers_[1] != nullptr) {
+			drainRefreshDoneLocked();
+			const int current = panelFrameBufferIndex(frameBuffer_);
+			if (current >= 0 &&
+			    panelFrameBuffers_[current] &&
+			    current != scannedFbIndex_ &&
+			    current != pendingReleasedFbIndex_) {
+				return frameBuffer_;
+			}
+			const int writable = selectWritablePanelFrameBufferLocked(false);
+			if (writable >= 0) return panelFrameBuffers_[writable];
+			for (int i = 0; i < kDpiFrameBufferCount; ++i) {
+				if (panelFrameBuffers_[i] && i != scannedFbIndex_) return panelFrameBuffers_[i];
+			}
+		}
 		return ownedFrameBuffer_;
+	}
+
+	void prepareDrawingTarget(bool preservePanelBackBuffer = true)
+	{
+		if (!frameBuffer_) init();
+		take();
+		bindCanvasLocked();
+		if (preservePanelBackBuffer)
+			preparePanelBackBufferForDrawingLocked();
+		else
+			discardPanelBackBufferCoherenceForFullOverwriteLocked();
+		give();
+	}
+
+	bool prepareNativePanelBackBufferForCircleFrame(int *outIndex)
+	{
+		if (outIndex) *outIndex = -1;
+		if (!frameBuffer_) init();
+		take();
+		if (!canUseNativePanelBackBufferPath()) {
+			give();
+			return false;
+		}
+		const int index = selectWritablePanelFrameBufferLocked(true);
+		if (index < 0 || !panelFrameBuffers_[index]) {
+			give();
+			return false;
+		}
+		frameBuffer_ = panelFrameBuffers_[index];
+		logicalStride_ = kNativeWidth;
+		canvas_.bindPixels(frameBuffer_, logicalWidth(), logicalHeight(), logicalStride_);
+		workerCanvas_.bindPixels(frameBuffer_, logicalWidth(), logicalHeight(), logicalStride_);
+		pendingPanelBackSyncCount_ = 0;
+		clearPanelBufferStaleLocked(index);
+		if (outIndex) *outIndex = index;
+		give();
+		return true;
+	}
+
+	bool regionsCoverLogicalFrame(const present::Rect *rects, int count) const
+	{
+		if (!rects || count <= 0) return false;
+		for (int i = 0; i < count; ++i) {
+			const present::Rect rect = clampLogicalRect(rects[i], logicalWidth(), logicalHeight());
+			if (present::valid(rect) &&
+			    rect.x0 <= 0 &&
+			    rect.y0 <= 0 &&
+			    rect.x1 >= logicalWidth() - 1 &&
+			    rect.y1 >= logicalHeight() - 1) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	bool usingPanelFrameBufferDirectly() const
@@ -1692,6 +2580,504 @@ private:
 		return frameBuffer_ && panelFrameBuffer_ && frameBuffer_ == panelFrameBuffer_ &&
 		       logicalStride_ == kNativeWidth &&
 		       orientation_detail::DisplayOrientationState::orientation() == DisplayOrientation::PortraitPrimary;
+	}
+
+	bool usingNativePanelBackBufferForDrawingLocked() const
+	{
+		const int index = panelFrameBufferIndex(frameBuffer_);
+		return selectedNativePanelFrameBufferLocked() &&
+		       index != pendingReleasedFbIndex_;
+	}
+
+	bool selectedNativePanelFrameBufferLocked() const
+	{
+		const int index = panelFrameBufferIndex(frameBuffer_);
+		return frameBuffer_ && canUseNativePanelBackBufferPath() &&
+		       logicalStride_ == kNativeWidth &&
+		       index >= 0 &&
+		       index != scannedFbIndex_;
+	}
+
+	bool canUseNativePanelBackBufferPath() const
+	{
+		using gea::framework::display::DisplayOrientation;
+		return panelFrameBuffers_[1] != nullptr &&
+		       logicalWidth() == kNativeWidth &&
+		       logicalHeight() == kNativeHeight &&
+		       orientation_detail::DisplayOrientationState::orientation() == DisplayOrientation::PortraitPrimary;
+	}
+
+	int panelFrameBufferIndex(const std::uint16_t *buffer) const
+	{
+		for (int i = 0; i < kDpiFrameBufferCount; ++i) {
+			if (buffer && buffer == panelFrameBuffers_[i]) return i;
+		}
+		return -1;
+	}
+
+	void drainRefreshDoneLocked()
+	{
+		if (!refreshDoneSem_) {
+			pendingReleasedFbIndex_ = -1;
+			return;
+		}
+		while (xSemaphoreTake(refreshDoneSem_, 0) == pdTRUE) {
+			pendingReleasedFbIndex_ = -1;
+		}
+	}
+
+	void waitForReleasedPanelBufferLocked()
+	{
+		if (pendingReleasedFbIndex_ < 0) {
+			drainRefreshDoneLocked();
+			return;
+		}
+		if (refreshDoneSem_) xSemaphoreTake(refreshDoneSem_, pdMS_TO_TICKS(40));
+		pendingReleasedFbIndex_ = -1;
+	}
+
+	int selectWritablePanelFrameBufferLocked(bool waitIfNeeded)
+	{
+		drainRefreshDoneLocked();
+		for (int i = 0; i < kDpiFrameBufferCount; ++i) {
+			if (!panelFrameBuffers_[i]) continue;
+			if (i == scannedFbIndex_ || i == pendingReleasedFbIndex_) continue;
+			return i;
+		}
+		if (waitIfNeeded) {
+			waitForReleasedPanelBufferLocked();
+			for (int i = 0; i < kDpiFrameBufferCount; ++i) {
+				if (!panelFrameBuffers_[i]) continue;
+				if (i == scannedFbIndex_ || i == pendingReleasedFbIndex_) continue;
+				return i;
+			}
+		}
+		return -1;
+	}
+
+	bool flipPanelToBufferLocked(std::uint16_t *buffer, bool syncFullFrame)
+	{
+		if (!panel_ || !buffer) return false;
+		const int index = panelFrameBufferIndex(buffer);
+		if (index < 0) return false;
+		waitForReleasedPanelBufferLocked();
+		const int previousScanIndex = scannedFbIndex_;
+		const int xEnd = syncFullFrame ? kNativeWidth : 1;
+		const int yEnd = syncFullFrame ? kNativeHeight : 1;
+		const esp_err_t err = esp_lcd_panel_draw_bitmap(panel_, 0, 0, xEnd, yEnd, buffer);
+		if (err != ESP_OK) {
+			ESP_LOGE(kTag, "DPI panel framebuffer swap failed: %s", esp_err_to_name(err));
+			return false;
+		}
+		scannedFbIndex_ = index;
+		panelFrameBuffer_ = panelFrameBuffers_[index];
+		pendingReleasedFbIndex_ = previousScanIndex != index ? previousScanIndex : -1;
+		return true;
+	}
+
+	void resetPanelBackBufferCoherenceLocked()
+	{
+		pendingPanelBackSyncCount_ = 0;
+		for (int i = 0; i < kDpiFrameBufferCount; ++i) {
+			panelBufferStaleCount_[i] = 0;
+			panelBufferStaleFull_[i] = false;
+		}
+		invalidatePanelCircleFrames();
+	}
+
+	void invalidatePanelCircleFrames()
+	{
+		for (int i = 0; i < kDpiFrameBufferCount; ++i) panelCirclePrevValid_[i] = false;
+	}
+
+	void clearPanelBufferStaleLocked(int index)
+	{
+		if (index < 0 || index >= kDpiFrameBufferCount) return;
+		panelBufferStaleCount_[index] = 0;
+		panelBufferStaleFull_[index] = false;
+	}
+
+	void appendPanelBufferStaleRectLocked(int index, present::Rect rect)
+	{
+		if (index < 0 || index >= kDpiFrameBufferCount || !panelFrameBuffers_[index]) return;
+		if (panelBufferStaleFull_[index]) return;
+		rect = present::clampAndAlign(rect, kNativeWidth, kNativeHeight);
+		if (!present::valid(rect)) return;
+		if (rect.x0 <= 0 && rect.y0 <= 0 && rect.x1 >= kNativeWidth - 1 && rect.y1 >= kNativeHeight - 1) {
+			panelBufferStaleCount_[index] = 0;
+			panelBufferStaleFull_[index] = true;
+			return;
+		}
+		addRectTight(panelBufferStaleRects_[index],
+		             &panelBufferStaleCount_[index],
+		             kMaxFlushRects,
+		             rect,
+		             kNativeWidth,
+		             kNativeHeight);
+	}
+
+	void markPanelBuffersStaleAfterFlipLocked(const present::Rect *rects, int count)
+	{
+		clearPanelBufferStaleLocked(scannedFbIndex_);
+		if (!rects || count <= 0) return;
+		for (int i = 0; i < kDpiFrameBufferCount; ++i) {
+			if (i == scannedFbIndex_ || !panelFrameBuffers_[i]) continue;
+			for (int r = 0; r < count; ++r) appendPanelBufferStaleRectLocked(i, rects[r]);
+		}
+	}
+
+	void appendPanelBackSyncRectLocked(present::Rect rect)
+	{
+		rect = present::clampAndAlign(rect, kNativeWidth, kNativeHeight);
+		if (!present::valid(rect)) return;
+		addRectTight(pendingPanelBackSyncRects_,
+		             &pendingPanelBackSyncCount_,
+		             kMaxFlushRects,
+		             rect,
+		             kNativeWidth,
+		             kNativeHeight);
+	}
+
+	void copyPanelRectPixels(std::uint16_t *dst, const std::uint16_t *src, present::Rect rect) const
+	{
+		if (!dst || !src) return;
+		rect = present::clampAndAlign(rect, kNativeWidth, kNativeHeight);
+		if (!present::valid(rect)) return;
+		const std::size_t bytes = static_cast<std::size_t>(rect.x1 - rect.x0 + 1) * sizeof(std::uint16_t);
+		for (int y = rect.y0; y <= rect.y1; ++y) {
+			std::memcpy(dst + static_cast<std::size_t>(y) * kNativeWidth + rect.x0,
+			            src + static_cast<std::size_t>(y) * kNativeWidth + rect.x0,
+			            bytes);
+		}
+	}
+
+	void preparePanelBackBufferForDrawingLocked()
+	{
+		if (!selectedNativePanelFrameBufferLocked()) {
+			resetPanelBackBufferCoherenceLocked();
+			return;
+		}
+		const int selectedIndex = panelFrameBufferIndex(frameBuffer_);
+		if (selectedIndex == pendingReleasedFbIndex_) waitForReleasedPanelBufferLocked();
+		if (!usingNativePanelBackBufferForDrawingLocked()) {
+			resetPanelBackBufferCoherenceLocked();
+			return;
+		}
+		const bool needsFullCoherence = panelBufferStaleFull_[selectedIndex];
+		const int staleCount = panelBufferStaleCount_[selectedIndex];
+		if (!needsFullCoherence && staleCount <= 0) return;
+
+		const std::int64_t copyStartUs = esp_timer_get_time();
+		if (needsFullCoherence) {
+			const present::Rect full{0, 0, kNativeWidth - 1, kNativeHeight - 1};
+			copyPanelRectPixels(frameBuffer_, panelFrameBuffer_, full);
+			appendPanelBackSyncRectLocked(full);
+		} else {
+			for (int i = 0; i < staleCount; ++i) {
+				const present::Rect rect = present::clampAndAlign(panelBufferStaleRects_[selectedIndex][i], kNativeWidth, kNativeHeight);
+				if (!present::valid(rect)) continue;
+				copyPanelRectPixels(frameBuffer_, panelFrameBuffer_, rect);
+				appendPanelBackSyncRectLocked(rect);
+			}
+		}
+		flushStats_.txUs += esp_timer_get_time() - copyStartUs;
+		clearPanelBufferStaleLocked(selectedIndex);
+	}
+
+	void discardPanelBackBufferCoherenceForFullOverwriteLocked()
+	{
+		if (!selectedNativePanelFrameBufferLocked()) {
+			resetPanelBackBufferCoherenceLocked();
+			return;
+		}
+		const int selectedIndex = panelFrameBufferIndex(frameBuffer_);
+		if (selectedIndex == pendingReleasedFbIndex_) waitForReleasedPanelBufferLocked();
+		pendingPanelBackSyncCount_ = 0;
+		clearPanelBufferStaleLocked(selectedIndex);
+	}
+
+	void markPanelBackBuffersStaleLocked(const present::Rect *rects, int count)
+	{
+		markPanelBuffersStaleAfterFlipLocked(rects, count);
+	}
+
+	bool copyLogicalRectPixelsToPanelCpu(present::Rect logicalRect)
+	{
+		if (!frameBuffer_ || !panelFrameBuffer_) return false;
+		logicalRect = clampLogicalRect(logicalRect, logicalWidth(), logicalHeight());
+		if (!present::valid(logicalRect)) return true;
+
+		using gea::framework::display::DisplayOrientation;
+		switch (orientation_detail::DisplayOrientationState::orientation()) {
+		case DisplayOrientation::PortraitSecondary:
+			for (int sy = logicalRect.y0; sy <= logicalRect.y1; ++sy) {
+				const std::uint16_t *src = frameBuffer_ + static_cast<std::size_t>(sy) * logicalStride_ + logicalRect.x1;
+				std::uint16_t *dst = panelFrameBuffer_ +
+					static_cast<std::size_t>(kNativeHeight - 1 - sy) * kNativeWidth +
+					(kNativeWidth - 1 - logicalRect.x1);
+				for (int sx = logicalRect.x1; sx >= logicalRect.x0; --sx) {
+					*dst++ = *src--;
+				}
+			}
+			break;
+		case DisplayOrientation::LandscapePrimary:
+			for (int sx = logicalRect.x0; sx <= logicalRect.x1; ++sx) {
+				const std::uint16_t *src = frameBuffer_ + static_cast<std::size_t>(logicalRect.y0) * logicalStride_ + sx;
+				std::uint16_t *dst = panelFrameBuffer_ +
+					static_cast<std::size_t>(kNativeHeight - 1 - sx) * kNativeWidth +
+					logicalRect.y0;
+				for (int sy = logicalRect.y0; sy <= logicalRect.y1; ++sy) {
+					*dst++ = *src;
+					src += logicalStride_;
+				}
+			}
+			break;
+		case DisplayOrientation::LandscapeSecondary:
+			for (int sx = logicalRect.x0; sx <= logicalRect.x1; ++sx) {
+				const std::uint16_t *src = frameBuffer_ + static_cast<std::size_t>(logicalRect.y1) * logicalStride_ + sx;
+				std::uint16_t *dst = panelFrameBuffer_ +
+					static_cast<std::size_t>(sx) * kNativeWidth +
+					(kNativeWidth - 1 - logicalRect.y1);
+				for (int sy = logicalRect.y1; sy >= logicalRect.y0; --sy) {
+					*dst++ = *src;
+					src -= logicalStride_;
+				}
+			}
+			break;
+		case DisplayOrientation::PortraitPrimary:
+		default:
+			for (int sy = logicalRect.y0; sy <= logicalRect.y1; ++sy) {
+				const std::uint16_t *src = frameBuffer_ + static_cast<std::size_t>(sy) * logicalStride_ + logicalRect.x0;
+				std::uint16_t *dst = panelFrameBuffer_ + static_cast<std::size_t>(sy) * kNativeWidth + logicalRect.x0;
+				std::memcpy(dst, src, static_cast<std::size_t>(logicalRect.x1 - logicalRect.x0 + 1) * sizeof(std::uint16_t));
+			}
+			break;
+		}
+		return true;
+	}
+
+	bool copyLogicalRectToPanelCpu(present::Rect logicalRect, present::Rect panelRect)
+	{
+		panelRect = present::clampAndAlign(panelRect, kNativeWidth, kNativeHeight);
+		if (!present::valid(panelRect)) return true;
+		const std::int64_t copyStartUs = esp_timer_get_time();
+		const bool copied = copyLogicalRectPixelsToPanelCpu(logicalRect);
+		flushStats_.txUs += esp_timer_get_time() - copyStartUs;
+		if (!copied) return false;
+
+		const std::int64_t syncStartUs = esp_timer_get_time();
+		const bool ok = syncPanelFrameBufferRectToMemory(panelRect);
+		flushStats_.copyUs += esp_timer_get_time() - syncStartUs;
+		return ok;
+	}
+
+	bool flushPreparedLogicalRects(present::Rect *rects, int count)
+	{
+		if (!rects || count <= 0) return true;
+		bool panelBackHandled = false;
+		const bool panelBackOk = flushPanelBackBufferLogicalRects(rects, count, &panelBackHandled);
+		if (!panelBackOk || panelBackHandled) return panelBackOk;
+
+		bool handled = false;
+		const bool batchOk = flushSmallCpuMappedLogicalRects(rects, count, &handled);
+		if (!batchOk || handled) return batchOk;
+		bool ok = true;
+		for (int i = 0; i < count; ++i) {
+			if (!flushNativeLogicalRect(rects[i])) {
+				ok = false;
+				break;
+			}
+		}
+		return ok;
+	}
+
+	bool flushPanelBackBufferLogicalRects(const present::Rect *rects, int count, bool *handled)
+	{
+		if (handled) *handled = false;
+		if (!rects || count <= 0) return true;
+
+		take();
+		if (!usingNativePanelBackBufferForDrawingLocked() || scrollOriginX_ != 0 || scrollOriginY_ != 0) {
+			give();
+			return true;
+		}
+		if (handled) *handled = true;
+		if (!panel_) {
+			give();
+			return false;
+		}
+
+		present::Rect syncRects[kMaxFlushRects];
+		int syncCount = 0;
+		for (int i = 0; i < pendingPanelBackSyncCount_; ++i) {
+			addRectTight(syncRects, &syncCount, kMaxFlushRects, pendingPanelBackSyncRects_[i], kNativeWidth, kNativeHeight);
+		}
+		for (int i = 0; i < count; ++i) {
+			present::Rect rect = present::clampAndAlign(rects[i], kNativeWidth, kNativeHeight);
+			if (!present::valid(rect)) continue;
+			addRectTight(syncRects, &syncCount, kMaxFlushRects, rect, kNativeWidth, kNativeHeight);
+		}
+
+		bool ok = true;
+		if (syncCount > 0) {
+			const std::int64_t syncStartUs = esp_timer_get_time();
+			if (shouldSyncWholeCache(syncRects, syncCount))
+				ok = syncWholeDataCacheToMemory();
+			else if (shouldSyncRectsIndividually(syncRects, syncCount))
+				ok = syncFrameBufferRectsToMemory(frameBuffer_, syncRects, syncCount, "DPI panel back framebuffer");
+			else
+				ok = syncFrameBufferRowBandsToMemory(frameBuffer_, syncRects, syncCount, "DPI panel back framebuffer");
+			flushStats_.copyUs += esp_timer_get_time() - syncStartUs;
+		}
+		if (ok) {
+			const std::int64_t flipStartUs = esp_timer_get_time();
+			drainRefreshDoneLocked();
+			ok = flipPanelToBufferLocked(frameBuffer_, false);
+			lastFlipUs_ = esp_timer_get_time();
+			flushStats_.copyUs += lastFlipUs_ - flipStartUs;
+		}
+		if (ok) {
+			markPanelBackBuffersStaleLocked(rects, count);
+			pendingPanelBackSyncCount_ = 0;
+			flushStats_.chunkCount++;
+			for (int i = 0; i < count; ++i) flushStats_.pixelCount += present::area(rects[i]);
+		}
+		give();
+		return ok;
+	}
+
+	bool flushSmallCpuMappedLogicalRects(present::Rect *rects, int count, bool *handled)
+	{
+		if (handled) *handled = false;
+		if (!rects || count < 2) return true;
+
+		present::Rect logicalRects[kMaxFlushRects];
+		present::Rect panelRects[kMaxFlushRects];
+		int preparedCount = 0;
+		for (int i = 0; i < count && preparedCount < kMaxFlushRects; ++i) {
+			present::Rect logicalRect = clampLogicalRect(rects[i], logicalWidth(), logicalHeight());
+			if (!present::valid(logicalRect)) continue;
+			const int logicalPixels = (logicalRect.x1 - logicalRect.x0 + 1) * (logicalRect.y1 - logicalRect.y0 + 1);
+			if (logicalPixels > kCpuPanelMapFlushMaxPixels) return true;
+			const present::Rect panelRect = present::clampAndAlign(physicalBoundsForLogicalRect(logicalRect), kNativeWidth, kNativeHeight);
+			if (!present::valid(panelRect)) continue;
+			logicalRects[preparedCount] = logicalRect;
+			panelRects[preparedCount] = panelRect;
+			++preparedCount;
+		}
+		if (preparedCount < 2) return true;
+
+		take();
+		bindCanvasLocked();
+		if (!panel_) {
+			give();
+			if (handled) *handled = true;
+			return false;
+		}
+		if (frameBuffer_ != ownedFrameBuffer_ || scrollOriginX_ != 0 || scrollOriginY_ != 0) {
+			give();
+			return true;
+		}
+
+		if (handled) *handled = true;
+		bool ok = true;
+		const std::int64_t copyStartUs = esp_timer_get_time();
+		for (int i = 0; i < preparedCount; ++i) {
+			if (!copyLogicalRectPixelsToPanelCpu(logicalRects[i])) {
+				ok = false;
+				break;
+			}
+		}
+		flushStats_.txUs += esp_timer_get_time() - copyStartUs;
+
+		if (ok) {
+			const std::int64_t syncStartUs = esp_timer_get_time();
+			ok = syncPanelFrameBufferRowBandsToMemory(panelRects, preparedCount);
+			flushStats_.copyUs += esp_timer_get_time() - syncStartUs;
+		}
+		if (ok) {
+			for (int i = 0; i < preparedCount; ++i) {
+				flushStats_.chunkCount++;
+				flushStats_.pixelCount += present::area(panelRects[i]);
+			}
+		}
+		give();
+		return ok;
+	}
+
+	void appendFlushRect(present::Rect *rects, int *count, int capacity, present::Rect rect) const
+	{
+		rect = clampLogicalRect(rect, logicalWidth(), logicalHeight());
+		if (!present::valid(rect)) return;
+		present::addRect(rects, count, capacity, rect, logicalWidth(), logicalHeight());
+	}
+
+	void appendFlushRectExact(present::Rect *rects, int *count, int capacity, present::Rect rect) const
+	{
+		if (!rects || !count || capacity <= 0) return;
+		rect = clampLogicalRect(rect, logicalWidth(), logicalHeight());
+		if (!present::valid(rect)) return;
+		if (*count < capacity) {
+			rects[(*count)++] = rect;
+			return;
+		}
+		present::addRect(rects, count, capacity, rect, logicalWidth(), logicalHeight());
+	}
+
+	void addRectTight(present::Rect *rects, int *count, int capacity, present::Rect rect, int width, int height) const
+	{
+		if (!rects || !count || capacity <= 0) return;
+		rect = present::clampAndAlign(rect, width, height);
+		if (!present::valid(rect)) return;
+		const long long newArea = rectArea64(rect);
+		for (int i = 0; i < *count; ++i) {
+			const present::Rect merged = present::unite(rects[i], rect);
+			if (rectArea64(merged) <= rectArea64(rects[i]) + newArea) {
+				rects[i] = merged;
+				return;
+			}
+		}
+		if (*count < capacity) {
+			rects[(*count)++] = rect;
+			return;
+		}
+		int best = 0;
+		long long bestCost = 0x7fffffffffffffffLL;
+		for (int i = 0; i < *count; ++i) {
+			const present::Rect merged = present::unite(rects[i], rect);
+			const long long cost = rectArea64(merged) - rectArea64(rects[i]);
+			if (cost < bestCost) {
+				bestCost = cost;
+				best = i;
+			}
+		}
+		rects[best] = present::unite(rects[best], rect);
+	}
+
+	long long rectAreaSum(const present::Rect *rects, int count) const
+	{
+		if (!rects || count <= 0) return 0;
+		long long area = 0;
+		for (int i = 0; i < count; ++i) area += rectArea64(rects[i]);
+		return area;
+	}
+
+	long long rowBandAreaForRects(const present::Rect *rects, int count) const
+	{
+		if (!rects || count <= 0) return 0;
+		present::Rect rowBands[kMaxFlushRects];
+		int rowBandCount = 0;
+		for (int i = 0; i < count; ++i) {
+			const present::Rect rect = present::clampAndAlign(rects[i], kNativeWidth, kNativeHeight);
+			if (!present::valid(rect)) continue;
+			present::addRect(rowBands,
+			                 &rowBandCount,
+			                 kMaxFlushRects,
+			                 {0, rect.y0, kNativeWidth - 1, rect.y1},
+			                 kNativeWidth,
+			                 kNativeHeight);
+		}
+		return rectAreaSum(rowBands, rowBandCount);
 	}
 
 	bool syncFrameBufferRectToMemory(present::Rect logicalRect)
@@ -1728,9 +3114,136 @@ private:
 		return true;
 	}
 
+	bool syncBufferRectToMemoryFast(std::uint16_t *buffer,
+	                                int stridePixels,
+	                                int widthPixels,
+	                                int heightPixels,
+	                                present::Rect rect,
+	                                const char *label)
+	{
+		if (!buffer) return false;
+		rect = present::clampAndAlign(rect, widthPixels, heightPixels);
+		if (!present::valid(rect)) return true;
+		const int width = rect.x1 - rect.x0 + 1;
+		if (width <= 0) return true;
+		const std::size_t bytes = static_cast<std::size_t>(width) * sizeof(std::uint16_t);
+		bool ok = true;
+		esp_cache_sync_ops_enter_critical_section();
+		for (int y = rect.y0; y <= rect.y1; ++y) {
+			void *row = buffer + static_cast<std::size_t>(y) * stridePixels + rect.x0;
+			if (cache_hal_writeback_addr(static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(row)),
+			                             static_cast<std::uint32_t>(bytes))) {
+				continue;
+			}
+			ok = false;
+			break;
+		}
+		esp_cache_sync_ops_exit_critical_section();
+		if (ok) return true;
+		if (!cacheSyncWarned_) {
+			cacheSyncWarned_ = true;
+			ESP_LOGE(kTag, "%s fast cache writeback failed", label ? label : "framebuffer");
+		}
+		return false;
+	}
+
 	bool syncPanelFrameBufferRectToMemory(present::Rect panelRect)
 	{
 		return syncBufferRectToMemory(panelFrameBuffer_, kNativeWidth, kNativeWidth, kNativeHeight, panelRect, "DPI panel framebuffer");
+	}
+
+	bool syncFrameBufferRectsToMemory(std::uint16_t *buffer,
+	                                  const present::Rect *panelRects,
+	                                  int count,
+	                                  const char *label)
+	{
+		if (!panelRects || count <= 0) return true;
+		for (int i = 0; i < count; ++i) {
+			const present::Rect rect = present::clampAndAlign(panelRects[i], kNativeWidth, kNativeHeight);
+			if (!present::valid(rect)) continue;
+			if (!syncBufferRectToMemoryFast(buffer, kNativeWidth, kNativeWidth, kNativeHeight, rect, label)) return false;
+		}
+		return true;
+	}
+
+	bool syncWholeDataCacheToMemory()
+	{
+		esp_cache_sync_ops_enter_critical_section();
+		cache_ll_writeback_all(CACHE_LL_LEVEL_ALL, CACHE_TYPE_DATA, CACHE_LL_ID_ALL);
+		esp_cache_sync_ops_exit_critical_section();
+		return true;
+	}
+
+	bool syncFrameBufferFullRowsToMemory(std::uint16_t *buffer, int y0, int y1, const char *label)
+	{
+		if (!buffer) return false;
+		if (y0 < 0) y0 = 0;
+		if (y1 >= kNativeHeight) y1 = kNativeHeight - 1;
+		if (y0 > y1) return true;
+		void *start = buffer + static_cast<std::size_t>(y0) * kNativeWidth;
+		const std::size_t rows = static_cast<std::size_t>(y1 - y0 + 1);
+		const std::size_t bytes = rows * kNativeWidth * sizeof(std::uint16_t);
+		constexpr int kFlags = ESP_CACHE_MSYNC_FLAG_DIR_C2M |
+		                       ESP_CACHE_MSYNC_FLAG_TYPE_DATA |
+		                       ESP_CACHE_MSYNC_FLAG_UNALIGNED;
+		const esp_err_t err = esp_cache_msync(start, bytes, kFlags);
+		if (err == ESP_OK) return true;
+		if (!cacheSyncWarned_) {
+			cacheSyncWarned_ = true;
+			ESP_LOGE(kTag, "%s row-band cache writeback failed: %s", label ? label : "framebuffer", esp_err_to_name(err));
+		}
+		return false;
+	}
+
+	bool syncFrameBufferRowBandsToMemory(std::uint16_t *buffer, const present::Rect *panelRects, int count, const char *label)
+	{
+		if (!panelRects || count <= 0) return true;
+		present::Rect rowBands[kMaxFlushRects];
+		int rowBandCount = 0;
+		for (int i = 0; i < count; ++i) {
+			const present::Rect panelRect = present::clampAndAlign(panelRects[i], kNativeWidth, kNativeHeight);
+			if (!present::valid(panelRect)) continue;
+			present::addRect(rowBands,
+			                 &rowBandCount,
+			                 kMaxFlushRects,
+			                 {0, panelRect.y0, kNativeWidth - 1, panelRect.y1},
+			                 kNativeWidth,
+			                 kNativeHeight);
+		}
+		for (int i = 0; i < rowBandCount; ++i) {
+			if (!syncFrameBufferFullRowsToMemory(buffer, rowBands[i].y0, rowBands[i].y1, label)) return false;
+		}
+		return true;
+	}
+
+	bool shouldSyncRectsIndividually(const present::Rect *rects, int count) const
+	{
+		if (!rects || count <= 1) return false;
+		const long long rectArea = rectAreaSum(rects, count);
+		if (rectArea <= 0) return false;
+		const long long screenArea = static_cast<long long>(kNativeWidth) * kNativeHeight;
+		if (rectArea >= screenArea) return false;
+		const long long rowBandArea = rowBandAreaForRects(rects, count);
+		return rowBandArea * 10 > rectArea * 11;
+	}
+
+	bool shouldSyncWholeCache(const present::Rect *rects, int count) const
+	{
+		if (!rects || count < 8) return false;
+		const long long rectArea = rectAreaSum(rects, count);
+		if (rectArea <= 0) return false;
+		const long long screenArea = static_cast<long long>(kNativeWidth) * kNativeHeight;
+		return rectArea * 4 < screenArea;
+	}
+
+	bool syncPanelFrameBufferFullRowsToMemory(int y0, int y1)
+	{
+		return syncFrameBufferFullRowsToMemory(panelFrameBuffer_, y0, y1, "DPI panel framebuffer");
+	}
+
+	bool syncPanelFrameBufferRowBandsToMemory(const present::Rect *panelRects, int count)
+	{
+		return syncFrameBufferRowBandsToMemory(panelFrameBuffer_, panelRects, count, "DPI panel framebuffer");
 	}
 
 	bool initPpaSrm()
@@ -1870,19 +3383,15 @@ private:
 
 	void updateBacklightDuty()
 	{
-		const std::uint32_t duty = static_cast<std::uint32_t>((kBacklightLedcMaxDuty * brightness_) / 100);
-		const esp_err_t setErr = ledc_set_duty(LEDC_LOW_SPEED_MODE, kBacklightLedcChannel, duty);
-		const esp_err_t updateErr = ledc_update_duty(LEDC_LOW_SPEED_MODE, kBacklightLedcChannel);
-		if (setErr != ESP_OK || updateErr != ESP_OK) {
-			ESP_LOGE(kTag, "backlight duty update failed: set=%s update=%s",
-			         esp_err_to_name(setErr),
-			         esp_err_to_name(updateErr));
-		}
+		const std::uint32_t duty = static_cast<std::uint32_t>((brightness_ * kBacklightLedcMaxDuty) / 100);
+		ledc_set_duty(LEDC_LOW_SPEED_MODE, kBacklightLedcChannel, duty);
+		ledc_update_duty(LEDC_LOW_SPEED_MODE, kBacklightLedcChannel);
 	}
 
 	bool initPanel()
 	{
 		if (panel_) return true;
+
 		if (!initBacklight() || !enableDsiPhyPower()) return false;
 
 		esp_lcd_dsi_bus_config_t busConfig{};
@@ -1946,15 +3455,29 @@ private:
 			ESP_LOGE(kTag, "panel init failed: %s", esp_err_to_name(err));
 			return false;
 		}
+
 		void *fb0 = nullptr;
 		void *fb1 = nullptr;
-		err = esp_lcd_dpi_panel_get_frame_buffer(panel_, kDpiFrameBufferCount, &fb0, &fb1);
+		void *fb2 = nullptr;
+		err = esp_lcd_dpi_panel_get_frame_buffer(panel_, kDpiFrameBufferCount, &fb0, &fb1, &fb2);
 		if (err == ESP_OK && fb0) {
 			panelFrameBuffers_[0] = static_cast<std::uint16_t *>(fb0);
 			panelFrameBuffers_[1] = static_cast<std::uint16_t *>(fb1);  // null when num_fbs == 1
+			panelFrameBuffers_[2] = static_cast<std::uint16_t *>(fb2);  // null when num_fbs < 3
 			scannedFbIndex_ = 0;  // the driver scans fb0 first
+			pendingReleasedFbIndex_ = -1;
 			panelFrameBuffer_ = panelFrameBuffers_[0];
-			ESP_LOGI(kTag, "using DPI panel framebuffers fb0=%p fb1=%p", panelFrameBuffers_[0], panelFrameBuffers_[1]);
+			const std::size_t panelBytes = static_cast<std::size_t>(kMaxPixels) * sizeof(std::uint16_t);
+			for (int i = 0; i < kDpiFrameBufferCount; ++i) {
+				if (!panelFrameBuffers_[i]) continue;
+				std::memset(panelFrameBuffers_[i], 0, panelBytes);
+				syncFrameBufferFullRowsToMemory(panelFrameBuffers_[i], 0, kNativeHeight - 1, "DPI panel framebuffer");
+			}
+			resetPanelBackBufferCoherenceLocked();
+			ESP_LOGI(kTag, "using DPI panel framebuffers fb0=%p fb1=%p fb2=%p",
+			         panelFrameBuffers_[0],
+			         panelFrameBuffers_[1],
+			         panelFrameBuffers_[2]);
 		} else {
 			ESP_LOGE(kTag, "DPI panel framebuffer unavailable: %s", esp_err_to_name(err));
 			return false;
@@ -1979,7 +3502,9 @@ private:
 			}
 		}
 		err = esp_lcd_panel_disp_on_off(panel_, true);
-		if (err != ESP_OK) {
+		if (err == ESP_ERR_NOT_SUPPORTED) {
+			ESP_LOGW(kTag, "panel display-on hook unsupported by DPI panel; continuing after DSI init table");
+		} else if (err != ESP_OK) {
 			ESP_LOGE(kTag, "panel on failed: %s", esp_err_to_name(err));
 			return false;
 		}
@@ -2098,7 +3623,12 @@ private:
 			give();
 			return ok;
 		}
-		ok = rotateLogicalRectToPanelWithPpa(logicalRect, panelRect);
+		const int logicalPixels = (logicalRect.x1 - logicalRect.x0 + 1) * (logicalRect.y1 - logicalRect.y0 + 1);
+		if (logicalPixels <= kCpuPanelMapFlushMaxPixels) {
+			ok = copyLogicalRectToPanelCpu(logicalRect, panelRect);
+		} else {
+			ok = rotateLogicalRectToPanelWithPpa(logicalRect, panelRect);
+		}
 		if (ok) {
 			flushStats_.chunkCount++;
 			flushStats_.pixelCount += panelWidth * panelHeight;
@@ -2331,14 +3861,14 @@ private:
 	// One snapshot per scanout buffer: the pan path rasters against the
 	// content ALREADY in the back buffer (frame N-2 for that buffer), so the
 	// delta must be measured against that frame's command set.
-	LandPrevCmd landPrev_[2][kLandPrevMax];
-	int landPrevCount_[2] = {0, 0};
-	bool landPrevValid_[2] = {false, false};
+	LandPrevCmd landPrev_[kDpiFrameBufferCount][kLandPrevMax];
+	int landPrevCount_[kDpiFrameBufferCount] = {};
+	bool landPrevValid_[kDpiFrameBufferCount] = {};
 	// Hash of the rail-region commands (fills below kRailPanelRow + all text):
 	// the pan path skips rail rows entirely, so ANY rail change must force a
 	// full raster or sidebar state changes (search keyboard, zoom label)
 	// never reach the glass.
-	std::uint32_t landPrevRailHash_[2] = {0, 0};
+	std::uint32_t landPrevRailHash_[kDpiFrameBufferCount] = {};
 
 	static std::uint32_t railContentHash(const present::Frame &frame, int width, int height)
 	{
@@ -2484,6 +4014,228 @@ private:
 		return true;
 	}
 
+	static constexpr int kTileInkMaxRects = 64;
+	struct TileInk {
+		std::uint32_t gen = 0xffffffffu;  // panelWriteGen_ when last rastered; never matches before then
+		gea::framework::graphics::pixel::native_t color = 0;
+		int count = -1;  // -1: unknown content (full clear needed)
+		present::Rect rects[kTileInkMaxRects];
+		bool round[kTileInkMaxRects] = {};  // rect holds a disc: only the disc was inked
+	};
+
+	// A square DrawImageScaled whose corner radius reaches half its side is a
+	// disc (drawImageRounded clamps the radius).
+	static bool commandIsDisc(const present::Command &c)
+	{
+		return c.type == gea::platform::display::DisplayPresentCommandType::DrawImageScaled && c.radius > 0 &&
+		       c.w == c.h && c.radius * 2 >= c.w - 1;
+	}
+
+	// Pixels of row y the command is CERTAIN to overwrite opaquely (shrunk a
+	// pixel at disc edges so rounding can never leave a stale pixel uncleared).
+	static bool commandOpaqueSpan(const present::Command &c, int y, int &x0, int &x1)
+	{
+		using Type = gea::platform::display::DisplayPresentCommandType;
+		if (c.alpha != 255) return false;
+		if (c.type == Type::FillRectRgb565) {
+			if (y < c.y || y >= c.y + c.h) return false;
+			x0 = c.x;
+			x1 = c.x + c.w - 1;
+			return true;
+		}
+		if (c.type != Type::DrawImageScaled && c.type != Type::DrawImage) return false;
+		if (!c.pixels || c.alphaPixels) return false;
+		const int w = c.type == Type::DrawImage ? c.srcWidth : c.w;
+		const int h = c.type == Type::DrawImage ? c.srcHeight : c.h;
+		if (y < c.y || y >= c.y + h) return false;
+		const int radius = c.type == Type::DrawImageScaled ? c.radius : 0;
+		if (radius <= 0) {
+			x0 = c.x;
+			x1 = c.x + w - 1;
+			return true;
+		}
+		if (commandIsDisc(c)) {
+			const float rad = w * 0.5f - 1.0f;
+			const float dy = (y + 0.5f) - (c.y + h * 0.5f);
+			const float d2 = rad * rad - dy * dy;
+			if (d2 <= 0.0f) return false;
+			const float dx = sqrtf(d2) - 1.0f;
+			if (dx <= 0.0f) return false;
+			const float cx = c.x + w * 0.5f;
+			x0 = static_cast<int>(ceilf(cx - dx));
+			x1 = static_cast<int>(floorf(cx + dx)) - 1;
+			return x1 >= x0;
+		}
+		// Other rounded boxes: only the rows clear of the corners.
+		if (y < c.y + radius || y >= c.y + h - radius) return false;
+		x0 = c.x;
+		x1 = c.x + w - 1;
+		return true;
+	}
+
+	// Pixels of row y an inked shape may have touched (grown a pixel for discs).
+	static bool inkSpan(const present::Rect &r, bool round, int y, int &x0, int &x1)
+	{
+		if (y < r.y0 || y > r.y1) return false;
+		x0 = r.x0;
+		x1 = r.x1;
+		if (!round) return true;
+		const float side = static_cast<float>(r.x1 - r.x0 + 1);
+		const float rad = side * 0.5f + 1.0f;
+		const float dy = (y + 0.5f) - (r.y0 + side * 0.5f);
+		const float d2 = rad * rad - dy * dy;
+		if (d2 <= 0.0f) return false;
+		const float dx = sqrtf(d2) + 1.0f;
+		const float cx = r.x0 + side * 0.5f;
+		x0 = std::max(r.x0, static_cast<int>(floorf(cx - dx)));
+		x1 = std::min(r.x1, static_cast<int>(ceilf(cx + dx)));
+		return x1 >= x0;
+	}
+
+	struct TileBandJob {
+		DisplayBackend *self = nullptr;
+		const present::Frame *frame = nullptr;
+		std::uint16_t *back = nullptr;
+		const TileInk *ink = nullptr;  // non-null: clear only the rects the buffer was inked at
+		const present::Rect *bounds = nullptr;  // per-command bounds (index 0 unused)
+		int width = 0;
+		int height = 0;
+		int maxRows = 1;
+		std::int64_t clearUs[2] = {0, 0};
+		std::atomic<int> nextBand{0};  // both cores pull bands from here
+	};
+
+	// Any panel framebuffer write outside the portrait tile path.
+	void notePanelWrite() const { panelWriteGen_++; }
+
+	static void tileBandThunk(void *ctx, int row0, int row1)
+	{
+		(void)row0;
+		(void)row1;
+		TileBandJob *job = static_cast<TileBandJob *>(ctx);
+		job->self->rasterTileBands(*job, 0);
+	}
+
+	// Raster bands of a portrait tile frame into job.back until none is left.
+	// Both cores run this at once, each claiming the next band from
+	// job.nextBand, so neither waits on a heavier half. It reads only the frame
+	// and the ink record, and writes only the bands it claimed and clearUs[slot].
+	void rasterTileBands(TileBandJob &job, int slot)
+	{
+		const int bandCount = (job.height + job.maxRows - 1) / job.maxRows;
+		for (;;) {
+			const int band = job.nextBand.fetch_add(1, std::memory_order_relaxed);
+			if (band >= bandCount) break;
+			const int row0 = band * job.maxRows;
+			rasterTileRows(job, slot, row0, std::min(job.height, row0 + job.maxRows) - 1);
+		}
+	}
+
+	void rasterTileRows(TileBandJob &job, int slot, int row0, int row1)
+	{
+		using Type = gea::platform::display::DisplayPresentCommandType;
+		const present::Frame &current = *job.frame;
+		const int width = job.width;
+		const int height = job.height;
+		for (int row = row0; row <= row1; row += job.maxRows) {
+			int rows = job.maxRows;
+			if (row + rows > row1 + 1) rows = row1 + 1 - row;
+			// Occlusion: when the band is fully covered by opaque tile blits,
+			// skip the base fill (command 0).
+			std::size_t firstCommand = 0;
+			{
+				int spans[16][2];
+				int spanCount = 0;
+				for (std::size_t i = 1; i < current.commands.size() && spanCount < 16; ++i) {
+					const present::Command &c = current.commands[i];
+					const present::Rect b = present::commandBounds(c, width, height);
+					if (!present::valid(b) || b.y0 > row || b.y1 < row + rows - 1) continue;
+					spans[spanCount][0] = std::max(0, b.x0);
+					spans[spanCount][1] = std::min(width - 1, b.x1);
+					spanCount++;
+				}
+				for (int a = 1; a < spanCount; ++a) {
+					for (int b2 = a; b2 > 0 && spans[b2][0] < spans[b2 - 1][0]; --b2) {
+						std::swap(spans[b2][0], spans[b2 - 1][0]);
+						std::swap(spans[b2][1], spans[b2 - 1][1]);
+					}
+				}
+				int reach = 0;
+				for (int a = 0; a < spanCount; ++a) {
+					if (spans[a][0] > reach) break;
+					if (spans[a][1] + 1 > reach) reach = spans[a][1] + 1;
+				}
+				if (reach >= width) firstCommand = 1;
+			}
+			std::uint16_t *target = job.back + static_cast<std::size_t>(row) * kNativeWidth;
+			gea::framework::graphics::Canvas bandCanvas;
+			bandCanvas.bindPixels(target, kNativeWidth, rows, kNativeWidth);
+			for (std::size_t i = firstCommand; i < current.commands.size(); ++i) {
+				const present::Command &cmd = current.commands[i];
+				if (cmd.type == Type::Clear) {
+					const std::int64_t clearStartUs = esp_timer_get_time();
+					if (i == 0 && job.ink) {
+						// Re-clear last frame's ink in this band, minus what this
+						// frame's opaque draws will overwrite anyway (the grid's
+						// discs mostly land on discs: only their vacated slivers
+						// need the base color).
+						const int bandY1 = row + rows - 1;
+						const std::size_t n = current.commands.size();
+						for (int y = row; y <= bandY1; ++y) {
+							int cover[24][2];
+							int coverCount = 0;
+							for (std::size_t c = 1; c < n && coverCount < 24; ++c) {
+								const present::Rect &b = job.bounds[c];
+								if (y < b.y0 || y > b.y1) continue;
+								int a0, a1;
+								if (commandOpaqueSpan(current.commands[c], y, a0, a1)) {
+									cover[coverCount][0] = a0;
+									cover[coverCount][1] = a1;
+									coverCount++;
+								}
+							}
+							for (int a = 1; a < coverCount; ++a) {
+								for (int b2 = a; b2 > 0 && cover[b2][0] < cover[b2 - 1][0]; --b2) {
+									std::swap(cover[b2][0], cover[b2 - 1][0]);
+									std::swap(cover[b2][1], cover[b2 - 1][1]);
+								}
+							}
+							std::uint16_t *line = job.back + static_cast<std::size_t>(y) * kNativeWidth;
+							for (int r = 0; r < job.ink->count; ++r) {
+								int s0, s1;
+								if (!inkSpan(job.ink->rects[r], job.ink->round[r], y, s0, s1)) continue;
+								// Clear [s0, s1] minus the sorted cover spans.
+								int x = s0;
+								for (int k = 0; k < coverCount && x <= s1; ++k) {
+									if (cover[k][1] < x) continue;
+									if (cover[k][0] > s1) break;
+									if (cover[k][0] > x) {
+										const int e = cover[k][0] - 1;
+										if (cmd.color == 0) std::memset(line + x, 0, static_cast<std::size_t>(e - x + 1) * sizeof(std::uint16_t));
+										else std::fill_n(line + x, e - x + 1, cmd.color);
+									}
+									x = std::max(x, cover[k][1] + 1);
+								}
+								if (x <= s1) {
+									if (cmd.color == 0) std::memset(line + x, 0, static_cast<std::size_t>(s1 - x + 1) * sizeof(std::uint16_t));
+									else std::fill_n(line + x, s1 - x + 1, cmd.color);
+								}
+							}
+						}
+					} else {
+						present::rasterCommandRows(bandCanvas, target, 0, kNativeWidth, row, rows, height, cmd);
+					}
+					job.clearUs[slot] += esp_timer_get_time() - clearStartUs;
+					continue;
+				}
+				// Band pre-skip: a command outside this band costs O(1).
+				const present::Rect &bounds = job.bounds[i];
+				if (!present::valid(bounds) || bounds.y1 < row || bounds.y0 > row + rows - 1) continue;
+				present::rasterCommandRows(bandCanvas, target, 0, kNativeWidth, row, rows, height, cmd);
+			}
+		}
+	}
+
 	void rasterPresentRegion(const present::Frame &frame, const present::Rect &region)
 	{
 		if (!present::valid(region)) return;
@@ -2493,27 +4245,36 @@ private:
 		TorusPart parts[4];
 		const int count = splitLogicalRectToTorus(region, parts);
 		const int height = logicalHeight();
-		const int maxRows = std::max(1, kFlushRowsDefault);
+		const int maxRows = std::max(1, flushRows_);
 		for (int p = 0; p < count; ++p) {
 			const TorusPart &part = parts[p];
 			const int width = part.torus.x1 - part.torus.x0 + 1;
 			const int partRows = part.torus.y1 - part.torus.y0 + 1;
-			for (int r = 0; r < partRows; r += maxRows) {
-				int rows = maxRows;
-				if (r + rows > partRows) rows = partRows - r;
-				std::uint16_t *rasterTarget =
-					frameBuffer_ + static_cast<std::size_t>(part.torus.y0 + r) * logicalStride_ + part.torus.x0;
-				const std::int64_t rasterStartUs = esp_timer_get_time();
-				present::rasterFrameRowsStrided(rasterTarget,
-				                                logicalStride_,
-				                                part.logicalX,
-				                                width,
-				                                part.logicalY + r,
-				                                rows,
-				                                height,
-				                                frame);
-				flushStats_.rasterUs += esp_timer_get_time() - rasterStartUs;
+			PresentRasterBand job{
+				frameBuffer_ + static_cast<std::size_t>(part.torus.y0) * logicalStride_ + part.torus.x0,
+				logicalStride_,
+				part.logicalX,
+				width,
+				part.logicalY,
+				height,
+				maxRows,
+				&frame,
+			};
+			const std::int64_t rasterStartUs = esp_timer_get_time();
+			bool parallel = false;
+			if (!onAsyncPresentWorker() &&
+			    partRows >= kPresentParallelMinRows &&
+			    width * partRows >= kPresentParallelMinPixels) {
+				const int mainRows = partRows / 2;
+				if (mainRows > 0 && mainRows < partRows &&
+				    gea_render_parallel_submit(rasterPresentBandThunk, &job, mainRows, partRows - 1)) {
+					rasterPresentBandRows(job, 0, mainRows - 1);
+					gea_render_parallel_wait();
+					parallel = true;
+				}
 			}
+			if (!parallel) rasterPresentBandRows(job, 0, partRows - 1);
+			flushStats_.rasterUs += esp_timer_get_time() - rasterStartUs;
 		}
 	}
 
@@ -2536,8 +4297,14 @@ private:
 	std::uint16_t *frameBuffer_ = nullptr;
 	std::uint16_t *ownedFrameBuffer_ = nullptr;
 	std::uint16_t *panelFrameBuffer_ = nullptr;  // the buffer the DSI is currently scanning
-	std::uint16_t *panelFrameBuffers_[2] = {nullptr, nullptr};  // both DPI scanout buffers (num_fbs)
+	std::uint16_t *panelFrameBuffers_[kDpiFrameBufferCount] = {};  // DPI scanout buffers (num_fbs)
+	int pendingReleasedFbIndex_ = -1;
 	int scannedFbIndex_ = 0;  // which of panelFrameBuffers_ the DSI scans now (driver default 0)
+	present::Rect panelBufferStaleRects_[kDpiFrameBufferCount][kMaxFlushRects] = {};
+	int panelBufferStaleCount_[kDpiFrameBufferCount] = {};
+	bool panelBufferStaleFull_[kDpiFrameBufferCount] = {};
+	present::Rect pendingPanelBackSyncRects_[kMaxFlushRects] = {};
+	int pendingPanelBackSyncCount_ = 0;
 	std::uint16_t *backgroundCache_ = nullptr;
 	std::uint16_t *backdropCache_ = nullptr;
 	// Scroll origin of the logical framebuffer when it acts as a wrapping
@@ -2562,14 +4329,29 @@ private:
 	// Panel-direct tile mode: full-frame flips own the scanout; the composed
 	// logical canvas is stale, so its flush is suppressed until transition out.
 	bool panelDirectActive_ = false;
+	mutable std::uint32_t panelWriteGen_ = 0;  // bumped by every panel write outside the portrait tile path
+	TileInk tileInk_[kDpiFrameBufferCount];
+	present::Frame lastTileFrame_{};
+	std::vector<present::Rect> tileBounds_;
+	std::int64_t tileLastYieldUs_ = 0;
+	int tileRepeatFb_ = -1;  // buffer showing lastTileFrame_ (-1: none)
+	std::uint32_t tileRepeatGen_ = 0xffffffffu;
+	std::uint32_t tileIncrementalClears_ = 0;
 	// Present-path diagnostics.
 	int presentCalls_ = 0;
 	int pathDirect_ = 0;
 	int pathGeneral_ = 0;
 	int pathExternalFlush_ = 0;
 	int pathRejected_ = 0;
+	int circleSpanCacheRadius_ = -1;
+	int circleSpanHalfWidths_[kCircleSpanCacheMaxRadius + 1] = {};
 	gea::framework::graphics::Canvas canvas_;
 	gea::framework::graphics::Canvas workerCanvas_;
+	TaskHandle_t asyncPresentTask_ = nullptr;
+	SemaphoreHandle_t asyncPresentDoneSem_ = nullptr;
+	std::atomic<bool> asyncPresentInFlight_{false};
+	present::Frame asyncPresentFrame_{};
+	bool asyncPresentOk_ = true;
 	int logicalStride_ = kMaxLogicalWidth;
 	int renderCoreId_ = -1;
 	int flushRows_ = kFlushRowsDefault;
@@ -2584,6 +4366,8 @@ private:
 	bool backdropCacheAttempted_ = false;
 	platform_display::DisplayFlushPerfStats flushStats_{};
 	present::Frame previousPresentFrame_{};
+	present::Frame panelCirclePrevFrame_[kDpiFrameBufferCount]{};
+	bool panelCirclePrevValid_[kDpiFrameBufferCount] = {};
 	bool previousPresentValid_ = false;
 	bool needsFullPhysicalFlush_ = true;
 };
@@ -2731,6 +4515,11 @@ extern "C" int gea_current_render_core()
 	return static_cast<int>(xPortGetCoreID());
 }
 
+extern "C" bool geaDisplaySnapshotPrefersPresented()
+{
+	return gea::platform::esp32_p4_waveshare::display::DisplayBackend::instance().snapshotPrefersPresented();
+}
+
 namespace gea::platform::display {
 
 namespace {
@@ -2755,6 +4544,7 @@ bool Display::panelDirectTarget(int logicalX, int logicalY, int logicalW, int lo
 	    logicalX, logicalY, logicalW, logicalH, outBuf, outBufW, outBufH, outPanelX, outPanelY, outPanelW, outPanelH, outRotSteps, outFlip);
 }
 void Display::flipPanelToBack() { gea::platform::esp32_p4_waveshare::display::DisplayBackend::instance().flipPanelToBack(); }
+void Display::flipPanelToBack(uint16_t *buffer) { gea::platform::esp32_p4_waveshare::display::DisplayBackend::instance().flipPanelToBack(buffer); }
 void Display::clear() { gea::platform::esp32_p4_waveshare::display::DisplayBackend::instance().clear(); }
 void Display::clearNoFlush() { gea::platform::esp32_p4_waveshare::display::DisplayBackend::instance().clearNoFlush(); }
 void Display::print(const char *) {}
