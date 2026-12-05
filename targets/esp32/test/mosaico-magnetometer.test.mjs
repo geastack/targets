@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
-const board = new URL('../../esp32-s31-espressif-mosaico/', import.meta.url)
+const board = new URL('../../esp32-s31/espressif/mosaico/', import.meta.url)
 const cmake = readFileSync(new URL('main/CMakeLists.txt', board), 'utf8')
 const manifest = readFileSync(new URL('main/idf_component.yml', board), 'utf8')
 const composition = readFileSync(new URL('main/include/board.h', board), 'utf8')

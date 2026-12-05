@@ -313,7 +313,13 @@ public:
         10240);
     if (!result) {
       stopAccessPoint();
+      return false;
     }
+    // The radio and the AP netif have allocated their internal RAM. Release the
+    // temporary reservation, as the station bring-up worker does: retaining it
+    // for the AP's lifetime pinned the display to its two-row, one-deep staging
+    // floor, and a setup-mode screen flushed a scrolling list at ~40 ms a frame.
+    gea::platform::display::Display::reserveInternal(0);
     return result;
 #endif
   }

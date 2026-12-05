@@ -4,9 +4,6 @@
 
 #include "display.h"  // display geometry for /screenshot, elastic RAM for staging
 #include "services/device_control.h"
-#if GEA_EMBEDDED_GEAPP_HOST
-#include "geapp_host.h"
-#endif
 
 #include <cstring>
 #include <cstdlib>
@@ -830,10 +827,17 @@ private:
 		eraseUri.method = HTTP_POST;
 		eraseUri.handler = &OtaHttpServer::eraseHandler;
 		httpd_register_uri_handler(server_, &eraseUri);
-#if GEA_EMBEDDED_GEAPP_HOST
-		gea::platform::geapp::registerHttpRoutes(server_);
-#endif
+		for (int i = 0, n = routeHookCount.load(std::memory_order_acquire); i < n; i++) routeHooks[i](server_);
 	}
+
+public:
+	static constexpr int kMaxRouteHooks = 4;
+	static inline void (*routeHooks[kMaxRouteHooks])(void *) = {};
+	static inline std::atomic<int> routeHookCount{0};
+
+	httpd_handle_t handle() const { return server_; }
+
+private:
 
 	httpd_handle_t server_ = nullptr;
 };
@@ -845,4 +849,24 @@ bool OtaServer::start()
 	return OtaHttpServer::instance().start();
 }
 
+namespace {
+
+bool addRouteHook(void (*hook)(void *httpServer))
+{
+	if (!hook) return false;
+	const int index = OtaHttpServer::routeHookCount.load(std::memory_order_relaxed);
+	if (index >= OtaHttpServer::kMaxRouteHooks) return false;
+	OtaHttpServer::routeHooks[index] = hook;
+	OtaHttpServer::routeHookCount.store(index + 1, std::memory_order_release);
+	if (httpd_handle_t server = OtaHttpServer::instance().handle()) hook(server);
+	return true;
+}
+
+}  // namespace
+
 }  // namespace gea::framework::services
+
+extern "C" bool gea_http_server_add_routes(void (*hook)(void *httpServer))
+{
+	return gea::framework::services::addRouteHook(hook);
+}

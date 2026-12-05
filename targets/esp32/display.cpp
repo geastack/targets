@@ -1229,7 +1229,19 @@ namespace gea::platform::esp32::display
     // Per-present, not a compile switch: the present path is shared with full-res
     // apps, so a global flag would upscale their correct output. An app opts in by
     // rendering into a half-panel viewport and calling setPresentScale(2).
-    void setPresentScale(int scale) { presentScale_ = scale >= 2 ? 2 : 1; }
+    // Half-scale presenting rasters into a half-size scratch, allocated the
+    // first time a program asks for it: as a function static it sat in internal
+    // RAM in every firmware that links this path, Home included, which never
+    // presents at half scale. Without the scratch it stays at full scale.
+    void setPresentScale(int scale)
+    {
+      if (scale >= 2 && !halfScratch_)
+      {
+        halfScratch_ = static_cast<std::uint16_t *>(heap_caps_aligned_alloc(16, kHalfScratchBytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+        if (!halfScratch_) halfScratch_ = static_cast<std::uint16_t *>(heap_caps_aligned_alloc(16, kHalfScratchBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+      }
+      presentScale_ = scale >= 2 && halfScratch_ ? 2 : 1;
+    }
     int presentScale() const { return presentScale_; }
 
     // Elastic-RAM arbiter entry point (callable from any task — e.g. the WiFi/BLE
@@ -3651,7 +3663,7 @@ namespace gea::platform::esp32::display
         self->presentTeGate(rows);
         const int64_t uploadStart = esp_timer_get_time();
         if (!self->flushFramebufferRectFrom(self->presentBuffer_, job.x0, job.y0, job.x1, job.y1,
-                                            /*waitAtEnd=*/true, /*allowDirect=*/false,
+                                            /*waitAtEnd=*/true, /*allowDirect=*/true,
                                             /*allowPerChunkDrain=*/false))
           ESP_LOGW(kTag, "async present failed");
         else if (rows > 0)
@@ -4141,7 +4153,8 @@ namespace gea::platform::esp32::display
         images.release(backdropJob_.id);
       backdropJob_ = backdropWanted_;
       backdropWanted_ = Backdrop{};
-      if (backdropJob_.id >= 0 && !images.retain(backdropJob_.id))
+      if (backdropJob_.id >= 0 &&
+          !images.retain(backdropJob_.id))
         backdropJob_ = Backdrop{};
       presentJob_ = {x0, y0, x1, y1};
       presentBusy_.store(true, std::memory_order_release);
@@ -4506,8 +4519,7 @@ namespace gea::platform::esp32::display
     {
       if (presentScale_ == 2)
       {
-        alignas(16) static std::uint16_t s_halfScratch[(platform_display::kWidth / 2) *
-                                                       (GEA_EMBEDDED_DISPLAY_FLUSH_CHUNK_MAX / 2 + 2)];
+        std::uint16_t *const s_halfScratch = halfScratch_;
         const int hw = width / 2;
         const int hRows = chunkRows / 2;
         const int hRow = row / 2;
@@ -5101,6 +5113,9 @@ namespace gea::platform::esp32::display
       if (source != frameBuffer_
 #if GEA_EMBEDDED_DISPLAY_DOUBLE_BUFFER
           && source != backFrameBuffer_
+#endif
+#if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT
+          && source != presentBuffer_
 #endif
       )
       {
@@ -6219,6 +6234,9 @@ namespace gea::platform::esp32::display
     int flushChunkRows_ = kFlushChunkDefault;
     int flushQueueDepth_ = kFlushQueueDepthDefault;
     int presentScale_ = 1;
+    static constexpr std::size_t kHalfScratchBytes =
+        sizeof(std::uint16_t) * (platform_display::kWidth / 2) * (GEA_EMBEDDED_DISPLAY_FLUSH_CHUNK_MAX / 2 + 2);
+    std::uint16_t *halfScratch_ = nullptr;
     int cursorRow_ = 0;
     int cursorColumn_ = 0;
     int brightness_ = 100;

@@ -23,9 +23,9 @@
 #include "geapp_loader.h"
 
 #include "geapp_exports.h"
-#include "geapp_host.h"
-#include "geaos_owned.h"
+#include "geapp_owned.h"
 
+#include <algorithm>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -72,6 +72,18 @@ extern "C" void *__deregister_frame_info(const void *begin);
 extern "C" int __cxa_atexit(void (*destructor)(void *), void *object, void *dso);
 
 namespace gea::platform::geapp {
+
+// What a running app allocates beyond its image (its objects, canvases,
+// buffers), kept free when an image is placed so the app can start.
+constexpr std::size_t kProgramHeapReserve = 1024 * 1024;
+
+std::size_t freeProgramMemory()
+{
+	const std::size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+	const std::size_t free = heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+	if (free <= kProgramHeapReserve) return 0;
+	return std::min(largest, free - kProgramHeapReserve);
+}
 
 namespace {
 
@@ -228,8 +240,8 @@ struct Module {
 	std::vector<QueueHandle_t> queues;
 	// What the program's own code allocated or opened and has not given back
 	// (geapp_owned below): taken back when it unloads.
-	gea::geaos::OwnedSet blocks;
-	gea::geaos::OwnedSet::Slot *blockSlots = nullptr;
+	OwnedSet blocks;
+	OwnedSet::Slot *blockSlots = nullptr;
 	std::vector<esp_timer_handle_t> espTimers;
 	std::vector<TimerHandle_t> rtosTimers;
 	std::vector<FILE *> files;
@@ -1037,10 +1049,10 @@ Module *map(const char *path, std::uint32_t offset, std::uint32_t length, char *
 		fail(error, errorSize, "%s has no loadable image or no dynamic section", path);
 		return nullptr;
 	}
-	if (GEA_GEAPP_MAX_PROGRAM_BYTES && span > GEA_GEAPP_MAX_PROGRAM_BYTES) {
+	if (const std::size_t room = freeProgramMemory(); span > room) {
 		std::fclose(file);
-		fail(error, errorSize, "the app needs %u KB of memory; this device runs apps up to %u KB",
-		     static_cast<unsigned>((span + 1023) / 1024), static_cast<unsigned>((GEA_GEAPP_MAX_PROGRAM_BYTES + 1023) / 1024));
+		fail(error, errorSize, "the app needs %u KB of memory; this device has %u KB free for apps",
+		     static_cast<unsigned>((span + 1023) / 1024), static_cast<unsigned>(room / 1024));
 		return nullptr;
 	}
 
@@ -1163,8 +1175,8 @@ void construct(Module *module)
 #if CONFIG_HEAP_USE_HOOKS
 	// The record lives in PSRAM: 8 bytes a block.
 	if (!module->blockSlots) {
-		module->blockSlots = static_cast<gea::geaos::OwnedSet::Slot *>(
-			heap_caps_calloc(kBlockSlots, sizeof(gea::geaos::OwnedSet::Slot), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+		module->blockSlots = static_cast<OwnedSet::Slot *>(
+			heap_caps_calloc(kBlockSlots, sizeof(OwnedSet::Slot), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
 		if (module->blockSlots) module->blocks.init(module->blockSlots, kBlockSlots);
 		else ESP_LOGW(kTag, "no room for the heap record: this program's blocks are not reclaimed");
 	}
@@ -1295,21 +1307,96 @@ void reclaimBlocks(Module *module)
 
 }  // namespace
 
-void release(Module *module)
+namespace {
+
+void forgetModule(Module *module)
 {
-	if (!module) return;
 	for (auto it = g_modules.begin(); it != g_modules.end(); ++it) {
 		if (*it == module) {
 			g_modules.erase(it);
 			break;
 		}
 	}
+}
+
+// Reclaims what the program left allocated and frees its image. Out of the
+// module list first, so nothing new is recorded against it; the heap's free
+// hook keeps its record current until reclaimBlocks() stops tracking it, so a
+// block the firmware frees meanwhile is not freed twice.
+void reclaimAndDestroy(Module *module, ReleaseReport report)
+{
+	g_pending = report;
 	reclaimBlocks(module);
 	g_pending.releases = g_report.releases + 1;
 	g_report = g_pending;
 	g_pending = ReleaseReport{};
 	ESP_LOGI(kTag, "released image at %p (%u bytes)", module->image, static_cast<unsigned>(module->size));
 	destroy(module);
+}
+
+// Given while no background release runs.
+SemaphoreHandle_t releaseIdle()
+{
+	static StaticSemaphore_t storage;
+	static SemaphoreHandle_t idle = [] {
+		SemaphoreHandle_t semaphore = xSemaphoreCreateBinaryStatic(&storage);
+		xSemaphoreGive(semaphore);
+		return semaphore;
+	}();
+	return idle;
+}
+
+struct BackgroundRelease {
+	Module *module;
+	ReleaseReport report;
+};
+
+void releaseTask(void *arg)
+{
+	auto *job = static_cast<BackgroundRelease *>(arg);
+	const std::int64_t start = esp_timer_get_time();
+	reclaimAndDestroy(job->module, job->report);
+	delete job;
+	ESP_LOGI(kTag, "background release took %lld ms: psram_free=%u internal_free=%u",
+		static_cast<long long>((esp_timer_get_time() - start) / 1000),
+		static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
+		static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
+	xSemaphoreGive(releaseIdle());
+	vTaskDeleteWithCaps(nullptr);
+}
+
+}  // namespace
+
+void release(Module *module)
+{
+	if (!module) return;
+	forgetModule(module);
+	reclaimAndDestroy(module, g_pending);
+}
+
+void releaseInBackground(Module *module)
+{
+	if (!module) return;
+	forgetModule(module);
+	xSemaphoreTake(releaseIdle(), portMAX_DELAY);
+	const ReleaseReport report = g_pending;
+	g_pending = ReleaseReport{};
+	auto *job = new (std::nothrow) BackgroundRelease{module, report};
+	// Below the runtime's priority, on either core: the firmware's own program
+	// mounts meanwhile, and this is only heap_caps_free calls. Its stack is in
+	// PSRAM: nothing here touches flash.
+	if (job && xTaskCreatePinnedToCoreWithCaps(releaseTask, "geapp_release", 4096, job, 1, nullptr, tskNO_AFFINITY,
+	                                           MALLOC_CAP_SPIRAM) == pdPASS)
+		return;
+	delete job;
+	reclaimAndDestroy(module, report);
+	xSemaphoreGive(releaseIdle());
+}
+
+void waitForReleases()
+{
+	xSemaphoreTake(releaseIdle(), portMAX_DELAY);
+	xSemaphoreGive(releaseIdle());
 }
 
 void unload(Module *module)

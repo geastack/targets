@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 
 const audio = readFileSync(new URL('../chip_bindings/audio/es8311.cpp', import.meta.url), 'utf8').replace(/\r\n/g, '\n')
 const power = readFileSync(
-  new URL('../../esp32-s3-m5stack-stopwatch/main/power.cpp', import.meta.url),
+  new URL('../../esp32-s3/m5stack/stopwatch/main/power.cpp', import.meta.url),
   'utf8',
 ).replace(/\r\n/g, '\n')
 // The caller's build output (GEA_TEST_BUILD_DIR), else the checkout's build/,
