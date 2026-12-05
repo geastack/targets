@@ -18,6 +18,11 @@ set(GEA_BOARD_DISPLAY_HEIGHT 480)
 # as on the 1.75 and 2.06 CO5300 boards: bouncing-balls went from 36.5 to
 # 61.6 fps, the full-width flush from 23 ms to 11.8 ms per frame.
 set(GEA_BOARD_QSPI_PCLK_HZ 80000000)
+# Espressif's BSP uploads to this panel straight from PSRAM
+# (psram_dma_direct): the internal-RAM staging slots shrink to 8 rows once
+# Wi-Fi and Bluetooth are up, and copying a full frame through them cost the
+# frame as much as drawing it.
+set(GEA_BOARD_DIRECT_PSRAM_FLUSH 1)
 set(GEA_BOARD_PARTIAL_PAD_X 0)
 set(GEA_BOARD_PARTIAL_PAD_Y 0)
 

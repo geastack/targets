@@ -428,9 +428,9 @@ bool gea_geapp_flash_vfs_free_bytes(const char *path, unsigned long long *out)
 	return true;
 }
 
-// GeaOS asks this before an install (geaos_fs_posix.cpp). A board with its own
+// An app installer asks this before writing a package. A board with its own
 // storage defines the strong one and answers for its volumes.
-__attribute__((weak)) bool gea_geaos_free_bytes(const char *path, unsigned long long *out)
+__attribute__((weak)) bool gea_storage_free_bytes(const char *path, unsigned long long *out)
 {
 	return gea_geapp_flash_vfs_free_bytes(path, out);
 }

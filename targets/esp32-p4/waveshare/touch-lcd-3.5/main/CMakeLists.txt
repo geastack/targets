@@ -283,10 +283,8 @@ if(_GEA_EMBEDDED_ENABLE_HTTPS)
     list(APPEND GEA_EMBEDDED_HTTPS_REQUIRES mbedtls)
 endif()
 
-# The BOOT launcher button exists only in a GeaOS build.
+# The BOOT button reports to a system shell when one is installed (host/system.h).
 set(GEA_BOARD_LAUNCHER_BUTTON_SOURCES "${GEA_EMBEDDED_ROOT}/targets/esp32/board/launcher_button.cpp")
-gea_geaos_board_sources(GEA_BOARD_LAUNCHER_BUTTON_SOURCES)
-
 idf_component_register(
     SRCS
         "app_main.cpp"
@@ -301,7 +299,6 @@ idf_component_register(
         "${GEA_CHIPS}/imu/qmi8658/qmi8658.cpp"
         "${GEA_EMBEDDED_ROOT}/targets/esp32/chip_bindings/audio/es8311.cpp"
         "${GEA_EMBEDDED_ROOT}/targets/esp32/chip_bindings/imu/qmi8658.cpp"
-        ${GEA_EMBEDDED_GEAOS_APP_HOST_SOURCES}
         "${GEA_EMBEDDED_ROOT}/targets/esp32/connectivity/diagnostics_transport.cpp"
         # WiFi station driver. The P4 has no radio: its esp_wifi_* calls resolve
         # to esp_wifi_remote, the onboard ESP32-C6 over esp_hosted SDIO.

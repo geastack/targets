@@ -152,8 +152,12 @@ export function fillExports(elf, readelf, { list } = {}) {
     if (HEADER_BYTES + capacity * ENTRY_BYTES > tableBytes) throw new Error(`gea_home_exports capacity ${capacity} exceeds its ${tableBytes} bytes`)
 
     const exports = exportedSymbols(symbols)
+    const abi = homeAbiTables(abiFacts(fs.readFileSync(elf)), exports.keys())
+    // What the tables need, recorded before they are checked: the build sizes
+    // them from this (sizeHomeTables) and links again when they are too small.
+    fs.writeFileSync(`${elf}.tables.json`, JSON.stringify({ exports: exports.size, layouts: abi.layouts.size }) + '\n')
     if (exports.size > capacity) {
-      throw new Error(`the firmware exports ${exports.size} symbols but the table holds ${capacity}; raise GEA_GEAPP_EXPORTS_CAPACITY`)
+      throw new Error(`the firmware exports ${exports.size} symbols but the table holds ${capacity}`)
     }
     const entries = []
     const seen = new Map()
@@ -165,7 +169,6 @@ export function fillExports(elf, readelf, { list } = {}) {
       entries.push({ hash, address, name })
     }
     entries.sort((a, b) => (a.hash < b.hash ? -1 : a.hash > b.hash ? 1 : 0))
-    const abi = homeAbiTables(abiFacts(fs.readFileSync(elf)), exports.keys())
 
     const body = Buffer.alloc(HEADER_BYTES + entries.length * ENTRY_BYTES)
     body.write(MAGIC, 0, 'latin1')
@@ -186,7 +189,7 @@ export function fillExports(elf, readelf, { list } = {}) {
     const layoutCapacity = layoutHeader.readUInt32LE(16)
     if (HEADER_BYTES + layoutCapacity * LAYOUT_BYTES > layoutsTable.size) throw new Error(`gea_home_layouts capacity ${layoutCapacity} exceeds its ${layoutsTable.size} bytes`)
     if (abi.layouts.size > layoutCapacity) {
-      throw new Error(`the firmware has ${abi.layouts.size} type layouts but the table holds ${layoutCapacity}; raise GEA_GEAPP_LAYOUTS_CAPACITY`)
+      throw new Error(`the firmware has ${abi.layouts.size} type layouts but the table holds ${layoutCapacity}`)
     }
     const layouts = [...abi.layouts].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
     const layoutBody = Buffer.alloc(HEADER_BYTES + layouts.length * LAYOUT_BYTES)
@@ -207,6 +210,32 @@ export function fillExports(elf, readelf, { list } = {}) {
   } finally {
     fs.closeSync(fd)
   }
+}
+
+// The tables are reserved in Home's image, so their size is flash Home spends:
+// sized from what the last link needed, with room to grow before the next
+// resize. geapp_exports.cpp includes the header; a missing one (the first
+// configure) gets the defaults there. Returns true when the header changed and
+// Home has to be compiled and linked again.
+export const TABLE_CAPACITY_HEADER = 'geapp_table_capacity.h'
+const roomFor = (needed, headroom) => Math.ceil((needed * headroom) / 1024) * 1024
+
+export function sizeHomeTables(elf, header) {
+  if (!fs.existsSync(`${elf}.tables.json`)) return false
+  const needs = JSON.parse(fs.readFileSync(`${elf}.tables.json`, 'utf8'))
+  const current = fs.existsSync(header) ? fs.readFileSync(header, 'utf8') : ''
+  const capacityOf = (name) => Number(current.match(new RegExp(`#define ${name} (\\d+)`))?.[1] || 0)
+  const sized = (name, needed) => {
+    const capacity = capacityOf(name)
+    return capacity >= needed && capacity <= roomFor(needed, 1.3) ? capacity : roomFor(needed, 1.1)
+  }
+  const body =
+    '// Written by the build from what the last link needed (home-exports.mjs).\n' +
+    `#define GEA_GEAPP_EXPORTS_CAPACITY ${sized('GEA_GEAPP_EXPORTS_CAPACITY', needs.exports)}\n` +
+    `#define GEA_GEAPP_LAYOUTS_CAPACITY ${sized('GEA_GEAPP_LAYOUTS_CAPACITY', needs.layouts)}\n`
+  if (body === current) return false
+  fs.writeFileSync(header, body)
+  return true
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href) {

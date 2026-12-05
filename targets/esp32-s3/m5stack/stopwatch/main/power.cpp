@@ -188,6 +188,8 @@ bool Power::charging() {
   return externalPower;
 }
 
+bool Power::canVibrate() { return true; }
+
 bool Power::vibrate(double duration, int strength) {
   std::lock_guard<std::mutex> lock(busMutex);
   if (!ready) {
