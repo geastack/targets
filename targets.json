@@ -1,7 +1,7 @@
 {
   "esp32-s3": {
     "adapter": "esp32-idf",
-    "targetPath": "targets/esp32-s3-touch-amoled-2.06",
+    "targetPath": "targets/esp32-s3/base",
     "flashSize": "32MB",
     "appPlatform": "esp32",
     "idfTarget": "esp32s3",
@@ -11,8 +11,8 @@
   },
   "esp32-s3-devkit-n16r8": {
     "adapter": "esp32-idf",
-    "targetPath": "targets/esp32-s3-touch-amoled-2.06",
-    "definition": "targets/esp32-s3-devkit-n16r8.json",
+    "targetPath": "targets/esp32-s3/base",
+    "definition": "targets/esp32-s3/espressif/devkit-n16r8.json",
     "flashSize": "16MB",
     "appPlatform": "esp32",
     "idfTarget": "esp32s3",
@@ -21,8 +21,8 @@
   },
   "esp32-s3-waveshare-touch-lcd-7": {
     "adapter": "esp32-idf",
-    "targetPath": "targets/esp32-s3-touch-amoled-2.06",
-    "definition": "targets/esp32-s3-waveshare-touch-lcd-7.json",
+    "targetPath": "targets/esp32-s3/base",
+    "definition": "targets/esp32-s3/waveshare/touch-lcd-7.json",
     "flashSize": "16MB",
     "appPlatform": "esp32",
     "idfTarget": "esp32s3",
@@ -31,8 +31,8 @@
   },
   "esp32-s3-elecrow-crowpanel-advance-5.0": {
     "adapter": "esp32-idf",
-    "targetPath": "targets/esp32-s3-touch-amoled-2.06",
-    "definition": "targets/esp32-s3-elecrow-crowpanel-advance-5.0.json",
+    "targetPath": "targets/esp32-s3/base",
+    "definition": "targets/esp32-s3/elecrow/crowpanel-advance-5.0.json",
     "flashSize": "16MB",
     "appPlatform": "esp32",
     "idfTarget": "esp32s3",
@@ -41,8 +41,8 @@
   },
   "esp32-s3-elecrow-crowpanel-advance-7.0": {
     "adapter": "esp32-idf",
-    "targetPath": "targets/esp32-s3-touch-amoled-2.06",
-    "definition": "targets/esp32-s3-elecrow-crowpanel-advance-7.0.json",
+    "targetPath": "targets/esp32-s3/base",
+    "definition": "targets/esp32-s3/elecrow/crowpanel-advance-7.0.json",
     "flashSize": "16MB",
     "appPlatform": "esp32",
     "idfTarget": "esp32s3",
@@ -51,7 +51,7 @@
   },
   "esp32-s3-touch-amoled-2.06": {
     "adapter": "esp32-idf",
-    "targetPath": "targets/esp32-s3-touch-amoled-2.06",
+    "targetPath": "targets/esp32-s3/waveshare/touch-amoled-2.06",
     "flashSize": "32MB",
     "appPlatform": "esp32",
     "idfTarget": "esp32s3",
@@ -74,7 +74,7 @@
   },
   "esp32-s3-touch-amoled-1.8": {
     "adapter": "esp32-idf",
-    "targetPath": "targets/esp32-s3-touch-amoled-1.8",
+    "targetPath": "targets/esp32-s3/waveshare/touch-amoled-1.8",
     "flashSize": "16MB",
     "appPlatform": "esp32",
     "idfTarget": "esp32s3",
@@ -83,7 +83,7 @@
   },
   "esp32-s3-lilygo-t-display-s3-long": {
     "adapter": "esp32-idf",
-    "targetPath": "targets/esp32-s3-lilygo-t-display-s3-long",
+    "targetPath": "targets/esp32-s3/lilygo/t-display-s3-long",
     "flashSize": "16MB",
     "appPlatform": "esp32",
     "idfTarget": "esp32s3",
@@ -91,7 +91,7 @@
   },
   "esp32-s3-touch-amoled-1.75": {
     "adapter": "esp32-idf",
-    "targetPath": "targets/esp32-s3-touch-amoled-1.75",
+    "targetPath": "targets/esp32-s3/waveshare/touch-amoled-1.75",
     "flashSize": "16MB",
     "appPlatform": "esp32",
     "idfTarget": "esp32s3",
@@ -99,7 +99,7 @@
   },
   "esp32-s3-touch-amoled-1.75c": {
     "adapter": "esp32-idf",
-    "targetPath": "targets/esp32-s3-touch-amoled-1.75c",
+    "targetPath": "targets/esp32-s3/waveshare/touch-amoled-1.75c",
     "flashSize": "32MB",
     "appPlatform": "esp32",
     "idfTarget": "esp32s3",
@@ -121,7 +121,7 @@
   },
   "esp32-s3-epaper-1.54": {
     "adapter": "esp32-idf",
-    "targetPath": "targets/esp32-s3-epaper-1.54",
+    "targetPath": "targets/esp32-s3/waveshare/epaper-1.54",
     "flashSize": "8MB",
     "appPlatform": "esp32",
     "idfTarget": "esp32s3",
@@ -129,7 +129,7 @@
   },
   "esp32-s3-lilygo-t5-epaper-4.7": {
     "adapter": "esp32-idf",
-    "targetPath": "targets/esp32-s3-lilygo-t5-epaper-4.7",
+    "targetPath": "targets/esp32-s3/lilygo/t5-epaper-4.7",
     "flashSize": "16MB",
     "appPlatform": "esp32",
     "idfTarget": "esp32s3",
@@ -137,7 +137,7 @@
   },
   "esp32-m5stack-m5paper": {
     "adapter": "esp32-idf",
-    "targetPath": "targets/esp32-m5stack-m5paper",
+    "targetPath": "targets/esp32-classic/m5stack/m5paper",
     "flashSize": "16MB",
     "appPlatform": "esp32",
     "idfTarget": "esp32",
@@ -146,7 +146,7 @@
   },
   "esp32-s3-m5stack-sticks3": {
     "adapter": "esp32-idf",
-    "targetPath": "targets/esp32-s3-m5stack-sticks3",
+    "targetPath": "targets/esp32-s3/m5stack/sticks3",
     "flashSize": "8MB",
     "appPlatform": "esp32",
     "idfTarget": "esp32s3",
@@ -169,7 +169,7 @@
   },
   "esp32-s3-elecrow-rotary-1.46": {
     "adapter": "esp32-idf",
-    "targetPath": "targets/esp32-s3-elecrow-rotary-1.46",
+    "targetPath": "targets/esp32-s3/elecrow/rotary-1.46",
     "flashSize": "16MB",
     "flashMode": "dio",
     "appPlatform": "esp32",
@@ -181,7 +181,7 @@
   },
   "esp32-s3-elecrow-rotary-2.1": {
     "adapter": "esp32-idf",
-    "targetPath": "targets/esp32-s3-elecrow-rotary-2.1",
+    "targetPath": "targets/esp32-s3/elecrow/rotary-2.1",
     "flashSize": "16MB",
     "appPlatform": "esp32",
     "idfTarget": "esp32s3",
@@ -189,7 +189,7 @@
   },
   "esp32-p4-waveshare-touch-lcd-7": {
     "adapter": "esp32-idf",
-    "targetPath": "targets/esp32-p4-waveshare-touch-lcd-7",
+    "targetPath": "targets/esp32-p4/waveshare/touch-lcd-7",
     "flashSize": "32MB",
     "appPlatform": "esp32",
     "idfTarget": "esp32p4",
@@ -198,7 +198,7 @@
   },
   "esp32-p4-m5stack-tab5": {
     "adapter": "esp32-idf",
-    "targetPath": "targets/esp32-p4-m5stack-tab5",
+    "targetPath": "targets/esp32-p4/m5stack/tab5",
     "flashSize": "16MB",
     "appPlatform": "esp32",
     "idfTarget": "esp32p4",
@@ -207,7 +207,7 @@
   },
   "esp32-p4-waveshare-touch-lcd-3.5": {
     "adapter": "esp32-idf",
-    "targetPath": "targets/esp32-p4-waveshare-touch-lcd-3.5",
+    "targetPath": "targets/esp32-p4/waveshare/touch-lcd-3.5",
     "flashSize": "16MB",
     "appPlatform": "esp32",
     "idfTarget": "esp32p4",
@@ -216,7 +216,7 @@
   },
   "esp32-p4": {
     "adapter": "esp32-idf",
-    "targetPath": "targets/esp32-p4-waveshare-touch-lcd-7",
+    "targetPath": "targets/esp32-p4/base",
     "flashSize": "32MB",
     "appPlatform": "esp32",
     "idfTarget": "esp32p4",
@@ -226,8 +226,8 @@
   },
   "esp32-p4-elecrow-crowpanel-advanced-5.0": {
     "adapter": "esp32-idf",
-    "targetPath": "targets/esp32-p4-waveshare-touch-lcd-7",
-    "definition": "targets/esp32-p4-elecrow-crowpanel-advanced-5.0.json",
+    "targetPath": "targets/esp32-p4/base",
+    "definition": "targets/esp32-p4/elecrow/crowpanel-advanced-5.0.json",
     "flashSize": "16MB",
     "appPlatform": "esp32",
     "idfTarget": "esp32p4",
@@ -236,13 +236,13 @@
   },
   "rp2350-waveshare-touch-amoled-2.41": {
     "adapter": "rp2350-pico",
-    "targetPath": "targets/rp2350-waveshare-touch-amoled-2.41",
+    "targetPath": "targets/rp2350/waveshare/touch-amoled-2.41",
     "flashSize": "16MB",
     "appPlatform": "rp2350"
   },
   "rp2350-tufty-2350": {
     "adapter": "rp2350-pico",
-    "targetPath": "targets/rp2350-tufty-2350",
+    "targetPath": "targets/rp2350/pimoroni/tufty-2350",
     "flashSize": "16MB",
     "appPlatform": "rp2350",
     "compatibleAppPlatforms": [
@@ -251,7 +251,7 @@
   },
   "esp32-s3-m5stack-papers3": {
     "adapter": "esp32-idf",
-    "targetPath": "targets/esp32-s3-m5stack-papers3",
+    "targetPath": "targets/esp32-s3/m5stack/papers3",
     "flashSize": "16MB",
     "appPlatform": "esp32",
     "idfTarget": "esp32s3",
@@ -259,7 +259,7 @@
   },
   "esp32-s3-touch-amoled-2.41": {
     "adapter": "esp32-idf",
-    "targetPath": "targets/esp32-s3-touch-amoled-2.41",
+    "targetPath": "targets/esp32-s3/waveshare/touch-amoled-2.41",
     "flashSize": "16MB",
     "appPlatform": "esp32",
     "idfTarget": "esp32s3",
@@ -267,8 +267,8 @@
   },
   "esp32-s3-waveshare-touch-lcd-4b": {
     "adapter": "esp32-idf",
-    "targetPath": "targets/esp32-s3-touch-amoled-2.06",
-    "definition": "targets/esp32-s3-waveshare-touch-lcd-4b.json",
+    "targetPath": "targets/esp32-s3/base",
+    "definition": "targets/esp32-s3/waveshare/touch-lcd-4b.json",
     "flashSize": "16MB",
     "appPlatform": "esp32",
     "idfTarget": "esp32s3",
@@ -277,7 +277,7 @@
   },
   "esp32-s3-touch-lcd-3.5b": {
     "adapter": "esp32-idf",
-    "targetPath": "targets/esp32-s3-touch-lcd-3.5b",
+    "targetPath": "targets/esp32-s3/waveshare/touch-lcd-3.5b",
     "flashSize": "16MB",
     "appPlatform": "esp32",
     "idfTarget": "esp32s3",
@@ -285,7 +285,7 @@
   },
   "esp32-s3-touch-lcd-3.49": {
     "adapter": "esp32-idf",
-    "targetPath": "targets/esp32-s3-touch-lcd-3.49",
+    "targetPath": "targets/esp32-s3/waveshare/touch-lcd-3.49",
     "flashSize": "16MB",
     "appPlatform": "esp32",
     "idfTarget": "esp32s3",
@@ -308,7 +308,7 @@
   },
   "esp32-s31-espressif-mosaico": {
     "adapter": "esp32-idf",
-    "targetPath": "targets/esp32-s31-espressif-mosaico",
+    "targetPath": "targets/esp32-s31/espressif/mosaico",
     "flashSize": "16MB",
     "appPlatform": "esp32",
     "idfTarget": "esp32s31",
@@ -320,7 +320,7 @@
   },
   "esp32-s3-m5stack-stopwatch": {
     "adapter": "esp32-idf",
-    "targetPath": "targets/esp32-s3-m5stack-stopwatch",
+    "targetPath": "targets/esp32-s3/m5stack/stopwatch",
     "flashSize": "16MB",
     "appPlatform": "esp32",
     "idfTarget": "esp32s3",
@@ -329,7 +329,7 @@
   },
   "esp32-s3-touch-lcd-1.54": {
     "adapter": "esp32-idf",
-    "targetPath": "targets/esp32-s3-touch-lcd-1.54",
+    "targetPath": "targets/esp32-s3/waveshare/touch-lcd-1.54",
     "flashSize": "16MB",
     "appPlatform": "esp32",
     "idfTarget": "esp32s3",
@@ -338,13 +338,13 @@
   },
   "esp32-s3-touch-amoled-2.06-sh8601": {
     "adapter": "esp32-idf",
-    "targetPath": "targets/esp32-s3-touch-amoled-2.06",
+    "targetPath": "targets/esp32-s3/base",
     "flashSize": "32MB",
     "appPlatform": "esp32",
     "idfTarget": "esp32s3",
     "esptoolChip": "esp32s3",
     "ipcTaskStackSize": "4096",
-    "definition": "targets/esp32-s3-touch-amoled-2.06-sh8601.json",
+    "definition": "targets/esp32-s3/waveshare/touch-amoled-2.06-sh8601.json",
     "variantOf": "esp32-s3-touch-amoled-2.06"
   }
 }

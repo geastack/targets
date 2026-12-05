@@ -4,7 +4,7 @@ import { mkdirSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-const source = readFileSync(new URL('../../esp32-s3-m5stack-stopwatch/main/touch.cpp', import.meta.url), 'utf8').replace(/\r\n/g, '\n')
+const source = readFileSync(new URL('../../esp32-s3/m5stack/stopwatch/main/touch.cpp', import.meta.url), 'utf8').replace(/\r\n/g, '\n')
 // The caller's build output (GEA_TEST_BUILD_DIR), else the checkout's build/,
 // which a fresh clone does not have yet.
 const buildDir = process.env.GEA_TEST_BUILD_DIR || fileURLToPath(new URL('../../../build', import.meta.url))

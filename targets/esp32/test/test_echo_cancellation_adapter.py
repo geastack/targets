@@ -387,7 +387,7 @@ int main() {
  assert(std::strstr(description,"gain=3.000") && std::strstr(description,"ns=-1"));
 }
 """
-        binary=pathlib.Path(os.environ.get('GEA_TEST_BUILD_DIR', str(ROOT.parent/'esp32-s3-touch-amoled-2.06/build')))/'echo-adapter-test'
+        binary=pathlib.Path(os.environ.get('GEA_TEST_BUILD_DIR', str(ROOT.parent/'esp32-s3/waveshare/touch-amoled-2.06/build')))/'echo-adapter-test'
         compile=subprocess.run(['c++','-std=c++17','-pthread','-fsanitize=address,undefined',
             '-x','c++','-','-o',str(binary)], input=fake+source+main,text=True,capture_output=True)
         self.assertEqual(compile.returncode,0,compile.stderr)

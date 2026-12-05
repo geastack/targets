@@ -17,7 +17,7 @@ function section(start, end) {
 const exe = process.platform === 'win32' ? '.exe' : ''
 const output = process.env.GEA_TEST_BUILD_DIR
   ? path.join(process.env.GEA_TEST_BUILD_DIR, `audio-duplex-test${exe}`)
-  : fileURLToPath(new URL(`../../esp32-s3-touch-amoled-2.06/build/audio-duplex-test${exe}`, import.meta.url))
+  : fileURLToPath(new URL(`../../esp32-s3/waveshare/touch-amoled-2.06/build/audio-duplex-test${exe}`, import.meta.url))
 mkdirSync(path.dirname(output), { recursive: true })
 const cxx = process.env.CXX || (process.platform === 'win32' ? 'clang++' : 'c++')
 for (const duplex of [0, 1]) {

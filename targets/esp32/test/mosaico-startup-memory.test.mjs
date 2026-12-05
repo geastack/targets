@@ -8,7 +8,7 @@ const build = process.env.GEA_TEST_BUILD_DIR || fileURLToPath(new URL('../../../
 mkdirSync(build, { recursive: true })
 // Windows cannot start an executable without its suffix.
 const binary = path.join(build, `mosaico-startup-memory-test${process.platform === 'win32' ? '.exe' : ''}`)
-const board = readFileSync(new URL('../../esp32-s31-espressif-mosaico/main/board_power.cpp', import.meta.url), 'utf8')
+const board = readFileSync(new URL('../../esp32-s31/espressif/mosaico/main/board_power.cpp', import.meta.url), 'utf8')
 const touch = readFileSync(new URL('../chip_bindings/touch/cst9217.cpp', import.meta.url), 'utf8')
 const touchHeader = readFileSync(new URL('../chip_bindings/touch/cst9217_controller.h', import.meta.url), 'utf8')
 
