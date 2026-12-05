@@ -1854,7 +1854,6 @@ void Application::frame(int timestampMs)
 	gea::embedded::ui::Document::instance().refreshMountedIfDirty();
 }
 
-void Application::toggleSettings() {}
 void applicationFramePerfStatsReset() {}
 void applicationFramePerfStatsAdd(ApplicationFramePhase, std::int64_t) {}
 void applicationFramePerfStatsAdd(ApplicationFramePerfStats &, ApplicationFramePhase, std::int64_t) {}
