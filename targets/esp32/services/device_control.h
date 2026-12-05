@@ -9,6 +9,18 @@ namespace gea::platform::esp32::services {
 
 void startDeviceControlTask();
 
+// A command another part of the firmware adds to the GEADEV console -- a
+// system shell's APPS, SETTINGS and BACK. `name` is the command word (matched
+// without regard to case); the handler gets the rest of the line, which it may
+// tokenize in place with nextCommandToken, and prints its own GEADEV: replies.
+// Added commands are tried before the built-in ones. `stdioOnly`: refused on
+// the USB-direct console, for commands that print more than one line. Call at
+// boot; false when the table is full.
+using CommandHandler = void (*)(char *args);
+bool addCommand(const char *name, CommandHandler handler, bool stdioOnly = true);
+char *nextCommandToken(char *&cursor);
+bool commandTokenEquals(const char *a, const char *b);
+
 // Capture the current frame as RGB565, the same way the serial SCREENSHOTBIN
 // command does. Exposed so a transport that is NOT the USB console -- the WiFi
 // OTA server's /screenshot endpoint -- can capture without a cable. Returns

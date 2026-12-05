@@ -8,9 +8,6 @@
 #endif
 
 #if GEA_EMBEDDED_FULL_BOOT_SERVICES
-#if GEA_GEAOS
-#include "apps/app_manager.h"
-#endif
 #if CONFIG_BT_ENABLED && defined(GEA_EMBEDDED_APP_USES_BLE)
 #include "connectivity/ble_hid.h"
 #include "connectivity/phone_link.h"
@@ -37,6 +34,7 @@ void registerDriver();
 #if GEA_EMBEDDED_FULL_BOOT_SERVICES
 #include "services/buttons.h"
 #include "services/device_control.h"
+#include "services/launcher_button.h"
 #endif
 
 #if GEA_EMBEDDED_HEAP_DIAGNOSTICS_LOG
@@ -53,7 +51,7 @@ namespace gea::platform::storage {
 // Defined in sdcard_mount.cpp; registers the microSD mount provider so the
 // persistent tile/file cache works. Called explicitly from app_main both to run
 // it and to force the TU to link (it has no other external references and would
-// otherwise be dropped by -Wl,--gc-sections, like launcherPlatform/wifi above).
+// otherwise be dropped by -Wl,--gc-sections, like wifi above).
 void installSdCardFileCache();
 }  // namespace gea::platform::storage
 #endif
@@ -216,20 +214,8 @@ extern "C" void app_main(void)
 	gea::platform::rtc::restoreSystemTime();
 #endif
 #if GEA_EMBEDDED_FULL_BOOT_SERVICES
-	// Force the targets/esp32/apps/app_manager.cpp TU to be linked in. That
-	// TU's only side effect is a file-scope `PlatformRegistration` whose
-	// constructor calls Launcher::setHost(...). With -Wl,--gc-sections
-	// and the main component built as a static archive, nothing else
-	// references launcherPlatform(), so the linker drops the entire object
-	// file — the static ctor never runs, Launcher::host() stays null,
-	// and Launcher::home()
-	// / ... all become silent no-ops. Result: the BOOT button task is never
-	// created and no `launcher_button` log lines are ever emitted.
-#if GEA_GEAOS  // only GeaOS (Home) has an app host to register
-	(void)gea::platform::esp32::apps::launcherPlatform();
-#endif
-
-	// Same static-archive trap as `launcherPlatform()` above. Three different
+	// A static-archive trap: a TU whose only effect is a static initializer is
+	// dropped by the linker unless something references it. Three different
 	// `wifi.cpp` files all archive as `wifi.cpp.obj` in `libmain.a`; symbol-
 	// driven archive linking pulls in `lib/gea-embedded/wifi.cpp` (WifiAdapter
 	// + NullWifiDriver) and `lib/gea-embedded/host/wifi.cpp` (WifiBackend
@@ -252,7 +238,7 @@ extern "C" void app_main(void)
 	gea::targets::esp32::wifi::registerDriver();
 #endif
 
-	// Same static-archive trap as `launcherPlatform()` and `wifi::registerDriver()`
+	// Same static-archive trap as `wifi::registerDriver()`
 	// above. Reference the HID driver explicitly so its TU is pulled in and
 	// `HidServer` replaces the board-independent `NullBleDriver`. Originally
 	// gated on `GEA_EMBEDDED_APP_USES_BLE`, but `geatsc analyze` only detects
@@ -295,6 +281,7 @@ extern "C" void app_main(void)
 #endif
 #if GEA_EMBEDDED_FULL_BOOT_SERVICES
 	gea::platform::esp32::services::startDeviceControlTask();
+	gea::platform::esp32::apps::startLauncherButtonTask();
 	gea::platform::esp32::buttons::start();
 #endif
 #if GEA_EMBEDDED_HEAP_DIAGNOSTICS_LOG

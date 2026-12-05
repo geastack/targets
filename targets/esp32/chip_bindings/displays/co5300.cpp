@@ -537,6 +537,14 @@ namespace gea::platform::esp32::chip_bindings::co5300
       lcdTrans->flags.en_trans_done_cb = signalCompletion && isLastChunk;
       lcdTrans->base.length = chunkSize * 8;
       lcdTrans->base.tx_buffer = bytes;
+#if defined(SPI_TRANS_DMA_USE_PSRAM) && GEA_EMBEDDED_DISPLAY_DIRECT_PSRAM_FLUSH
+      // A PSRAM framebuffer goes to the panel as it is (esp_lcd's
+      // psram_dma_direct): without the flag the SPI driver bounces every
+      // chunk through an internal-RAM copy it allocates, which fails once
+      // Wi-Fi and Bluetooth hold that RAM.
+      if (esp_ptr_external_ram(bytes))
+        lcdTrans->base.flags |= SPI_TRANS_DMA_USE_PSRAM;
+#endif
 #if GEA_EMBEDDED_CO5300_SPI_MANUAL_DMA_ALIGN_FLAG
       if (esp_ptr_external_ram(bytes))
       {

@@ -18,8 +18,7 @@ dependency component containing only the selected SDKs.
 Applications normally install `@geastack/cli`, which brings this package with
 it. This package in turn depends on `@geastack/compiler`,
 `@geastack/geatsc-plugin-gea`, `@geastack/core`, `@geastack/host`,
-`@geastack/engine`, `@geastack/elements`, `@geastack/chips`, and
-`@geastack/geaos`.
+`@geastack/engine`, `@geastack/elements`, and `@geastack/chips`.
 
 ## Quick start
 

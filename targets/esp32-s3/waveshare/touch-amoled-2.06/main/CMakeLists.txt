@@ -471,7 +471,6 @@ if(NOT GEA_APP_CANVAS_ONLY)
         "${GEA_EMBEDDED_ROOT}/targets/esp32/board/i2c.cpp"
         ${GEA_BOARD_LAUNCHER_BUTTON_SOURCES}
         "sdcard_mount.cpp"
-        ${GEA_EMBEDDED_GEAOS_APP_HOST_SOURCES}
     )
     # touch.cpp routes Touchscreen to the FT3168 controller. A board with no
     # `chips.touch` gets touch_absent.cpp through the peripheral sources instead,
@@ -615,16 +614,14 @@ if(NOT GEA_CUSTOM_QSPI_PCLK_HZ)
     set(GEA_CUSTOM_QSPI_PCLK_HZ 80000000)
 endif()
 
-# The BOOT launcher button exists only in a GeaOS build.
+# The BOOT button reports to a system shell when one is installed (host/system.h).
 set(GEA_BOARD_LAUNCHER_BUTTON_SOURCES "launcher_button.cpp")
-gea_geaos_board_sources(GEA_BOARD_LAUNCHER_BUTTON_SOURCES)
-
 idf_component_register(
     SRCS
         ${GEA_EMBEDDED_BOARD_SOURCES}
         # @geastack framework C/C++ sources — single source of truth: @geastack/core/gea_sources.sh
         # (resolved via node_modules, shared with the web build). Covers engine/host/
-        # reactive/runtime/elements/geaos + AnimatedGIF. App/target-specific sources stay below.
+        # reactive/runtime/elements + AnimatedGIF. App/target-specific sources stay below.
         ${GEA_FW_APP_SENSITIVE_SOURCES}
         ${GEA_EMBEDDED_TARGET_SERVICE_SOURCES}
         ${GEA_EMBEDDED_TARGET_HOST_SOURCES}

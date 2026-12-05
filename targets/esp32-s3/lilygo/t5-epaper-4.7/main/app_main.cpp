@@ -1,8 +1,5 @@
 #include "gea_embedded_app_config.h"
 
-#if GEA_GEAOS
-#include "apps/app_manager.h"
-#endif
 #include "board.h"
 #include "buttons.h"
 #include "connectivity/ble_hid.h"
@@ -10,6 +7,7 @@
 #include "memory_config.h"
 #include "runtime.h"
 #include "services/device_control.h"
+#include "services/launcher_button.h"
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -47,9 +45,6 @@ constexpr int kRuntimeTaskStackBytes = GEA_EMBEDDED_RUNTIME_TASK_STACK_BYTES;
 
 	// These explicit references keep registration-only translation units alive
 	// when the component archive is linked with --gc-sections.
-#if GEA_GEAOS  // only GeaOS (Home) has an app host to register
-	(void)gea::platform::esp32::apps::launcherPlatform();
-#endif
 #ifndef GEA_EMBEDDED_WIFI_DISABLED
 	gea::targets::esp32::wifi::registerDriver();
 #endif
@@ -58,6 +53,7 @@ constexpr int kRuntimeTaskStackBytes = GEA_EMBEDDED_RUNTIME_TASK_STACK_BYTES;
 #endif
 
 	gea::platform::esp32::services::startDeviceControlTask();
+	gea::platform::esp32::apps::startLauncherButtonTask();
 
 	gea::framework::RuntimeOptions options{};
 	options.width = gea::platform::display::kWidth;

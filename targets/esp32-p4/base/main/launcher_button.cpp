@@ -1,5 +1,5 @@
-#include "geaos.h"
-#include "apps/app_manager.h"
+#include "host/system.h"
+#include "services/launcher_button.h"
 #include "input.h"
 #include "memory_config.h"
 
@@ -59,8 +59,8 @@ public:
 	void start()
 	{
 		if (task_) return;
-		if (!gea::geaos::Launcher::appRunning()) {
-			ESP_LOGW(kTag, "BOOT launcher button disabled: no app is running");
+		if (!gea::host::system::installed()) {
+			ESP_LOGW(kTag, "BOOT launcher button disabled: no system shell");
 			return;
 		}
 
@@ -141,12 +141,8 @@ private:
 					bool longPressHandled = false;
 					while (gpio_get_level(kGpio) == kActiveLevel) {
 						if (!longPressHandled && xTaskGetTickCount() - pressedAt >= pdMS_TO_TICKS(kLongPressMs)) {
-							const bool returned = gea::geaos::Launcher::home();
-							ESP_LOGI(kTag, "BOOT long press: home=%d", returned ? 1 : 0);
-							if (!returned) {
-								const bool toggled = gea::geaos::queueSettingsToggle();
-								ESP_LOGI(kTag, "BOOT long press: queueSettingsToggle=%d", toggled ? 1 : 0);
-							}
+							const bool handled = gea::host::system::systemButton(true);
+							ESP_LOGI(kTag, "BOOT long press: handled=%d", handled ? 1 : 0);
 #if GEA_EMBEDDED_FRAME_SCHEDULER_PERF_LOG
 							logStackProbe("launcher_button:after_long_press");
 #endif
@@ -155,10 +151,10 @@ private:
 						vTaskDelay(pdMS_TO_TICKS(kPollMs));
 					}
 					if (!longPressHandled) {
-						const bool returned = gea::geaos::Launcher::home();
-						ESP_LOGI(kTag, "BOOT short press: home=%d", returned ? 1 : 0);
+						const bool returned = gea::host::system::systemButton(false);
+						ESP_LOGI(kTag, "BOOT short press: handled=%d", returned ? 1 : 0);
 						if (!returned) {
-							// At the launcher (no sub-app to return to). Set the back-button
+							// No shell took it (at the launcher, nothing to return to). Set the back-button
 							// flag so the launcher's rAF loop dismisses Settings if it's
 							// open. Polled via `Input.consumeBackButton()`.
 							gea::framework::input::pressBackButton();

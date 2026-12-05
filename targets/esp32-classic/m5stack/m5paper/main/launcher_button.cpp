@@ -1,4 +1,5 @@
-#include "apps/app_manager.h"
+#include "host/system.h"
+#include "services/launcher_button.h"
 #include "board.h"
 #include "input.h"
 
@@ -27,7 +28,7 @@ public:
 
 	void start()
 	{
-		if (task_ || !gea::geaos::Launcher::appRunning()) return;
+		if (task_ || !gea::host::system::installed()) return;
 		gpio_config_t config = {};
 		config.pin_bit_mask = 1ULL << kButton;
 		config.mode = GPIO_MODE_INPUT;
@@ -49,14 +50,13 @@ private:
 					bool longHandled = false;
 					while (gpio_get_level(kButton) == 0) {
 						if (!longHandled && xTaskGetTickCount() - pressedAt >= pdMS_TO_TICKS(kLongPressMs)) {
-							const bool returned = gea::geaos::Launcher::home();
-							if (!returned) gea::geaos::queueSettingsToggle();
+							(void)gea::host::system::systemButton(true);
 							longHandled = true;
 						}
 						vTaskDelay(pdMS_TO_TICKS(kPollMs));
 					}
 					if (!longHandled) {
-						const bool returned = gea::geaos::Launcher::home();
+						const bool returned = gea::host::system::systemButton(false);
 						if (!returned) gea::framework::input::pressBackButton();
 					}
 				}

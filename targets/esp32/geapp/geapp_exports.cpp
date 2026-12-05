@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "geapp_exports.h"
 
+// Sized by the build from what Home's last link needed (home-exports.mjs
+// sizeHomeTables); the defaults below cover the first link.
+#if __has_include("geapp_table_capacity.h")
+#include "geapp_table_capacity.h"
+#endif
+
 #ifndef GEA_GEAPP_EXPORTS_CAPACITY
 #define GEA_GEAPP_EXPORTS_CAPACITY 32768
 #endif
-// The Mosaico's Home has about 24,000 named types.
 #ifndef GEA_GEAPP_LAYOUTS_CAPACITY
 #define GEA_GEAPP_LAYOUTS_CAPACITY 40960
 #endif

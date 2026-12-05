@@ -11,6 +11,12 @@ namespace gea::platform::geapp {
 
 struct Module;
 
+// How large a program image the loader can place now, in bytes: the largest
+// free PSRAM block, less what the program needs for its own heap once it
+// runs (kProgramHeapReserve). There is no fixed cap: what fits depends on the
+// board's PSRAM and what is allocated at the moment.
+std::size_t freeProgramMemory();
+
 // Reads the shared object at `path` into executable PSRAM, binds its imports
 // to the firmware's exports, registers its unwind tables and runs its static
 // constructors. On failure returns nullptr and writes the reason to `error`.
@@ -40,6 +46,15 @@ void finalize(Module *module);
 // Deregisters the module's unwind tables and frees its image. Nothing may
 // still point into the module afterwards.
 void release(Module *module);
+
+// release(), with the slow half -- freeing the blocks the program left behind
+// and its image -- on a background task, so the firmware's own program can
+// mount while it runs. The module is out of the loader's list on return.
+void releaseInBackground(Module *module);
+
+// Waits for a releaseInBackground() still running: the next program must see
+// the memory the last one gave back, and the heap record's tracking slots.
+void waitForReleases();
 
 // What the last unload took back that the program left behind: the proof a
 // leaking app cost Home nothing (GEADEV APPS RELEASED prints it).

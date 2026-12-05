@@ -75,3 +75,5 @@ bool gea::platform::power::Power::vibrate(double durationMs, int strength) {
 	if (gpio_set_level(kMotorGpio, 1) != ESP_OK) return false;
 	return esp_timer_start_once(stopTimer, static_cast<uint64_t>(durationMs * 1000)) == ESP_OK;
 }
+
+bool gea::platform::power::Power::canVibrate() { return true; }

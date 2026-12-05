@@ -15,6 +15,7 @@ bool OutputDriver::write(const std::int16_t *, std::size_t, int) { return false;
 void OutputDriver::close() {}
 int OutputDriver::volume() { return 0; }
 void OutputDriver::setVolume(int) {}
+bool OutputDriver::present() { return false; }
 
 }  // namespace gea::platform::audio
 

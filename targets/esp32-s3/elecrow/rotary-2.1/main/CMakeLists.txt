@@ -305,10 +305,8 @@ if(_GEA_EMBEDDED_ENABLE_HTTPS)
     list(APPEND GEA_EMBEDDED_HTTPS_REQUIRES mbedtls)
 endif()
 
-# The BOOT launcher button exists only in a GeaOS build.
+# The BOOT button reports to a system shell when one is installed (host/system.h).
 set(GEA_BOARD_LAUNCHER_BUTTON_SOURCES "${GEA_EMBEDDED_ROOT}/targets/esp32/board/launcher_button.cpp")
-gea_geaos_board_sources(GEA_BOARD_LAUNCHER_BUTTON_SOURCES)
-
 idf_component_register(
     SRCS
         "app_main.cpp"
@@ -321,7 +319,6 @@ idf_component_register(
         "${GEA_EMBEDDED_ROOT}/targets/esp32/power_absent.cpp"
         "${GEA_EMBEDDED_ROOT}/targets/esp32/imu_absent.cpp"
         "${GEA_EMBEDDED_ROOT}/targets/esp32/audio_absent.cpp"
-        ${GEA_EMBEDDED_GEAOS_APP_HOST_SOURCES}
         "${GEA_EMBEDDED_ROOT}/targets/esp32/connectivity/diagnostics_transport.cpp"
         "${GEA_EMBEDDED_ROOT}/targets/esp32/connectivity/wifi.cpp"
         # @geastack framework C/C++ sources — single source of truth: @geastack/core/gea_sources.sh

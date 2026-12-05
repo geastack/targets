@@ -330,10 +330,8 @@ else()
     list(APPEND GEA_P4_BOARD_DEFINITIONS GEA_EMBEDDED_AUDIO_UNUSED=1)
 endif()
 
-# The BOOT launcher button exists only in a GeaOS build.
+# The BOOT button reports to a system shell when one is installed (host/system.h).
 set(GEA_BOARD_LAUNCHER_BUTTON_SOURCES "launcher_button.cpp")
-gea_geaos_board_sources(GEA_BOARD_LAUNCHER_BUTTON_SOURCES)
-
 idf_component_register(
     SRCS
         "app_main.cpp"
@@ -343,7 +341,6 @@ idf_component_register(
         ${GEA_BOARD_LAUNCHER_BUTTON_SOURCES}
         "sdcard_mount.cpp"
         ${GEA_P4_BOARD_SOURCES}
-        ${GEA_EMBEDDED_GEAOS_APP_HOST_SOURCES}
         "${GEA_EMBEDDED_ROOT}/targets/esp32/connectivity/diagnostics_transport.cpp"
         # WiFi station driver (registerDriver / WifiStation). On P4 its esp_wifi_*
         # calls resolve to esp_wifi_remote (C6 over esp_hosted SDIO). Native-only

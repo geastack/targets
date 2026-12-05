@@ -1,10 +1,8 @@
-#if GEA_GEAOS
-#include "apps/app_manager.h"
-#endif
 #include "host/display_orientation.h"
 #include "lights.h"
 #include "runtime.h"
 #include "services/device_control.h"
+#include "services/launcher_button.h"
 #ifndef GEA_EMBEDDED_BLE_DISABLED
 #include "connectivity/ble_hid.h"
 #endif
@@ -23,9 +21,6 @@ extern "C" void app_main()
 	if (gea_plugin_cpp_register_prelude) gea_plugin_cpp_register_prelude();
   gea::platform::elecrow::lights::enableBoardPower();
   gea::platform::elecrow::buttons::startButtonsTask();
-#if GEA_GEAOS  // only GeaOS (Home) has an app host to register
-  (void)gea::platform::esp32::apps::launcherPlatform();
-#endif
 #ifndef GEA_EMBEDDED_WIFI_DISABLED
   gea::targets::esp32::wifi::registerDriver();
 #endif
@@ -34,6 +29,7 @@ extern "C" void app_main()
 #endif
   vTaskPrioritySet(nullptr, 5);
   gea::platform::esp32::services::startDeviceControlTask();
+  gea::platform::esp32::apps::startLauncherButtonTask();
 
   using gea::framework::display::detail::DisplayOrientationState;
   gea::framework::RuntimeOptions options{};

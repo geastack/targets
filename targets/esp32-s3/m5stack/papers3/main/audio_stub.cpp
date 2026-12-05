@@ -25,3 +25,4 @@ void platform_attach_track(NativeMediaTrackHandle) {}
 void platform_detach_track(NativeMediaTrackHandle) {}
 
 }  // namespace gea::host::media
+bool gea::platform::audio::OutputDriver::present() { return false; }

@@ -1,8 +1,5 @@
 #include "gea_embedded_app_config.h"
 
-#if GEA_GEAOS
-#include "apps/app_manager.h"
-#endif
 #include "buttons.h"
 #include "power.h"
 namespace gea::platform::storage { void installSdCardFileCache(); }
@@ -23,6 +20,7 @@ void registerDriver();
 #include "memory_config.h"
 #include "runtime.h"
 #include "services/device_control.h"
+#include "services/launcher_button.h"
 
 #if GEA_EMBEDDED_HEAP_DIAGNOSTICS_LOG
 #include "esp_heap_caps.h"
@@ -94,20 +92,8 @@ extern "C" void app_main(void)
 	// BOOT/PLUS/PWR buttons deliver keyboard events alongside touch.
 	gea::platform::waveshare_lcd154::buttons::startButtonsTask();
 
-	// Force the targets/esp32/apps/app_manager.cpp TU to be linked in. That
-	// TU's only side effect is a file-scope `PlatformRegistration` whose
-	// constructor calls Launcher::setHost(...). With -Wl,--gc-sections
-	// and the main component built as a static archive, nothing else
-	// references launcherPlatform(), so the linker drops the entire object
-	// file — the static ctor never runs, Launcher::host() stays null,
-	// and Launcher::home()
-	// / ... all become silent no-ops. Result: the BOOT button task is never
-	// created and no `launcher_button` log lines are ever emitted.
-#if GEA_GEAOS  // only GeaOS (Home) has an app host to register
-	(void)gea::platform::esp32::apps::launcherPlatform();
-#endif
-
-	// Same static-archive trap as `launcherPlatform()` above: the ESP32 WiFi
+	// A static-archive trap: a TU whose only effect is a static initializer is
+	// dropped by the linker unless something references it. The ESP32 WiFi
 	// driver TU's only side effect is an anonymous-namespace static-init
 	// global with no external references, so the archive linker would drop it
 	// and leave the silent NullWifiDriver active. Register explicitly.
@@ -130,6 +116,7 @@ extern "C" void app_main(void)
 	logHeapProbe("app_main:before_device_control_task");
 #endif
 	gea::platform::esp32::services::startDeviceControlTask();
+	gea::platform::esp32::apps::startLauncherButtonTask();
 #if GEA_EMBEDDED_HEAP_DIAGNOSTICS_LOG
 	logHeapProbe("app_main:before_runtime");
 #endif

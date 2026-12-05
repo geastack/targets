@@ -246,6 +246,21 @@ namespace
       quietUart0Console("redirect failed");
       return;
     }
+    // picolibc's printf stores one byte past the end of a stream's buffer.
+    // freopen() left stdout with a 128-byte (BUFSIZ) buffer on the PSRAM heap,
+    // so that byte landed in the next block's size field: after any long burst
+    // of printf (a screenshot's ~60 KB) the next heap walk faulted -- a
+    // program's load, GEADEV MEM -- and the board reset. fputs and fwrite stay
+    // inside the buffer; it is printf's character path. Each stream gets a
+    // buffer with room past the size it is told, so the stray byte is ours.
+    for (FILE *stream : {stdout, stderr})
+    {
+      constexpr std::size_t kBufferBytes = 1024;
+      constexpr std::size_t kSlackBytes = 16;
+      auto *buffer = static_cast<char *>(heap_caps_malloc(kBufferBytes + kSlackBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+      if (buffer && setvbuf(stream, buffer, _IOLBF, kBufferBytes) != 0)
+        heap_caps_free(buffer);
+    }
     // Pass console input through untouched. The libc default (CR -> LF) is for
     // a typed terminal; GEADEV's parser takes either line ending, and GEADEV
     // OTA/PUSH stream raw binary that the conversion would corrupt.
