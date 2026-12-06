@@ -234,6 +234,16 @@
     "esptoolChip": "esp32p4",
     "ipcTaskStackSize": "4096"
   },
+  "esp32-p4-waveshare-knob-touch-amoled-1.75": {
+    "adapter": "esp32-idf",
+    "targetPath": "targets/esp32-p4/base",
+    "definition": "targets/esp32-p4/waveshare/knob-touch-amoled-1.75.json",
+    "flashSize": "32MB",
+    "appPlatform": "esp32",
+    "idfTarget": "esp32p4",
+    "esptoolChip": "esp32p4",
+    "ipcTaskStackSize": "4096"
+  },
   "rp2350-waveshare-touch-amoled-2.41": {
     "adapter": "rp2350-pico",
     "targetPath": "targets/rp2350/waveshare/touch-amoled-2.41",
@@ -317,6 +327,28 @@
     "ipcTaskStackSize": "4096",
     "manualBoot": true,
     "usbAppUpdate": "geadev-ota"
+  },
+  "esp32-s31": {
+    "adapter": "esp32-idf",
+    "targetPath": "targets/esp32-s31/base",
+    "flashSize": "16MB",
+    "appPlatform": "esp32",
+    "idfTarget": "esp32s31",
+    "esptoolChip": "esp32s31",
+    "idfVersion": "6.2",
+    "ipcTaskStackSize": "4096",
+    "composable": true
+  },
+  "esp32-s31-waveshare-touch-lcd-4.3c": {
+    "adapter": "esp32-idf",
+    "targetPath": "targets/esp32-s31/base",
+    "definition": "targets/esp32-s31/waveshare/touch-lcd-4.3c.json",
+    "flashSize": "16MB",
+    "appPlatform": "esp32",
+    "idfTarget": "esp32s31",
+    "esptoolChip": "esp32s31",
+    "idfVersion": "6.2",
+    "ipcTaskStackSize": "4096"
   },
   "esp32-s3-m5stack-stopwatch": {
     "adapter": "esp32-idf",

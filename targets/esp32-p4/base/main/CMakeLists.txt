@@ -327,6 +327,11 @@ if(GEA_CUSTOM_TARGET_AUDIO_SOURCES)
     list(APPEND GEA_P4_BOARD_DEFINITIONS GEA_EMBEDDED_APP_USES_AUDIO=1 GEA_BOARD_HAS_SPEAKER=1)
 else()
     list(APPEND GEA_P4_BOARD_SOURCES "${GEA_EMBEDDED_ROOT}/targets/esp32/services/audio_runtime_stub.cpp")
+    # media.cpp calls the track hooks whether or not an app plays sound; with
+    # no speaker binding to define them, audio_absent.cpp does. Home's keep
+    # list drops any member with an unresolved Gea reference, and media.cpp
+    # took most of the framework down with it.
+    list(APPEND GEA_P4_BOARD_SOURCES "${GEA_EMBEDDED_ROOT}/targets/esp32/audio_absent.cpp")
     list(APPEND GEA_P4_BOARD_DEFINITIONS GEA_EMBEDDED_AUDIO_UNUSED=1)
 endif()
 
@@ -381,6 +386,8 @@ idf_component_register(
         lwip
         esp_http_server
         esp_http_client
+        # host/fetch.cpp calls esp_tls directly (multipart upload over a raw TLS socket).
+        esp-tls
         ${GEA_EMBEDDED_HTTPS_REQUIRES}
         app_update
         # esp32/services/ota.cpp reads the flash through esp_flash.h.

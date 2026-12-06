@@ -302,7 +302,10 @@ function unitModel(dies) {
       const inner = () => typeName(ref(die, AT.type), depth + 1)
       let result
       switch (die.tag) {
-        case TAG.baseType: case TAG.unspecified: result = die.attrs[AT.name] ?? '?'; break
+        // C spells its boolean `_Bool`, C++ `bool`: one type, passed alike, and
+        // a C library's header is read by both sides (a C program's unit, Home's
+        // C++ unit that includes it).
+        case TAG.baseType: case TAG.unspecified: result = die.attrs[AT.name] === '_Bool' ? 'bool' : (die.attrs[AT.name] ?? '?'); break
         case TAG.pointer: result = `${inner()}*`; break
         case TAG.reference: result = `${inner()}&`; break
         case TAG.rvalueReference: result = `${inner()}&&`; break
@@ -337,9 +340,22 @@ function unitModel(dies) {
       nameCache.set(die, result)
       return result
     }
+    // A parameter's top-level const is the callee's business, not the
+    // caller's: `void f(const int)` and `void f(int)` are one function, and
+    // GCC records whichever spelling the unit it compiled saw (a definition's,
+    // a header's declaration).
+    const parameterType = (die) => {
+      let type = ref(die, AT.type)
+      for (let depth = 0; type && depth < 64; depth++) {
+        if (type.tag === TAG.const) return typeName(ref(type, AT.type))
+        if (!(resolveTypedefs && type.tag === TAG.typedef)) break
+        type = ref(type, AT.type)
+      }
+      return typeName(ref(die, AT.type))
+    }
     const parameters = (die) => die.children
       .filter((c) => (c.tag === TAG.formalParameter && !c.attrs[AT.artificial]) || c.tag === TAG.unspecifiedParameters)
-      .map((c) => (c.tag === TAG.unspecifiedParameters ? '...' : typeName(ref(c, AT.type))))
+      .map((c) => (c.tag === TAG.unspecifiedParameters ? '...' : parameterType(c)))
       .join(',')
     return { typeName, parameters }
   }
@@ -357,7 +373,7 @@ function unitModel(dies) {
           const offset = typeof loc === 'number' ? loc : exprConstant(loc) ?? 0
           const bits = child.attrs[AT.bitSize] !== undefined
             ? `:${child.attrs[AT.dataBitOffset] ?? child.attrs[AT.bitOffset]}/${child.attrs[AT.bitSize]}` : ''
-          parts.push(`m ${child.attrs[AT.name] ?? ''}@${offset}${bits} ${typeName(ref(child, AT.type), depth + 1)}`)
+          parts.push(`m ${memberName(child.attrs[AT.name])}@${offset}${bits} ${typeName(ref(child, AT.type), depth + 1)}`)
         } else if (child.tag === TAG.inheritance) {
           const loc = child.attrs[AT.dataMemberLocation]
           const offset = typeof loc === 'number' ? loc : exprConstant(loc)
@@ -390,6 +406,15 @@ function unitModel(dies) {
   }
 
   return { ref, named, qualified, typeName, parameters, signatureTypeName: signatureNames.typeName, signatureParameters: signatureNames.parameters, describe, scopeOf }
+}
+
+// Mbed TLS names its struct members through MBEDTLS_PRIVATE(x), which is
+// `private_x` unless a unit defines MBEDTLS_ALLOW_PRIVATE_ACCESS (its own
+// library sources do; a program including its headers does not). One member
+// either way: same offset, same type.
+function memberName(name) {
+  if (name === undefined) return ''
+  return String(name).startsWith('private_') ? String(name).slice(8) : name
 }
 
 function digest(text) {

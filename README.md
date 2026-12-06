@@ -87,6 +87,7 @@ where that definition names the display.
 | `esp32-p4-waveshare-touch-lcd-3.5` | ESP32-P4 | `esp32-p4-waveshare-touch-lcd-3.5` |  |  |
 | `esp32-p4` | ESP32-P4 | `esp32-p4` |  | composable base |
 | `esp32-p4-elecrow-crowpanel-advanced-5.0` | ESP32-P4 | `esp32-p4` | rgb_panel RGB 800×480 |  |
+| `esp32-p4-waveshare-knob-touch-amoled-1.75` | ESP32-P4 | `esp32-p4` | co5300 MIPI-DSI 466×466 |  |
 | `rp2350-waveshare-touch-amoled-2.41` | RP2350 | `rp2350-waveshare-touch-amoled-2.41` |  | [README](targets/rp2350/waveshare/touch-amoled-2.41/README.md) |
 | `rp2350-tufty-2350` | RP2350 | `rp2350-tufty-2350` |  | [README](targets/rp2350/pimoroni/tufty-2350/README.md) |
 | `esp32-s3-m5stack-papers3` | ESP32-S3 | `esp32-s3-m5stack-papers3` |  | [README](targets/esp32-s3/m5stack/papers3/README.md) |
@@ -95,6 +96,8 @@ where that definition names the display.
 | `esp32-s3-touch-lcd-3.5b` | ESP32-S3 | `esp32-s3-touch-lcd-3.5b` |  |  |
 | `esp32-s3-touch-lcd-3.49` | ESP32-S3 | `esp32-s3-touch-lcd-3.49` |  |  |
 | `esp32-s31-espressif-mosaico` | ESP32-S31 | `esp32-s31-espressif-mosaico` |  | [README](targets/esp32-s31/espressif/mosaico/README.md) |
+| `esp32-s31` | ESP32-S31 | `esp32-s31` |  | composable base |
+| `esp32-s31-waveshare-touch-lcd-4.3c` | ESP32-S31 | `esp32-s31` | rgb_panel RGB 800×480 |  |
 | `esp32-s3-m5stack-stopwatch` | ESP32-S3 | `esp32-s3-m5stack-stopwatch` |  | [README](targets/esp32-s3/m5stack/stopwatch/README.md) |
 | `esp32-s3-touch-lcd-1.54` | ESP32-S3 | `esp32-s3-touch-lcd-1.54` |  | [README](targets/esp32-s3/waveshare/touch-lcd-1.54/README.md) |
 | `esp32-s3-touch-amoled-2.06-sh8601` | ESP32-S3 | `esp32-s3-touch-amoled-2.06` | sh8601 QSPI 410×502 | [panel variant](#amoled-206-panel-variant) |
@@ -120,8 +123,8 @@ pins. `gea chips list`, `gea chips info`, `gea chips add`, and
 `@geastack/chips/catalog.json`. During CMake configuration this package checks
 the definition against that same catalog, generates `board.h`, rejects GPIO
 collisions, and includes only the selected portable sources and ESP-IDF
-bindings. The composable platform bases are `esp32-s3` and `esp32-p4`
-(`"composable": true` in `targets.json`). `gea chips list` shows each chip and
+bindings. The composable platform bases are `esp32-s3`, `esp32-p4` and
+`esp32-s31` (`"composable": true` in `targets.json`). `gea chips list` shows each chip and
 whether it has an ESP-IDF binding (`esp32-idf`) or none yet (`unbound`); a
 controller without a binding fails before compilation.
 

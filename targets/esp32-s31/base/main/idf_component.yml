@@ -1,0 +1,8 @@
+# Registry versions are pinned. The build solves into its build directory
+# (esp32/app_project.cmake), so a range would let a re-solve for another app's
+# capabilities move them. Optional SDKs (WebRTC, Opus, ...) are selected from
+# gea-dependencies.json by the CLI capability analyzer.
+dependencies:
+  idf:
+    # ESP32-S31 exists only in ESP-IDF master (6.2-dev), as a preview target.
+    version: '>=6.2.0-dev'

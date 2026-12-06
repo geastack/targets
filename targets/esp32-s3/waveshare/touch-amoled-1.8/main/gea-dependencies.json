@@ -22,5 +22,13 @@
     "dependency": {
       "version": "==2.6.2"
     }
+  },
+  "espressif/esp_websocket_client": {
+    "when": [
+      "websocket"
+    ],
+    "dependency": {
+      "version": "==1.7.0"
+    }
   }
 }
