@@ -1,5 +1,10 @@
 #include "gea_embedded_app_config.h"
 
+#include "board.h"
+#if GEA_BOARD_HAS_KNOB
+#include "chip_bindings/input/detent_knob.h"
+#endif
+
 #ifndef GEA_EMBEDDED_BLE_DISABLED
 #include "connectivity/ble_hid.h"
 #endif
@@ -161,6 +166,9 @@ extern "C" void app_main(void)
 #endif
 	gea::platform::esp32::services::startDeviceControlTask();
 	gea::platform::esp32::apps::startLauncherButtonTask();
+#if GEA_BOARD_HAS_KNOB
+	gea::platform::esp32::input::startDetentKnobTask();
+#endif
 #if GEA_EMBEDDED_HEAP_DIAGNOSTICS_LOG
 	logHeapProbe("app_main:before_runtime");
 #endif

@@ -46,6 +46,25 @@ extern int counter;
 #endif
 void draw(Holder &holder, const Shape *shape);
 
+// Spellings of one ABI that the compatible variant switches between: a by-value
+// parameter's top-level const (the callee's business), and a member named
+// through Mbed TLS's MBEDTLS_PRIVATE (`private_x` unless a unit allows private
+// access).
+#if VARIANT == 1
+void tick(const int step, const char *const label);
+struct Cipher {
+	int private_alg;
+	unsigned char private_iv[16];
+};
+#else
+void tick(int step, const char *label);
+struct Cipher {
+	int alg;
+	unsigned char iv[16];
+};
+#endif
+int cipherAlg(const Cipher &cipher);
+
 #if VARIANT == 1
 // Compatible: new functions and types, a changed inline body, comments.
 struct Extra {
@@ -70,6 +89,13 @@ int make(int x) { return x; }
 int counter = 0;
 #endif
 void draw(Holder &holder, const Shape *shape) { holder.shape = const_cast<Shape *>(shape); }
+#if VARIANT == 1
+void tick(const int step, const char *const label) { counter += step + label[0]; }
+int cipherAlg(const Cipher &cipher) { return cipher.private_alg + cipher.private_iv[0]; }
+#else
+void tick(int step, const char *label) { counter += step + label[0]; }
+int cipherAlg(const Cipher &cipher) { return cipher.alg + cipher.iv[0]; }
+#endif
 #if VARIANT == 1
 void extra(Extra *e) { e->value = 1; }
 #endif
