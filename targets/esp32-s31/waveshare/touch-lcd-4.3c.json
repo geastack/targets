@@ -32,7 +32,7 @@
       "vsyncBackPorch": 8,
       "vsyncFrontPorch": 8,
       "pclkActiveNeg": true,
-      "scanFramebuffers": 2,
+      "scanFramebuffers": 3,
       "backlightActiveLow": true,
       "pins": {
         "de": 43,
@@ -57,7 +57,7 @@
         "data14": 35,
         "data15": 36
       },
-      "_timing": "Waveshare's board definition: 26 MHz PCLK sampled on the falling edge, 4/8/8 porches, two PSRAM framebuffers scanned directly (no bounce buffer). The backlight is LEDC PWM on GPIO47 with the output inverted."
+      "_timing": "Waveshare's board definition: 26 MHz PCLK sampled on the falling edge, 4/8/8 porches, PSRAM framebuffers scanned directly (no bounce buffer). Three, where Waveshare swaps two: a frame a little over one 63 Hz refresh waits a second refresh for the old front with two (Neon Drift, 17 ms, ran at 30 fps); a third lets it start at once. The backlight is LEDC PWM on GPIO47 with the output inverted."
     },
     "touch": {
       "driver": "gt911",
