@@ -33,6 +33,7 @@ function changed(a, b, kind) {
 for (const arch of ['riscv32', 'xtensa']) {
   const base = abiFacts(fixture(arch, 0), { keepText: true })
   const compatible = abiFacts(fixture(arch, 1))
+  const compatibleTexts = abiFacts(fixture(arch, 1), { keepText: true })
   const layoutBreak = abiFacts(fixture(arch, 2))
   const signatureBreak = abiFacts(fixture(arch, 3))
 
@@ -51,6 +52,14 @@ for (const arch of ['riscv32', 'xtensa']) {
   assert.equal(base.texts.get('_ZN3gea4makeEi'), 'fn(int)->int', `${arch}: make's signature`)
   assert.equal(base.texts.get('_ZN3gea7counterE'), 'var int', `${arch}: counter's type`)
   assert.equal(base.texts.get('_ZN3gea4drawERNS_6HolderEPKNS_5ShapeE'), 'fn(gea::Holder&,const gea::Shape*)->void', `${arch}: draw's signature`)
+
+  // Spellings of one ABI: a parameter's top-level const and an Mbed TLS
+  // MBEDTLS_PRIVATE member name are not part of it (the compatible variant
+  // switches both, so the comparison below must not see them).
+  assert.equal(base.texts.get('_ZN3gea4tickEiPKc'), 'fn(int,const char*)->void', `${arch}: tick's signature`)
+  assert.equal(compatibleTexts.texts.get('_ZN3gea4tickEiPKc'), 'fn(int,const char*)->void', `${arch}: tick's top-level consts are dropped`)
+  assert.equal(compatibleTexts.texts.get('gea::Cipher'), base.texts.get('gea::Cipher'), `${arch}: private_ member names read as the plain ones`)
+  assert.match(base.texts.get('gea::Cipher'), /^struct size=20;m alg@0 int;m iv@4 unsigned char\[16\]$/, `${arch}: Cipher`)
 
   // A compatible Home: nothing a program used changed; it only gained.
   assert.deepEqual(changed(base, compatible, 'layouts'), [], `${arch}: compatible layouts`)
