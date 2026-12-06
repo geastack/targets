@@ -1511,38 +1511,7 @@ __attribute__((noinline)) void ensureBackReady(const DisplayFlushRect *skip, int
 	xSemaphoreGive(g_readyMutex);
 }
 
-bool g_vsyncWanted = true;
 int publishSwap();
-// Switch between swapped buffers and direct draw (see Display::setVSync) when
-// nothing is in flight; a ring-scroll region or a scroll copy defers it to the
-// next call.
-void applyVSync()
-{
-	if (!g_framebuffer || g_scanFbCount < 2 || g_vsyncWanted == g_swapFbs) return;
-	if (g_regionH > 0 || g_scrollCopyInFlight) return;
-	xSemaphoreTake(g_readyMutex, portMAX_DELAY);
-	if (!g_vsyncWanted) {
-		// The last frame drawn becomes the front, then is drawn into in place
-		// once the panel scans it.
-		publishSwap();
-		waitBackBufferFree();
-		g_drawIndex = g_frontIndex;
-		g_swapFbs = false;
-		g_ringScroll = false;
-	} else {
-		g_drawIndex = (g_frontIndex + 1) % g_scanFbCount;
-		g_stale[g_drawIndex].count = 0;
-		staleAdd(g_stale[g_drawIndex], 0, 0, kWidth - 1, kHeight - 1);
-		g_swapFbs = true;
-		g_ringScroll = GEA_EMBEDDED_DISPLAY_RGB_BOUNCE;
-	}
-	g_drawFramebuffer = g_scanFb[g_drawIndex];
-	g_backReady = !g_swapFbs;
-	g_canvas.bindPixels(g_drawFramebuffer, kWidth, kHeight);
-	g_workerCanvas.bindPixels(g_drawFramebuffer, kWidth, kHeight);
-	applyCanvasMap();
-	xSemaphoreGive(g_readyMutex);
-}
 
 // Swap in everything drawn since the last swap. No pixels move here.
 int publishSwap()
@@ -2198,7 +2167,6 @@ esp_err_t initRgbPanel()
 #else
 	         0);
 #endif
-	applyVSync();  // the app may have asked before the panel was up
 	return ESP_OK;
 }
 
@@ -2556,13 +2524,17 @@ bool submitRenderWorkerJob(void (*fn)(void *, int, int), void *ctx, int y0, int 
 		                                                   workerCore,
 		                                                   MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 #else
-		BaseType_t created = xTaskCreatePinnedToCore(renderRowWorkerTask,
+		// Main SRAM, not just "internal": the S31 and P4 heaps also hand out
+		// their slow low-power RAM as internal, and once main SRAM is taken (the
+		// S31 4.3C inside Home, radio up) a stack there runs every band slower.
+		BaseType_t created = xTaskCreatePinnedToCoreWithCaps(renderRowWorkerTask,
 		                                                   "gea_rowwrk",
 		                                                   kRenderRowWorkerStackBytes,
 		                                                   nullptr,
 		                                                   priority,
 		                                                   &g_renderRowWorker.task,
-		                                                   workerCore);
+		                                                   workerCore,
+		                                                   MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
 #endif
 #if !GEA_EMBEDDED_RENDER_WORKER_STACK_EXTERNAL
 		if (created != pdPASS || !g_renderRowWorker.task) {
@@ -2757,13 +2729,13 @@ extern "C" int gea_replay_stage_rows()
 // pixels with no guard. They stage through the strip even where the per-region
 // direct replay above does not (that one is cheap per strip and was measured
 // tear-free; these are rare, so the per-strip list walk costs little).
+// A panel that scans PSRAM directly stages them too: a 3D underlay (gea3d) is
+// one of them every frame, and staged it rasters in SRAM while the other core
+// copies the previous strip out. Unstaged, Neon Drift on the S31 4.3C rastered
+// straight into PSRAM on one core: 34 ms a frame, against ~16 staged.
 extern "C" int gea_bulk_replay_stage_rows()
 {
-#if GEA_EMBEDDED_DISPLAY_RGB_BOUNCE
 	return g_stripBuffer ? g_stripRows : 0;
-#else
-	return gea_replay_stage_rows();
-#endif
 }
 
 namespace {
@@ -3988,23 +3960,11 @@ void Display::setBrightness(int brightnessPercent)
 	applyBacklight();
 }
 
-// VSync off (Display.setVSync(false)): draw straight into the buffer the panel
-// scans, as the single-buffer fallback does. No swap, so no waiting for the
-// panel to release the back buffer and no patching it from the front -- on 64
-// bouncing balls those cost ~9 ms and a PSRAM copy of every changed pixel a
-// frame. The app accepts that a moving object may show split across a scan.
-// GEA_EMBEDDED_RGB_KEEP_VSYNC=1 (a per-board app define) keeps the swapped
-// buffers when the app asks for VSync off: an app that redraws the whole
-// screen every frame flickers in direct draw, since the panel scans the
-// background before the layers drawn over it.
-#ifndef GEA_EMBEDDED_RGB_KEEP_VSYNC
-#define GEA_EMBEDDED_RGB_KEEP_VSYNC 0
-#endif
-void Display::setVSync(bool on)
-{
-	g_vsyncWanted = on || GEA_EMBEDDED_RGB_KEEP_VSYNC;
-	applyVSync();
-}
+// The panel always draws into a buffer it is not scanning and swaps at the
+// frame end; VSync off does not change that. Drawing into the scanned buffer
+// shows every frame half drawn (the background before the text over it) and
+// flickers on any app that redraws, so it is not a mode this panel offers.
+void Display::setVSync(bool) {}
 void Display::invalidate() {}
 bool Display::vsyncEnabled() { return g_swapFbs; }
 void Display::vsyncWaitForFrame() {}

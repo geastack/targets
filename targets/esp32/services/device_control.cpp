@@ -2989,15 +2989,19 @@ void handleCommand(char *line, CommandSource source)
 		const unsigned intTotal = static_cast<unsigned>(heap_caps_get_total_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 		const unsigned intLargest = static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 		const unsigned intMinFree = static_cast<unsigned>(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+		// Internal minus the slow low-power RAM some chips (S31, P4) hand out
+		// as internal too: what a hot buffer or a task stack wants.
+		const unsigned fastFree = static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT));
+		const unsigned fastLargest = static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT));
 		const unsigned psramFree = static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
 		const unsigned psramTotal = static_cast<unsigned>(heap_caps_get_total_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
 		const unsigned psramLargest = static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
 		const unsigned psramMinFree = static_cast<unsigned>(heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
 		const char *appId = runningAppId();
 		std::printf(
-		    "GEADEV:MEM app=%s internal_used=%u internal_free=%u internal_total=%u internal_largest=%u internal_min_free=%u psram_used=%u psram_free=%u psram_total=%u psram_largest=%u flush_rows=%d flush_depth=%d flush_bytes=%d psram_min_free=%u uptime_ms=%lu\n",
+		    "GEADEV:MEM app=%s internal_used=%u internal_free=%u internal_total=%u internal_largest=%u internal_min_free=%u internal_fast_free=%u internal_fast_largest=%u psram_used=%u psram_free=%u psram_total=%u psram_largest=%u flush_rows=%d flush_depth=%d flush_bytes=%d psram_min_free=%u uptime_ms=%lu\n",
 		    appId ? appId : "",
-		    intTotal - intFree, intFree, intTotal, intLargest, intMinFree,
+		    intTotal - intFree, intFree, intTotal, intLargest, intMinFree, fastFree, fastLargest,
 		    psramTotal - psramFree, psramFree, psramTotal, psramLargest,
 		    gea::platform::display::Display::flushChunkRows(),
 		    gea::platform::display::Display::flushQueueDepth(),
