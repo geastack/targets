@@ -860,11 +860,10 @@ private:
             if (!speakerOpen_) releaseAudioLocked();
           }
         }
-#if GEA_AUDIO_ECHO_CANCELLATION
+        // Both capture tasks are created WithCaps (attachTrack): a plain
+        // vTaskDelete would leave the 8 KB stack and the TCB allocated, once
+        // per microphone session.
         vTaskDeleteWithCaps(nullptr);
-#else
-        vTaskDelete(nullptr);
-#endif
         return;
       }
 
