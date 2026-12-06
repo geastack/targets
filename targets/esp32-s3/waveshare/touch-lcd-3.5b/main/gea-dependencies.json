@@ -1,7 +1,7 @@
 {
   "espressif/esp_websocket_client": {
     "when": [
-      "network"
+      "websocket"
     ],
     "dependency": {
       "version": "^1.4"

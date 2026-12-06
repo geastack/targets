@@ -10,7 +10,6 @@ dependencies:
   espressif/esp_codec_dev: '==1.5.10'
   esp_lcd_ili9881c: '*'
   esp_lcd_touch_gt911: '^1'
-  espressif/esp_websocket_client: '==1.7.0'
   espressif/esp_peer: '==1.4.1'
   # ESP32-P4 has no native WiFi MAC: WiFi runs on the onboard ESP32-C6
   # co-processor over SDIO via esp_hosted, with esp_wifi_remote providing the

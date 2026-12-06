@@ -340,6 +340,8 @@ idf_component_register(
         esp_hosted
         esp_http_server
         esp_http_client
+        # host/fetch.cpp calls esp_tls directly (multipart upload over a raw TLS socket).
+        esp-tls
         ${GEA_EMBEDDED_HTTPS_REQUIRES}
         app_update
         # esp32/services/ota.cpp reads the flash through esp_flash.h.

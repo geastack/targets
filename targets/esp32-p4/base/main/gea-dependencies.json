@@ -1,0 +1,18 @@
+{
+  "espressif/esp_websocket_client": {
+    "when": [
+      "websocket"
+    ],
+    "dependency": {
+      "version": "==1.7.0"
+    }
+  },
+  "waveshare/esp_lcd_touch_cst9217": {
+    "when": [
+      "chip:cst9217"
+    ],
+    "dependency": {
+      "version": "==1.0.4"
+    }
+  }
+}

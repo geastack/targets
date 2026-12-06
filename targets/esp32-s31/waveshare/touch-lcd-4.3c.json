@@ -1,0 +1,88 @@
+{
+  "id": "esp32-s31-waveshare-touch-lcd-4.3c",
+  "extends": "esp32-s31",
+  "adapter": "esp32-idf",
+  "mcu": "esp32s31",
+  "flashSize": "16MB",
+  "flashMode": "qio",
+  "flashFreq": 80,
+  "usbBridge": "ch343",
+  "console": {
+    "transport": "uart",
+    "uart": 0,
+    "baud": 115200
+  },
+  "buses": {
+    "i2c": {
+      "sda": 0,
+      "scl": 1
+    }
+  },
+  "chips": {
+    "display": {
+      "driver": "rgb_panel",
+      "interface": "rgb",
+      "width": 800,
+      "height": 480,
+      "pclkHz": 26000000,
+      "hsyncPulseWidth": 4,
+      "hsyncBackPorch": 8,
+      "hsyncFrontPorch": 8,
+      "vsyncPulseWidth": 4,
+      "vsyncBackPorch": 8,
+      "vsyncFrontPorch": 8,
+      "pclkActiveNeg": true,
+      "scanFramebuffers": 2,
+      "backlightActiveLow": true,
+      "pins": {
+        "de": 43,
+        "hsync": 44,
+        "vsync": 45,
+        "pclk": 40,
+        "backlight": 47,
+        "data0": 8,
+        "data1": 9,
+        "data2": 10,
+        "data3": 11,
+        "data4": 12,
+        "data5": 13,
+        "data6": 14,
+        "data7": 15,
+        "data8": 16,
+        "data9": 17,
+        "data10": 18,
+        "data11": 19,
+        "data12": 33,
+        "data13": 34,
+        "data14": 35,
+        "data15": 36
+      },
+      "_timing": "Waveshare's board definition: 26 MHz PCLK sampled on the falling edge, 4/8/8 porches, two PSRAM framebuffers scanned directly (no bounce buffer). The backlight is LEDC PWM on GPIO47 with the output inverted."
+    },
+    "touch": {
+      "driver": "gt911",
+      "interface": "i2c",
+      "pins": {
+        "reset": 46,
+        "interrupt": 2
+      }
+    },
+    "imu": {
+      "driver": "qmi8658",
+      "interface": "i2c"
+    }
+  },
+  "storage": {
+    "microSD": {
+      "interface": "sdmmc-1bit",
+      "pins": {
+        "clk": 24,
+        "cmd": 25,
+        "data0": 20,
+        "power": 56,
+        "powerActiveLevel": 0
+      }
+    }
+  },
+  "_comment": "Waveshare ESP32-S31-Touch-LCD-4.3C (ESP32-S31-WROOM-3-N16R16: 16 MB QIO flash, 16 MB octal PSRAM at 250 MHz). Pins and timings from Waveshare's waveshare_boards definition (boards/esp32_s31_touch_lcd_4_3c) and the factory firmware's boot log. The console is UART0 through the onboard CH343 bridge. Not wired up yet: the ES8389 codec (I2C 0x20, I2S BCLK 37 / WS 38 / DOUT 39 / DIN 42, amplifier enable GPIO57), the BQ27220 gauge, the PCF85063 RTC, RS485 and CAN-FD."
+}

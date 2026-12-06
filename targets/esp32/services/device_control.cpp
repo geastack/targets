@@ -90,6 +90,7 @@ extern "C" bool gea_frame_capture_boundary_ready() __attribute__((weak));
 #include "freertos/FreeRTOS.h"
 #include "freertos/idf_additions.h"
 #include "freertos/semphr.h"
+#include "freertos/stream_buffer.h"
 #include "freertos/task.h"
 
 #include <dirent.h>
@@ -793,6 +794,27 @@ void handleSetTime(char *&cursor)
 	} else {
 		std::printf("GEADEV:ERR SETTIME settimeofday-failed\n");
 	}
+}
+
+// GEADEV VIBRATE <ms> [strength]: runs the board's vibration motor through the
+// same Power::vibrate the Haptics API uses, so the motor can be tested over USB.
+void handleVibrate(char *&cursor)
+{
+	using gea::platform::power::Power;
+	int durationMs = 0;
+	int strength = 100;
+	char *duration = nextToken(cursor);
+	char *level = nextToken(cursor);
+	if (!duration || !parseInt(duration, &durationMs) || (level && level[0] != '\0' && !parseInt(level, &strength))) {
+		std::printf("GEADEV:ERR VIBRATE usage=GEADEV_VIBRATE_ms_[strength]\n");
+		return;
+	}
+	if (!Power::canVibrate()) {
+		std::printf("GEADEV:ERR VIBRATE unsupported\n");
+		return;
+	}
+	const bool ok = Power::vibrate(durationMs, strength);
+	std::printf("GEADEV:%s VIBRATE ms=%d strength=%d\n", ok ? "OK" : "ERR", durationMs, strength);
 }
 
 // Get or set the display backlight brightness (0-100%) from the host. No arg
@@ -3140,6 +3162,8 @@ void handleCommand(char *line, CommandSource source)
 		handleSwipe(cursor);
 	} else if (tokenEquals(command, "BRIGHTNESS")) {
 		handleBrightness(cursor);
+	} else if (tokenEquals(command, "VIBRATE")) {
+		handleVibrate(cursor);
 	} else if (tokenEquals(command, "HBM")) {
 		handleHbm(cursor);
 	} else if (tokenEquals(command, "VSYNC")) {
@@ -3435,6 +3459,102 @@ void startConsoleWatchdog()
 constexpr std::size_t kUsbRxRingBytes = 16 * 1024;
 #endif
 
+#if GEA_DEVICE_CONTROL_UART_CONSOLE
+// stdout and stderr on a UART console, without stalling the writer.
+//
+// IDF's UART VFS hands the driver one character per uart_write_bytes call, and
+// the driver's TX ring stores each as two items, an event header and the byte:
+// about 32 ring bytes per character. Its 8 KB ring then holds ~256 characters
+// and the writer busy-spins on the rest at line rate. One 1.3 KB perf line held
+// the frame task (priority 23) for 112 ms, a 10-frame freeze every 5 s on the
+// Waveshare P4 knob and S31 4.3C. Here each line is collected under the FILE's
+// own lock, passed whole to a byte stream buffer, and a low-priority task moves
+// it to the driver in large chunks. A writer only waits when the stream buffer
+// is full. stdin keeps IDF's console FILE.
+namespace console_out {
+
+constexpr std::size_t kStreamBytes = 16 * 1024;
+constexpr std::size_t kLineBytes = 256;
+constexpr std::size_t kChunkBytes = 512;
+
+StreamBufferHandle_t gStream = nullptr;
+uart_port_t gPort = UART_NUM_0;
+char gLine[kLineBytes];
+std::size_t gLineLength = 0;
+
+// Called with the FILE locked, so one writer at a time: the stream buffer's
+// single-writer rule holds.
+void flushLine()
+{
+	const char *data = gLine;
+	std::size_t left = gLineLength;
+	while (left > 0) {
+		const std::size_t sent = xStreamBufferSend(gStream, data, left, portMAX_DELAY);
+		data += sent;
+		left -= sent;
+	}
+	gLineLength = 0;
+}
+
+int put(char c, FILE *)
+{
+	if (gLineLength + 2 > kLineBytes) flushLine();
+	if (c == '\n') {
+#if CONFIG_LIBC_STDOUT_LINE_ENDING_CRLF
+		gLine[gLineLength++] = '\r';
+		gLine[gLineLength++] = '\n';
+#elif CONFIG_LIBC_STDOUT_LINE_ENDING_CR
+		gLine[gLineLength++] = '\r';
+#else
+		gLine[gLineLength++] = '\n';
+#endif
+		flushLine();
+	} else {
+		gLine[gLineLength++] = c;
+	}
+	return static_cast<unsigned char>(c);
+}
+
+int flush(FILE *)
+{
+	flushLine();
+	return 0;
+}
+
+FILE gFile = FDEV_SETUP_STREAM(put, nullptr, flush, _FDEV_SETUP_WRITE);
+
+void drain(void *)
+{
+	char chunk[kChunkBytes];
+	while (true) {
+		const std::size_t n = xStreamBufferReceive(gStream, chunk, sizeof(chunk), portMAX_DELAY);
+		if (n > 0) uart_write_bytes(gPort, chunk, n);
+	}
+}
+
+// Needs the UART driver installed on `port`.
+bool install(uart_port_t port)
+{
+	if (gStream) return true;
+	gPort = port;
+	gStream = xStreamBufferCreateWithCaps(kStreamBytes, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+	if (!gStream) gStream = xStreamBufferCreateWithCaps(kStreamBytes, 1, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+	if (!gStream) return false;
+	if (xTaskCreate(drain, "gea_conout", 3072, nullptr, 5, nullptr) != pdPASS) {
+		vStreamBufferDeleteWithCaps(gStream);
+		gStream = nullptr;
+		return false;
+	}
+	std::fputs("", &gFile);  // initializes the FILE's lock before it is shared
+	std::fflush(stdout);
+	stdout = &gFile;
+	stderr = &gFile;
+	return true;
+}
+
+}  // namespace console_out
+#endif
+
 #if GEA_DEVICE_CONTROL_STDIO_TASK
 class DeviceControlTask {
 public:
@@ -3480,6 +3600,11 @@ public:
 #endif
 		std::setvbuf(stdin, nullptr, _IONBF, 0);
 		std::setvbuf(stdout, nullptr, _IONBF, 0);
+#if GEA_DEVICE_CONTROL_UART_CONSOLE && !CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+		if (uartDriver && !console_out::install(consoleUart)) {
+			ESP_LOGE(kTag, "Console output queue unavailable; long log lines stall their writer");
+		}
+#endif
 		ESP_LOGI(kTag, "Device control ready: send 'GEADEV PING', 'GEADEV TAP x y', 'GEADEV BACK', or 'GEADEV SCREENSHOT'");
 
 #if !CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
