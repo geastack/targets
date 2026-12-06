@@ -355,6 +355,8 @@ idf_component_register(
         esp_wifi
         esp_http_server
         esp_http_client
+        # host/fetch.cpp calls esp_tls directly (multipart upload over a raw TLS socket).
+        esp-tls
         ${GEA_EMBEDDED_HTTPS_REQUIRES}
         app_update
         esp_app_format

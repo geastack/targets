@@ -8,6 +8,7 @@
 // CH422G); a panel reset line, when the board has one, is likewise an expander
 // pin. The raster/present pipeline below is shared with the Elecrow rotary's
 // ST7701 target, which is where it was measured and tuned.
+#include "gea_perf_config.h"
 #include "esp_cpu.h"
 #include "display.h"
 
@@ -58,6 +59,18 @@
 #ifndef GEA_EMBEDDED_DISPLAY_RGB_SWAP_FBS
 #define GEA_EMBEDDED_DISPLAY_RGB_SWAP_FBS 1
 #endif
+
+// A MIPI-DSI panel in video mode (the P4's DSI controller, `chips.display`
+// interface `mipi-dsi`): the DPI bridge scans driver-owned PSRAM framebuffers
+// exactly as the direct-scanout RGB path does, so everything below the panel
+// creation is shared. The panel controller is set up with DCS commands over the
+// DSI command channel (board::dsiInitCommands), its brightness with DCS 0x51.
+#ifndef GEA_EMBEDDED_DISPLAY_DSI
+#define GEA_EMBEDDED_DISPLAY_DSI 0
+#endif
+#if GEA_EMBEDDED_DISPLAY_DSI && GEA_EMBEDDED_DISPLAY_RGB_BOUNCE
+#error "A MIPI-DSI panel scans its framebuffers directly: build it with GEA_EMBEDDED_DISPLAY_RGB_BOUNCE=0"
+#endif
 // Scanout buffers in swap mode (2 or 3). With three, the renderer draws into a
 // buffer the panel released one frame earlier, so a publish never waits for the
 // second vsync after the previous one: the frame rate follows the frame work
@@ -74,6 +87,11 @@
 #include "esp_ipc.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_panel_rgb.h"
+#if GEA_EMBEDDED_DISPLAY_DSI
+#include "esp_lcd_mipi_dsi.h"
+#include "esp_lcd_panel_io.h"
+#include "esp_ldo_regulator.h"
+#endif
 #include "esp_log.h"
 #include "esp_rom_sys.h"
 #include "esp_timer.h"
@@ -97,6 +115,29 @@
 #include "esp_async_memcpy.h"
 #else
 #define GEA_RGB_DMA_SCROLL 0
+#endif
+// esp_lcd_rgb_panel_restart() realigns the scanout DMA at a VSYNC. ESP-IDF 6.2
+// implements it only on the S3 (its separate restart link); elsewhere it returns
+// ESP_ERR_NOT_SUPPORTED after logging, and a log from the VSYNC ISR aborts
+// (newlib lock created in an interrupt) -- the ESP32-S31 boot-looped on the
+// first lagging frame. 6.0 implements it on every target.
+#include "esp_idf_version.h"
+// A DSI panel has no such restart: its DMA relinks itself at every frame end.
+#if GEA_EMBEDDED_DISPLAY_DSI
+#define GEA_RGB_PANEL_RESTART 0
+#elif CONFIG_IDF_TARGET_ESP32S3 || ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(6, 2, 0)
+#define GEA_RGB_PANEL_RESTART 1
+#else
+#define GEA_RGB_PANEL_RESTART 0
+#endif
+// Direct scanout on ESP-IDF 6.2's AXI-GDMA targets with TX link switch (the
+// ESP32-S31): the driver raises on_frame_buf_complete from the link-switch
+// event, once per relink, not at every frame end (esp_lcd_panel_rgb.c,
+// RGB_LCD_USE_GDMA_LINK_SWITCH_EVENT).
+#if !GEA_EMBEDDED_DISPLAY_RGB_BOUNCE && CONFIG_IDF_TARGET_ESP32S31 && ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 2, 0)
+#define GEA_RGB_LINK_SWITCH_COMPLETE 1
+#else
+#define GEA_RGB_LINK_SWITCH_COMPLETE 0
 #endif
 // The pipelined strip copy-back by DMA (gea.targets.esp32.display.copyBack:
 // 'dma'): GDMA on the S3's bounce-buffer panels, AXI-GDMA on the P4.
@@ -706,7 +747,7 @@ IRAM_ATTR bool onPanelVsync(esp_lcd_panel_handle_t panel, const esp_lcd_rgb_pane
 #if GEA_EMBEDDED_DISPLAY_RGB_BOUNCE
 		if (lateQ4 <= kVsyncOnTimeQ4) {
 			if (bin != 1) g_vsyncRealigned++;
-			if (esp_lcd_rgb_panel_restart(panel) == ESP_OK) {
+			if (GEA_RGB_PANEL_RESTART && esp_lcd_rgb_panel_restart(panel) == ESP_OK) {
 				g_vsyncRestarts++;
 			}
 		} else {
@@ -739,7 +780,7 @@ IRAM_ATTR bool onPanelVsync(esp_lcd_panel_handle_t panel, const esp_lcd_rgb_pane
 			g_prevTask[0] = t0; g_prevTask[1] = t1;
 		}
 #endif
-		if (lagging && esp_lcd_rgb_panel_restart(panel) == ESP_OK) {
+		if (GEA_RGB_PANEL_RESTART && lagging && esp_lcd_rgb_panel_restart(panel) == ESP_OK) {
 			g_vsyncRestarts++;
 		}
 #endif
@@ -786,12 +827,27 @@ IRAM_ATTR bool wakeSwapWaiter()
 // calls this right after the refill, and its frame count is then not used.
 DRAM_ATTR bool g_bandManaged = false;
 
+
 IRAM_ATTR bool onPanelFrameComplete(esp_lcd_panel_handle_t, const esp_lcd_rgb_panel_event_data_t *, void *)
 {
 	if (g_bandManaged) return false;
 	latchScanBuffer();
 	return wakeSwapWaiter();
 }
+
+#if GEA_EMBEDDED_DISPLAY_DSI
+// The DSI bridge's VSYNC, once per refresh. It is both the frame boundary the
+// swap bookkeeping counts and the frame end that releases the old front: the
+// DPI DMA picks up a relinked buffer when it finishes fetching a frame, which
+// happens in the vertical blanking just before this event (commitSwap allows
+// a second one when the relink came close to it).
+IRAM_ATTR bool onDsiRefreshDone(esp_lcd_panel_handle_t panel, esp_lcd_dpi_panel_event_data_t *, void *)
+{
+	onPanelVsync(panel, nullptr, nullptr);
+	latchScanBuffer();
+	return wakeSwapWaiter();
+}
+#endif
 
 // Fill one bounce buffer from the scanned buffer through its ring mapping:
 // contiguous physical runs, then a cache preload of the next batch's first run
@@ -1072,7 +1128,16 @@ void commitSwap(int back)
 	const std::int64_t frameUs = static_cast<std::int64_t>(kWidth + d.hsyncPulseWidth + d.hsyncBackPorch + d.hsyncFrontPorch) *
 	                             (kHeight + d.vsyncPulseWidth + d.vsyncBackPorch + d.vsyncFrontPorch) * 1000000 / kPixelClockHz;
 	const bool relinkedEarly = g_frameSeq == seqBefore && lastFrameEndUs != 0 && relinkedUs < lastFrameEndUs + frameUs - kRelinkMarginUs;
+#if GEA_RGB_LINK_SWITCH_COMPLETE
+	// The frame-complete callback is the GDMA link-switch event: one per
+	// relink, raised when the panel starts on the new buffer -- exactly when the
+	// old front is free. There is no callback per frame, so waiting for a
+	// second one would hold the back buffer until the next swap's.
+	(void)relinkedEarly;
+	seq = seqBefore + 1;
+#else
 	seq = g_frameSeq + (relinkedEarly ? 1 : 2);
+#endif
 #endif
 	g_freeSeq[g_frontIndex] = seq;
 	std::uint16_t *oldBack = g_scanFb[back];
@@ -1118,9 +1183,10 @@ void noteFrameDiag(int path, std::int64_t totalUs, int px)
 	if (g_swapDiag.windowStartUs == 0) g_swapDiag.windowStartUs = esp_timer_get_time();
 	if (++g_swapDiag.frames >= kSwapDiagFrames) {
 		const std::int64_t now = esp_timer_get_time();
-		const int n = g_swapDiag.frames;
+		[[maybe_unused]] const int n = g_swapDiag.frames;
 		const std::uint32_t vs = g_vsyncSeq, fr = g_frameSeq;
-		const double secs = static_cast<double>(now - g_swapDiag.windowStartUs) / 1e6;
+		[[maybe_unused]] const double secs = static_cast<double>(now - g_swapDiag.windowStartUs) / 1e6;
+#if GEA_EMBEDDED_PERF
 		std::printf("[rgb-swap] panel vsync/s=%.2f wraps/s=%.2f slip=%d | swap=%d frames=%d paths=%d/%d/%d/%d publish=%dus raster=%dus copy=%dus wait=%dus(%d waits, %d timeouts) px=%d patch_px=%d unready=%d late=%d regions=%d rings=%d fallbacks=%d prepares=%d prepare_px=%d frames/s=%.1f\n",
 		            (vs - g_diagVsync0) / secs, (fr - g_diagFrame0) / secs,
 		            static_cast<int>((vs - g_diagVsync0) - (fr - g_diagFrame0)),
@@ -1140,6 +1206,7 @@ void noteFrameDiag(int path, std::int64_t totalUs, int px)
 		            g_swapDiag.regions, g_swapDiag.rings, g_swapDiag.fallbacks,
 		            g_swapDiag.prepares, static_cast<int>(g_swapDiag.preparePx / n),
 		            n * 1000000.0 / static_cast<double>(now - g_swapDiag.windowStartUs));
+#endif
 		g_swapDiag = {};
 		g_swapDiag.windowStartUs = now;
 #if GEA_RGB_FRAME_TRACE
@@ -1541,8 +1608,21 @@ constexpr int kExpanderDisplayResetPin = -1;
 #endif
 constexpr gpio_num_t kBacklightPin = gea::platform::board::display.backlight;
 
+#if GEA_EMBEDDED_DISPLAY_DSI
+esp_lcd_dsi_bus_handle_t g_dsiBus = nullptr;
+esp_lcd_panel_io_handle_t g_dsiIo = nullptr;  // DCS commands to the panel controller
+esp_ldo_channel_handle_t g_dsiPhyLdo = nullptr;
+#endif
+
 esp_err_t updateBacklightDuty()
 {
+#if GEA_EMBEDDED_DISPLAY_DSI
+	// An AMOLED has no backlight: the controller sets its own brightness (DCS
+	// 0x51, sent between frames over the command channel).
+	if (!g_dsiIo) return ESP_OK;
+	const std::uint8_t level = static_cast<std::uint8_t>(g_brightness * 255 / 100);
+	return esp_lcd_panel_io_tx_param(g_dsiIo, 0x51, &level, 1);
+#endif
 	if (!g_backlightPwmInitialized) return ESP_OK;
 	const int brightness = gea::platform::board::display.backlightActiveLow ? 100 - g_brightness : g_brightness;
 	const std::uint32_t duty = (kBacklightLedcMaxDuty * static_cast<std::uint32_t>(brightness)) / 100u;
@@ -1575,6 +1655,9 @@ esp_err_t applyBacklight()
 
 esp_err_t initBacklight()
 {
+#if GEA_EMBEDDED_DISPLAY_DSI
+	return ESP_OK;  // brightness is a panel command (updateBacklightDuty)
+#endif
 	if constexpr (kBacklightPin < 0) {
 #if GEA_BOARD_HAS_EXPANDER
 		if constexpr (kExpanderBacklightPin >= 0) {
@@ -1702,8 +1785,149 @@ void createPanel(PanelCreate &c)
 	}
 }
 
+#if GEA_EMBEDDED_DISPLAY_DSI
+// Panel bring-up as the panel vendor's driver does it: the PHY's LDO, the DSI
+// bus, the DBI command channel, a reset pulse, the DPI panel (which allocates
+// the scanned framebuffers), the controller's DCS init table, then the DPI
+// video stream. Fills g_panel, g_scanFb and g_scanFbCount like the RGB path.
+esp_err_t createDsiPanel()
+{
+	const auto &display = gea::platform::board::display;
+	esp_err_t err = ESP_OK;
+	if (display.phyLdoChannel >= 0 && !g_dsiPhyLdo) {
+		esp_ldo_channel_config_t ldo = {};
+		ldo.chan_id = display.phyLdoChannel;
+		ldo.voltage_mv = display.phyLdoMv;
+		err = esp_ldo_acquire_channel(&ldo, &g_dsiPhyLdo);
+		if (err != ESP_OK) {
+			ESP_LOGE(kTag, "DSI PHY LDO%d enable failed: %s", display.phyLdoChannel, esp_err_to_name(err));
+			return err;
+		}
+	}
+
+	esp_lcd_dsi_bus_config_t bus = {};
+	bus.bus_id = 0;
+	bus.num_data_lanes = static_cast<std::uint8_t>(display.lanes);
+	// 0 lets the driver pick the PLL reference this silicon revision has.
+	bus.phy_clk_src = static_cast<mipi_dsi_phy_pllref_clock_source_t>(0);
+	bus.lane_bit_rate_mbps = static_cast<float>(display.laneBitRateMbps);
+	err = esp_lcd_new_dsi_bus(&bus, &g_dsiBus);
+	if (err != ESP_OK) {
+		ESP_LOGE(kTag, "DSI bus init failed: %s", esp_err_to_name(err));
+		return err;
+	}
+	esp_lcd_dbi_io_config_t io = {};
+	io.virtual_channel = 0;
+	io.lcd_cmd_bits = 8;
+	io.lcd_param_bits = 8;
+	err = esp_lcd_new_panel_io_dbi(g_dsiBus, &io, &g_dsiIo);
+	if (err != ESP_OK) {
+		ESP_LOGE(kTag, "DSI command channel init failed: %s", esp_err_to_name(err));
+		return err;
+	}
+
+	if (display.reset != GPIO_NUM_NC) {
+		gpio_config_t reset = {};
+		reset.pin_bit_mask = 1ULL << display.reset;
+		reset.mode = GPIO_MODE_OUTPUT;
+		gpio_config(&reset);
+		const int idle = display.resetActiveHigh ? 0 : 1;
+		gpio_set_level(display.reset, idle);
+		vTaskDelay(pdMS_TO_TICKS(5));
+		gpio_set_level(display.reset, !idle);
+		vTaskDelay(pdMS_TO_TICKS(10));
+		gpio_set_level(display.reset, idle);
+		vTaskDelay(pdMS_TO_TICKS(120));
+	}
+
+	esp_lcd_dpi_panel_config_t dpi = {};
+	dpi.virtual_channel = 0;
+	dpi.dpi_clk_src = MIPI_DSI_DPI_CLK_SRC_DEFAULT;
+	dpi.dpi_clock_freq_mhz = static_cast<float>(kPixelClockHz) / 1000000.0f;
+	dpi.in_color_format = LCD_COLOR_FMT_RGB565;
+	dpi.out_color_format = LCD_COLOR_FMT_RGB565;
+#ifdef GEA_EMBEDDED_DISPLAY_RGB_SCAN_FBS
+	dpi.num_fbs = GEA_EMBEDDED_DISPLAY_RGB_SWAP_FBS ? GEA_EMBEDDED_DISPLAY_RGB_SCAN_FBS : 1;
+#else
+	dpi.num_fbs = GEA_EMBEDDED_DISPLAY_RGB_SWAP_FBS ? display.scanFramebuffers : 1;
+#endif
+	dpi.video_timing.h_size = kWidth;
+	dpi.video_timing.v_size = kHeight;
+	dpi.video_timing.hsync_pulse_width = display.hsyncPulseWidth;
+	dpi.video_timing.hsync_back_porch = display.hsyncBackPorch;
+	dpi.video_timing.hsync_front_porch = display.hsyncFrontPorch;
+	dpi.video_timing.vsync_pulse_width = display.vsyncPulseWidth;
+	dpi.video_timing.vsync_back_porch = display.vsyncBackPorch;
+	dpi.video_timing.vsync_front_porch = display.vsyncFrontPorch;
+	err = esp_lcd_new_panel_dpi(g_dsiBus, &dpi, &g_panel);
+	while (err != ESP_OK && dpi.num_fbs > 1) {
+		ESP_LOGW(kTag, "no room for %d scanout buffers (%s); trying %d", int(dpi.num_fbs), esp_err_to_name(err), int(dpi.num_fbs) - 1);
+		dpi.num_fbs -= 1;
+		err = esp_lcd_new_panel_dpi(g_dsiBus, &dpi, &g_panel);
+	}
+	if (err != ESP_OK) {
+		ESP_LOGE(kTag, "failed to create DPI panel: %s", esp_err_to_name(err));
+		return err;
+	}
+	g_scanFbCount = dpi.num_fbs > 0 ? static_cast<int>(dpi.num_fbs) : 1;
+	g_swapFbs = g_scanFbCount > 1;
+	g_panelIsrCore = static_cast<int>(xPortGetCoreID());
+	if (g_swapFbs) {
+		g_frameSem = xSemaphoreCreateBinary();
+		g_readyMutex = xSemaphoreCreateMutex();
+		if (!g_frameSem || !g_readyMutex) return ESP_ERR_NO_MEM;
+	}
+
+	std::uint8_t id[3] = {};
+	if (esp_lcd_panel_io_rx_param(g_dsiIo, 0x04, id, sizeof(id)) == ESP_OK) {
+		ESP_LOGI(kTag, "DSI panel ID %02X %02X %02X", id[0], id[1], id[2]);
+	}
+	for (const auto &command : gea::platform::board::dsiInitCommands) {
+		err = esp_lcd_panel_io_tx_param(g_dsiIo, command.command, command.length ? command.data : nullptr, command.length);
+		if (err != ESP_OK) {
+			ESP_LOGE(kTag, "panel command %02Xh failed: %s", command.command, esp_err_to_name(err));
+			return err;
+		}
+		if (command.delayMs) vTaskDelay(pdMS_TO_TICKS(command.delayMs));
+	}
+
+	esp_lcd_dpi_panel_event_callbacks_t callbacks = {};
+	callbacks.on_refresh_done = onDsiRefreshDone;
+	err = esp_lcd_dpi_panel_register_event_callbacks(g_panel, &callbacks, nullptr);
+	if (err != ESP_OK) {
+		ESP_LOGE(kTag, "failed to register DPI refresh callback: %s", esp_err_to_name(err));
+		return err;
+	}
+	err = esp_lcd_panel_init(g_panel);  // starts the video stream
+	if (err != ESP_OK) {
+		ESP_LOGE(kTag, "failed to start DPI panel: %s", esp_err_to_name(err));
+		return err;
+	}
+
+	void *fb0 = nullptr;
+	void *fb1 = nullptr;
+	void *fb2 = nullptr;
+	err = g_scanFbCount >= 3 ? esp_lcd_dpi_panel_get_frame_buffer(g_panel, 3, &fb0, &fb1, &fb2)
+	    : g_scanFbCount == 2 ? esp_lcd_dpi_panel_get_frame_buffer(g_panel, 2, &fb0, &fb1)
+	                         : esp_lcd_dpi_panel_get_frame_buffer(g_panel, 1, &fb0);
+	if (err != ESP_OK) {
+		ESP_LOGE(kTag, "failed to get DPI framebuffers: %s", esp_err_to_name(err));
+		return err;
+	}
+	g_scanFb[0] = static_cast<std::uint16_t *>(fb0);
+	g_scanFb[1] = static_cast<std::uint16_t *>(fb1);
+	g_scanFb[2] = static_cast<std::uint16_t *>(fb2);
+	ESP_LOGI(kTag, "DSI panel %dx%d, %d lane(s) at %d Mbps, %.1f MHz pixel clock, %d framebuffers",
+	         kWidth, kHeight, display.lanes, display.laneBitRateMbps, kPixelClockHz / 1e6, g_scanFbCount);
+	return ESP_OK;
+}
+#endif
+
 esp_err_t initRgbPanel()
 {
+#if GEA_EMBEDDED_DISPLAY_DSI
+	if (const esp_err_t err = createDsiPanel(); err != ESP_OK) return err;
+#else
 	const auto &display = gea::platform::board::display;
 	esp_lcd_rgb_panel_config_t config = {};
 	config.clk_src = LCD_CLK_SRC_PLL160M;
@@ -1848,6 +2072,7 @@ esp_err_t initRgbPanel()
 	g_scanFb[1] = static_cast<std::uint16_t *>(fb1);
 	g_scanFb[2] = static_cast<std::uint16_t *>(fb2);
 #endif
+#endif  // GEA_EMBEDDED_DISPLAY_DSI
 	g_ringScroll = GEA_EMBEDDED_DISPLAY_RGB_BOUNCE && g_swapFbs;
 	g_frontIndex = 0;
 	g_drawIndex = g_scanFbCount > 1 ? 1 : 0;
@@ -1955,7 +2180,11 @@ esp_err_t initRgbPanel()
 	         kWidth,
 	         kHeight,
 	         kPixelClockHz,
+#if GEA_EMBEDDED_DISPLAY_DSI
+	         0,
+#else
 	         int(config.bounce_buffer_size_px / kWidth),
+#endif
 	         g_framebuffer,
 	         g_scanFb[1],
 	         g_swapFbs ? 1 : 0,
@@ -2632,16 +2861,20 @@ bool ensureRowSums(int buffer)
 // core never waits on one multiply's result for the next.
 inline std::uint64_t rowSum(const std::uint16_t *row)
 {
-	static_assert(kWidth % 8 == 0, "rows hash as groups of four words");
+	static_assert(kWidth % 2 == 0, "rows hash as whole words");
 	const std::uint32_t *w = reinterpret_cast<const std::uint32_t *>(row);
 	constexpr std::uint32_t kPrime = 0x01000193u;
+	constexpr int kWords = kWidth / 2;
+	constexpr int kGroupWords = kWords - kWords % 4;
 	std::uint32_t a = 0x9E3779B9u, b = 0x85EBCA6Bu, c = 0xC2B2AE35u, d = 0x27D4EB2Fu;
-	for (int i = 0; i < kWidth / 2; i += 4) {
+	for (int i = 0; i < kGroupWords; i += 4) {
 		a = (a + w[i]) * kPrime;
 		b = (b + w[i + 1]) * kPrime;
 		c = (c + w[i + 2]) * kPrime;
 		d = (d + w[i + 3]) * kPrime;
 	}
+	// Widths that are not a multiple of 8 pixels (466 on the round DSI panel).
+	for (int i = kGroupWords; i < kWords; ++i) d = (d + w[i]) * kPrime;
 	return (static_cast<std::uint64_t>((a * kPrime) ^ b) << 32) | ((c * kPrime) ^ d);
 }
 

@@ -1,0 +1,105 @@
+{
+  "id": "esp32-p4-waveshare-knob-touch-amoled-1.75",
+  "extends": "esp32-p4",
+  "adapter": "esp32-idf",
+  "mcu": "esp32p4",
+  "_comment": "Waveshare ESP32-P4-Knob-Touch-AMOLED-1.75: an ESP32-P4 (rev v3.2, 32MB in-package PSRAM) with 32MB QIO flash behind a round 466x466 CO5300 AMOLED on 1-lane MIPI-DSI, a CST9217 touch controller, a detent knob, a DRV8837-driven vibration motor and a QMI8658 IMU. Sources: Waveshare's ESP32-P4-Knob-Touch-AMOLED-1.75 repository (factory firmware, esp_board_manager board definition, knob and haptic services). Not wired up yet: the ES8389/ES7210 codecs (I2S1: MCLK 13, BCLK 12, WS 10, DOUT 9, DIN 11, amplifier enable GPIO53), the AXP2101 PMIC, the PCF85063 RTC, the microSD slot (SDMMC slot 0, 4-bit: CLK 43, CMD 44, D0-D3 39-42, powered by LDO4) and the ESP32-C6, which talks esp-extconn over SDIO slot 1 rather than ESP-Hosted.",
+  "chipRevision": 3,
+  "flashSize": "32MB",
+  "_flash": "QIO at 80MHz, as Waveshare's factory firmware.",
+  "flashMode": "qio",
+  "flashFreq": 80,
+  "usbBridge": "ch343",
+  "_console": "The USB-C goes through a CH343 USB-UART bridge to UART0 with DTR/RTS auto-reset.",
+  "console": {
+    "transport": "uart",
+    "uart": 0,
+    "baud": 115200
+  },
+  "_buses": "One I2C bus on GPIO7/8 carries the CST9217 (0x5a), the QMI8658, the AXP2101, the PCF85063 and the codecs.",
+  "buses": {
+    "i2c": {
+      "sda": 7,
+      "scl": 8
+    }
+  },
+  "chips": {
+    "display": {
+      "driver": "co5300",
+      "interface": "mipi-dsi",
+      "width": 466,
+      "height": 466,
+      "_timing": "Waveshare's board definition: one data lane at 480Mbps, a 16MHz DPI clock, hsync 4/32/32 and vsync 4/12/18. The DSI PHY is powered from LDO channel 3 at 2.5V. Brightness is the panel's DCS 0x51.",
+      "pclkHz": 16000000,
+      "hsyncPulseWidth": 4,
+      "hsyncBackPorch": 32,
+      "hsyncFrontPorch": 32,
+      "vsyncPulseWidth": 4,
+      "vsyncBackPorch": 12,
+      "vsyncFrontPorch": 18,
+      "lanes": 1,
+      "laneBitRateMbps": 480,
+      "phyLdo": {
+        "channel": 3,
+        "voltageMv": 2500
+      },
+      "scanFramebuffers": 3,
+      "pins": {
+        "reset": 29
+      },
+      "_initCommands": "esp_lcd_co5300's default MIPI sequence as the factory firmware sends it: RGB565, the vendor page writes, a 6-column window offset (the glass is 472 wide), sleep out and display on.",
+      "initCommands": [
+        { "command": 54, "data": [0] },
+        { "command": 58, "data": [85] },
+        { "command": 254, "data": [32] },
+        { "command": 244, "data": [90] },
+        { "command": 245, "data": [89] },
+        { "command": 254, "data": [128] },
+        { "command": 3, "data": [0] },
+        { "command": 254, "data": [0] },
+        { "command": 53, "data": [0] },
+        { "command": 83, "data": [32] },
+        { "command": 81, "data": [255] },
+        { "command": 99, "data": [171] },
+        { "command": 42, "data": [0, 6, 1, 215] },
+        { "command": 43, "data": [0, 0, 1, 209] },
+        { "command": 17, "data": [], "delayMs": 400 },
+        { "command": 41, "data": [] }
+      ]
+    },
+    "touch": {
+      "driver": "cst9217",
+      "interface": "i2c",
+      "mirrorX": true,
+      "mirrorY": true,
+      "pins": {
+        "reset": 27,
+        "interrupt": 26
+      }
+    },
+    "imu": {
+      "driver": "qmi8658",
+      "interface": "i2c"
+    }
+  },
+  "_controls": "The knob's detents pull GPIO20 low turning clockwise and GPIO21 low turning counter-clockwise (Waveshare's knob service). The motor is a DRV8837 with IN1 on GPIO22 and IN2 on GPIO23; while it spins it disturbs the P4's SYSTIMER, which Waveshare's firmware guards against and so does ours. BOOT is GPIO35.",
+  "controls": {
+    "launcherButton": {
+      "pin": 35,
+      "activeLevel": 0
+    },
+    "knob": {
+      "kind": "detent-switches",
+      "clockwise": 20,
+      "counterClockwise": 21,
+      "settleUs": 2000
+    },
+    "haptics": {
+      "driver": "drv8837",
+      "in1": 22,
+      "in2": 23,
+      "maxOnMs": 500,
+      "systimerGuard": true
+    }
+  }
+}

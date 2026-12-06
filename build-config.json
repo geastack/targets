@@ -844,6 +844,28 @@
           "numberPrecision": "float32"
         }
       }
+    },
+    "esp32-s31-waveshare-touch-lcd-4.3c": {
+      "supported": [
+        "compiler.generatedCodeOptimization"
+      ],
+      "defaults": {
+        "compiler": {
+          "generatedCodeOptimization": "O2",
+          "numberPrecision": "float32"
+        }
+      }
+    },
+    "esp32-p4-waveshare-knob-touch-amoled-1.75": {
+      "supported": [
+        "compiler.generatedCodeOptimization"
+      ],
+      "defaults": {
+        "compiler": {
+          "generatedCodeOptimization": "O2",
+          "numberPrecision": "float32"
+        }
+      }
     }
   }
 }

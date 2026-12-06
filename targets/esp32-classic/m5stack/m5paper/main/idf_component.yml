@@ -6,7 +6,6 @@ dependencies:
   78/esp-opus: '^1.0.5'
   espressif/esp_lcd_touch_gt911: '==1.2.0~2'
   espressif/esp_codec_dev: '==1.5.11'
-  espressif/esp_websocket_client: '==1.7.0'
   espressif/esp_peer: '==1.5.0'
   idf:
     version: '>=5.3'

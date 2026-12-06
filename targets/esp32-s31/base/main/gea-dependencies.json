@@ -1,0 +1,50 @@
+{
+  "espressif/esp-sr": {
+    "when": [
+      "aec"
+    ],
+    "dependency": {
+      "version": "==2.6.0"
+    }
+  },
+  "espressif/esp_h264": {
+    "when": [
+      "network"
+    ],
+    "dependency": {
+      "version": "==1.4.1"
+    }
+  },
+  "78/esp-opus": {
+    "when": [
+      "network"
+    ],
+    "dependency": {
+      "version": "==1.0.5"
+    }
+  },
+  "espressif/esp_websocket_client": {
+    "when": [
+      "websocket"
+    ],
+    "dependency": {
+      "version": "==1.8.0"
+    }
+  },
+  "espressif/esp_peer": {
+    "when": [
+      "rtc"
+    ],
+    "dependency": {
+      "version": "==1.5.7"
+    }
+  },
+  "espressif/mdns": {
+    "when": [
+      "network"
+    ],
+    "dependency": {
+      "version": ">=1.4.0"
+    }
+  }
+}
