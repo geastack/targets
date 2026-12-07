@@ -51,6 +51,9 @@ set(GEA_BOARD_EXTRA_COMPILE_DEFINITIONS
     GEA_EMBEDDED_CO5300_MOSAICO_INIT=1
     GEA_EMBEDDED_CO5300_PANEL_X_GAP=0
     GEA_EMBEDDED_CO5300_PANEL_Y_GAP=0
+    # The panel's corners are rounded; what draws near the edges (Home's status
+    # bar) keeps clear of a 77px radius.
+    GEA_EMBEDDED_DISPLAY_CORNER_RADIUS=77
     GEA_BOARD_BMI270_I2C_ADDRESS=0x69
     GEA_BOARD_ES8311_I2C_ADDRESS=0x19
     # The side "AI" button; GPIO0 is the expansion I2C bus on this board.

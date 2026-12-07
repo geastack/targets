@@ -858,6 +858,9 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE
 # Sleep In/Out, so display.cpp provides the strong gea_display_set_powered /
 # gea_display_powered hooks.
 target_compile_definitions(${COMPONENT_LIB} PRIVATE GEA_EMBEDDED_DISPLAY_PANEL_POWER=1)
+# The panel's corners are rounded; what draws near the edges (Home's status
+# bar) keeps clear of a 70px radius.
+target_compile_definitions(${COMPONENT_LIB} PRIVATE GEA_EMBEDDED_DISPLAY_CORNER_RADIUS=70)
 
 # Production lockdown: gated by CONFIG_GEA_EMBEDDED_PRODUCTION_LOCKDOWN (sdkconfig.defaults).
 # When enabled, adds defines that compile out perf/heap logs and disable diagnostics server.
