@@ -39,6 +39,14 @@
       "version": "==2.5.5"
     }
   },
+  "espressif/esp-dl": {
+    "when": [
+      "aec"
+    ],
+    "dependency": {
+      "version": "==3.3.15"
+    }
+  },
   "espressif/mdns": {
     "when": [
       "network"
