@@ -127,9 +127,13 @@ function linkableMembers(members, base, needs = () => true) {
 const geaReference = (name) => /^_ZN?K?3gea/.test(name)
 
 // The toolchain members that can be linked into this firmware: none redefines
-// a firmware symbol, and every reference resolves.
+// a firmware symbol with a strong definition, and every reference resolves.
+// Weak and link-once definitions do not clash: every C++ object with exception
+// tables carries DW.ref.__gxx_personality_v0, so counting it as a redefinition
+// dropped libstdc++'s floating_from_chars.o (std::from_chars) from Home, and a
+// program that parses a number refused to build.
 function linkableToolchainMembers(libraries, firmware, nm) {
-  const members = libraries.flatMap((archive) => archiveMembers(archive, nm, { threadLocal: true })).filter((member) => !member.defined.some((name) => firmware.has(name)))
+  const members = libraries.flatMap((archive) => archiveMembers(archive, nm, { threadLocal: true })).filter((member) => !member.strong.some((name) => firmware.has(name)))
   return linkableMembers(members, firmware)
 }
 

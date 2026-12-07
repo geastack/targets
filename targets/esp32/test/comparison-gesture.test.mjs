@@ -80,6 +80,8 @@ public:
   int lastX_ = 41, lastY_ = 42;
   bool primaryQuarantined_ = false;
   unsigned int primaryTicket_ = 0;
+  // No system-layer filter is installed: every primary event reaches the tree.
+  bool (*inputFilter_)(const Event &, int, int, bool *) = nullptr;
   static bool dispatchToDocument(const Event &) { return false; }
   bool dispatchSecondary(const Event &) { return false; }
   bool retireInvalidPrimary(bool) { return false; }
