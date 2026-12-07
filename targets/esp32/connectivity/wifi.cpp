@@ -41,6 +41,12 @@
 #include "esp_netif.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
+#if GEA_EMBEDDED_EXTCONN_WIRELESS
+// The board's radio is a plain ESP32 on SDIO driven by esp-extconn: the host
+// runs the whole WiFi stack (ESP_HOST_WIFI_ENABLED) and the coprocessor is
+// booted with Espressif's firmware image before esp_wifi_init can reach it.
+#include "esp_extconn.h"
+#endif
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
 #include "freertos/idf_additions.h"
@@ -666,6 +672,23 @@ private:
     // A failed esp_wifi_init can retain partial internal allocations. Retrying
     // against the same memory state compounds pressure and cannot succeed; the
     // outer bring-up scheduler is responsible for preparing memory first.
+#if GEA_EMBEDDED_EXTCONN_WIRELESS
+    // Once per boot: it resets the coprocessor and loads its firmware.
+    static bool coprocessorUp = false;
+    if (!coprocessorUp) {
+      esp_extconn_config_t extconn = ESP_EXTCONN_CONFIG_DEFAULT();
+      const esp_err_t up = esp_extconn_init(&extconn);
+      if (up != ESP_OK) {
+        debugLastError_.store(static_cast<int>(up), std::memory_order_relaxed);
+        debugState_.store(4, std::memory_order_relaxed);
+        ESP_LOGE(kTag, "WiFi coprocessor did not come up (%s); continuing without WiFi",
+                 esp_err_to_name(up));
+        scanPending_ = false;
+        return false;
+      }
+      coprocessorUp = true;
+    }
+#endif
     const esp_err_t err = esp_wifi_init(&cfg);
     if (err != ESP_OK) {
       debugLastError_.store(static_cast<int>(err), std::memory_order_relaxed);

@@ -3,7 +3,7 @@
   "extends": "esp32-p4",
   "adapter": "esp32-idf",
   "mcu": "esp32p4",
-  "_comment": "Waveshare ESP32-P4-Knob-Touch-AMOLED-1.75: an ESP32-P4 (rev v3.2, 32MB in-package PSRAM) with 32MB QIO flash behind a round 466x466 CO5300 AMOLED on 1-lane MIPI-DSI, a CST9217 touch controller, a detent knob, a DRV8837-driven vibration motor and a QMI8658 IMU. Sources: Waveshare's ESP32-P4-Knob-Touch-AMOLED-1.75 repository (factory firmware, esp_board_manager board definition, knob and haptic services). Not wired up yet: the ES8389/ES7210 codecs (I2S1: MCLK 13, BCLK 12, WS 10, DOUT 9, DIN 11, amplifier enable GPIO53), the AXP2101 PMIC, the PCF85063 RTC, the microSD slot (SDMMC slot 0, 4-bit: CLK 43, CMD 44, D0-D3 39-42, powered by LDO4) and the ESP32-C6, which talks esp-extconn over SDIO slot 1 rather than ESP-Hosted.",
+  "_comment": "Waveshare ESP32-P4-Knob-Touch-AMOLED-1.75: an ESP32-P4 (rev v3.2, 32MB in-package PSRAM) with 32MB QIO flash behind a round 466x466 CO5300 AMOLED on 1-lane MIPI-DSI, a CST9217 touch controller, a detent knob, a DRV8837-driven vibration motor and a QMI8658 IMU. Sources: Waveshare's ESP32-P4-Knob-Touch-AMOLED-1.75 repository (factory firmware, esp_board_manager board definition, knob and haptic services). Not wired up yet: the ES8389/ES7210 codecs (I2S1: MCLK 13, BCLK 12, WS 10, DOUT 9, DIN 11, amplifier enable GPIO53), the AXP2101 PMIC, and the microSD slot (SDMMC slot 0, 4-bit: CLK 43, CMD 44, D0-D3 39-42, powered by LDO4).",
   "chipRevision": 3,
   "flashSize": "32MB",
   "_flash": "QIO at 80MHz, as Waveshare's factory firmware.",
@@ -82,6 +82,29 @@
     "imu": {
       "driver": "qmi8658",
       "interface": "i2c"
+    },
+    "_rtc": "A PCF85063 at 0x51 on the shared I2C bus, kept running by the board's backup supply: the system clock comes from it at boot.",
+    "rtc": {
+      "driver": "pcf85063",
+      "interface": "i2c"
+    }
+  },
+  "_wireless": "The radio is a plain ESP32 on SDIO slot 1, not an ESP-Hosted C6: the P4 boots it with Espressif's esp-extconn firmware image and runs the WiFi stack itself (Waveshare's factory sdkconfig). The P4 drives its enable line (GPIO54, high to run) and its boot strap (GPIO6).",
+  "wireless": {
+    "stack": "esp-extconn",
+    "coprocessor": "esp32",
+    "transport": "sdio",
+    "slot": 1,
+    "enableActiveHigh": true,
+    "pins": {
+      "clk": 18,
+      "cmd": 19,
+      "d0": 14,
+      "d1": 15,
+      "d2": 16,
+      "d3": 17,
+      "enable": 54,
+      "boot": 6
     }
   },
   "_controls": "The knob's detents pull GPIO20 low turning clockwise and GPIO21 low turning counter-clockwise (Waveshare's knob service). The motor is a DRV8837 with IN1 on GPIO22 and IN2 on GPIO23; while it spins it disturbs the P4's SYSTIMER, which Waveshare's firmware guards against and so does ours. BOOT is GPIO35; the launcher button is PWR on GPIO2.",

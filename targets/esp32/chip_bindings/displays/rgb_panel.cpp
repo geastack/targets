@@ -2352,7 +2352,8 @@ struct RenderRowWorker {
 };
 
 RenderRowWorker g_renderRowWorker;
-std::atomic<bool> g_renderWorkerBlockIdle{false};
+// How many tasks sharing the worker's core have asked it to sleep between jobs.
+std::atomic<int> g_renderWorkerBlockIdle{0};
 // 12KB (was 8KB for the memcpy-only strip copies): the worker now also runs the
 // renderer's full band replay (gradient projection math + rounded-rect batch +
 // command handlers), which is much deeper than a strip copy.
@@ -2377,7 +2378,7 @@ void renderRowWorkerTask(void *)
 			// Every submit notifies, so blocking at once loses no job; spinning
 			// first only shaves the wake-up, and starves a lower-priority task
 			// that shares this core (gea_render_worker_block_when_idle).
-			if (g_renderWorkerBlockIdle.load(std::memory_order_relaxed) || esp_timer_get_time() - idleSince > 4000) {
+			if (g_renderWorkerBlockIdle.load(std::memory_order_relaxed) > 0 || esp_timer_get_time() - idleSince > 4000) {
 				ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
 				idleSince = esp_timer_get_time();
 			}
@@ -2576,10 +2577,17 @@ bool submitRenderWorkerJob(void (*fn)(void *, int, int), void *ctx, int y0, int 
 }  // namespace
 
 // A task that shares the worker's core at a lower priority (gea3d's frame
-// build) asks the worker to sleep between jobs instead of spinning.
+// build, an app being loaded) asks the worker to sleep between jobs instead of
+// spinning. Requests count, so one caller's off cannot cancel another's on.
 extern "C" void gea_render_worker_block_when_idle(bool on)
 {
-	g_renderWorkerBlockIdle.store(on, std::memory_order_relaxed);
+	if (on) {
+		g_renderWorkerBlockIdle.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
+	int held = g_renderWorkerBlockIdle.load(std::memory_order_relaxed);
+	while (held > 0 && !g_renderWorkerBlockIdle.compare_exchange_weak(held, held - 1, std::memory_order_relaxed)) {
+	}
 }
 
 extern "C" bool gea_render_parallel_rows_submit(void (*fn)(void *, int, int), void *ctx, int y0, int y1)
@@ -2645,6 +2653,9 @@ struct ReplayStageState {
 };
 ReplayStageState g_replayStage[2];
 constexpr int kStageDiagStrips = 600;
+#ifndef GEA_EMBEDDED_STAGE_DIAG
+#define GEA_EMBEDDED_STAGE_DIAG 0
+#endif
 // DIAG: PIE SIMD blend engagement (calls + 8-px groups), printed with [stage].
 volatile int g_pieCalls = 0;
 volatile int g_pieCount8 = 0;
@@ -3218,7 +3229,7 @@ extern "C" void gea_replay_stage_end()
 	if (st.hadDirty) canvas.markDirty(st.dx0, st.dy0, st.dx1, st.dy1);
 	if (dirty) canvas.markDirty(dx0, dy0, dx1, dy1);
 	st.cbUs += esp_timer_get_time() - e0;
-	if (++st.strips >= kStageDiagStrips) {
+	if (GEA_EMBEDDED_STAGE_DIAG && ++st.strips >= kStageDiagStrips) {
 		std::printf("[stage] core%d strips=%d px=%d seed=%dus body=%dus cb=%dus (avg/strip) pie=%d/%dpx\n",
 		            core, st.strips, st.px / st.strips,
 		            static_cast<int>(st.seedUs / st.strips),
