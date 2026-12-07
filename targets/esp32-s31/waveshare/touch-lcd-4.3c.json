@@ -67,6 +67,10 @@
         "interrupt": 2
       }
     },
+    "power": {
+      "driver": "bq27220",
+      "interface": "i2c"
+    },
     "imu": {
       "driver": "qmi8658",
       "interface": "i2c"
@@ -84,5 +88,12 @@
       }
     }
   },
-  "_comment": "Waveshare ESP32-S31-Touch-LCD-4.3C (ESP32-S31-WROOM-3-N16R16: 16 MB QIO flash, 16 MB octal PSRAM at 250 MHz). Pins and timings from Waveshare's waveshare_boards definition (boards/esp32_s31_touch_lcd_4_3c) and the factory firmware's boot log. The console is UART0 through the onboard CH343 bridge. Not wired up yet: the ES8389 codec (I2C 0x20, I2S BCLK 37 / WS 38 / DOUT 39 / DIN 42, amplifier enable GPIO57), the BQ27220 gauge, the PCF85063 RTC, RS485 and CAN-FD."
+  "controls": {
+    "launcherButton": {
+      "pin": 61,
+      "activeLevel": 0
+    },
+    "_launcherButton": "BOOT (GPIO61, the ESP32-S31 download strap, read only at reset). The board has no other user button, so BOOT is the way back to Home (launcher_button.cpp)."
+  },
+  "_comment": "Waveshare ESP32-S31-Touch-LCD-4.3C (ESP32-S31-WROOM-3-N16R16: 16 MB QIO flash, 16 MB octal PSRAM at 250 MHz). Pins and timings from Waveshare's waveshare_boards definition (boards/esp32_s31_touch_lcd_4_3c) and the factory firmware's boot log. The console is UART0 through the onboard CH343 bridge. Not wired up yet: the ES8389 codec (I2C 0x20, I2S BCLK 37 / WS 38 / DOUT 39 / DIN 42, amplifier enable GPIO57), the PCF85063 RTC, RS485 and CAN-FD."
 }
