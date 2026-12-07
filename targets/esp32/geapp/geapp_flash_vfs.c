@@ -28,6 +28,11 @@
 #include "esp_partition.h"
 #include "esp_vfs.h"
 #include "esp_vfs_fat.h"
+#include "wear_levelling.h"
+#include "esp_idf_version.h"
+#if __has_include("esp_blockdev.h")
+#include "esp_blockdev.h"
+#endif
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
@@ -328,6 +333,140 @@ typedef struct {
 
 static wl_handle_t s_wl = WL_INVALID_HANDLE;
 
+// ESP-IDF block devices all the way up: wl_get_blockdev arrived in 6.0, but
+// esp_vfs_fat_bdl_mount is missing from 6.0.2 and present in 6.2.
+#if __has_include("esp_blockdev.h") && ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 2, 0)
+#define GEA_GEAPP_FLASH_MMAP_READS 1
+#else
+#define GEA_GEAPP_FLASH_MMAP_READS 0
+#endif
+
+#if GEA_GEAPP_FLASH_MMAP_READS
+// Reads served from the flash cache instead of SPI1.
+//
+// An ESP-IDF flash read (esp_flash_read) turns the cache off and parks the other
+// core for each chunk it moves, and on the ESP32-S31 it moves about 1 MB/s: an
+// app launch from this volume (Neon, 1.9 MB) froze the render core in 16 KB bites
+// for 2.7 s, and the loading spinner stalled. Mapped through the MMU, the same
+// bytes come in through the cache with nothing stopped. So the volume's bottom
+// block device is the partition's own, except that reads are a memcpy from a
+// mapping of the whole partition. Writes and erases still go to the partition,
+// and ESP-IDF invalidates any mapped cache lines they touch, so the mapping never
+// serves stale data.
+typedef struct {
+	esp_blockdev_handle_t partition;
+	const uint8_t *mapped;
+	esp_partition_mmap_handle_t mapping;
+} MappedReads;
+
+static esp_err_t mappedRead(esp_blockdev_handle_t dev, uint8_t *dst, size_t dstSize, uint64_t src, size_t len)
+{
+	MappedReads *ctx = (MappedReads *)dev->ctx;
+	if (len > dstSize || src + len > dev->geometry.disk_size) return ESP_ERR_INVALID_ARG;
+	memcpy(dst, ctx->mapped + src, len);
+	return ESP_OK;
+}
+
+static esp_err_t mappedWrite(esp_blockdev_handle_t dev, const uint8_t *src, uint64_t dst, size_t len)
+{
+	esp_blockdev_handle_t partition = ((MappedReads *)dev->ctx)->partition;
+	return partition->ops->write(partition, src, dst, len);
+}
+
+static esp_err_t mappedErase(esp_blockdev_handle_t dev, uint64_t start, size_t len)
+{
+	esp_blockdev_handle_t partition = ((MappedReads *)dev->ctx)->partition;
+	return partition->ops->erase(partition, start, len);
+}
+
+static esp_err_t mappedSync(esp_blockdev_handle_t dev)
+{
+	esp_blockdev_handle_t partition = ((MappedReads *)dev->ctx)->partition;
+	return partition->ops->sync ? partition->ops->sync(partition) : ESP_OK;
+}
+
+static esp_err_t mappedIoctl(esp_blockdev_handle_t dev, const uint8_t cmd, void *args)
+{
+	esp_blockdev_handle_t partition = ((MappedReads *)dev->ctx)->partition;
+	return partition->ops->ioctl ? partition->ops->ioctl(partition, cmd, args) : ESP_ERR_NOT_SUPPORTED;
+}
+
+static esp_err_t mappedRelease(esp_blockdev_handle_t dev)
+{
+	MappedReads *ctx = (MappedReads *)dev->ctx;
+	esp_partition_munmap(ctx->mapping);
+	if (ctx->partition->ops->release) ctx->partition->ops->release(ctx->partition);
+	free(ctx);
+	free(dev);
+	return ESP_OK;
+}
+
+static const esp_blockdev_ops_t s_mappedOps = {
+	.read = mappedRead,
+	.write = mappedWrite,
+	.erase = mappedErase,
+	.sync = mappedSync,
+	.ioctl = mappedIoctl,
+	.release = mappedRelease,
+};
+
+// NULL when the partition cannot be mapped (no MMU room): the caller mounts the
+// usual way.
+static esp_blockdev_handle_t mappedReadsDevice(const esp_partition_t *partition)
+{
+	esp_blockdev_handle_t bottom = NULL;
+	if (esp_partition_ptr_get_blockdev(partition, &bottom) != ESP_OK) return NULL;
+	MappedReads *ctx = calloc(1, sizeof(MappedReads));
+	esp_blockdev_t *dev = calloc(1, sizeof(esp_blockdev_t));
+	const void *mapped = NULL;
+	esp_partition_mmap_handle_t mapping = 0;
+	if (!ctx || !dev ||
+	    esp_partition_mmap(partition, 0, partition->size, ESP_PARTITION_MMAP_DATA, &mapped, &mapping) != ESP_OK) {
+		ESP_LOGW(TAG, "%s cannot be mapped; reading it through SPI1", partition->label);
+		free(ctx);
+		free(dev);
+		if (bottom->ops->release) bottom->ops->release(bottom);
+		return NULL;
+	}
+	ctx->partition = bottom;
+	ctx->mapped = (const uint8_t *)mapped;
+	ctx->mapping = mapping;
+	dev->ctx = ctx;
+	dev->device_flags = bottom->device_flags;
+	dev->geometry = bottom->geometry;
+	dev->ops = &s_mappedOps;
+	return dev;
+}
+
+static esp_blockdev_handle_t s_mapped = NULL;
+static esp_blockdev_handle_t s_wlDevice = NULL;
+
+// The same wear-levelling layout and FAT that esp_vfs_fat_spiflash_mount_rw_wl
+// builds (wl_get_blockdev takes its configuration from the partition exactly as
+// wl_mount does), over the mapped-reads device. Never formats: a volume it
+// cannot mount falls back to the usual mount, which decides that as before.
+static esp_err_t mountMapped(const char *label, const esp_vfs_fat_mount_config_t *config)
+{
+	const esp_partition_t *partition = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_FAT, label);
+	if (!partition) return ESP_ERR_NOT_FOUND;
+	s_mapped = mappedReadsDevice(partition);
+	if (!s_mapped) return ESP_ERR_NO_MEM;
+	esp_err_t err = wl_get_blockdev(s_mapped, &s_wlDevice);
+	if (err == ESP_OK) {
+		esp_vfs_fat_mount_config_t noFormat = *config;
+		noFormat.format_if_mount_failed = false;
+		err = esp_vfs_fat_bdl_mount(PRIVATE_ROOT, s_wlDevice, &noFormat);
+		if (err == ESP_OK) return ESP_OK;
+		s_wlDevice->ops->release(s_wlDevice);
+		s_wlDevice = NULL;
+	}
+	s_mapped->ops->release(s_mapped);
+	s_mapped = NULL;
+	ESP_LOGW(TAG, "mapped mount of %s failed (%s); reading it through SPI1", label, esp_err_to_name(err));
+	return err;
+}
+#endif
+
 static void doMount(Call *c)
 {
 	MountCall *m = (MountCall *)c->out;
@@ -336,7 +475,11 @@ static void doMount(Call *c)
 		.max_files = 6,
 		.allocation_unit_size = 4096,
 	};
-	m->err = esp_vfs_fat_spiflash_mount_rw_wl(PRIVATE_ROOT, m->label, &mount, &s_wl);
+#if GEA_GEAPP_FLASH_MMAP_READS
+	m->err = mountMapped(m->label, &mount);
+	if (m->err != ESP_OK)
+#endif
+		m->err = esp_vfs_fat_spiflash_mount_rw_wl(PRIVATE_ROOT, m->label, &mount, &s_wl);
 	if (m->err == ESP_OK) {
 		uint64_t total = 0, free = 0;
 		esp_vfs_fat_info(PRIVATE_ROOT, &total, &free);
