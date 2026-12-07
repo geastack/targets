@@ -97,6 +97,12 @@ void runRuntime()
 
 }  // namespace
 
+#if GEA_BOARD_HAS_RTC
+namespace gea::platform::rtc {
+void restoreSystemTime();
+}
+#endif
+
 // The app's stylesheet registration (--cpp-prelude-symbol). Weak: a
 // canvas-only build emits none.
 void gea_plugin_cpp_register_prelude() __attribute__((weak));
@@ -104,6 +110,11 @@ void gea_plugin_cpp_register_prelude() __attribute__((weak));
 extern "C" void app_main(void)
 {
 	if (gea_plugin_cpp_register_prelude) gea_plugin_cpp_register_prelude();
+#if GEA_BOARD_HAS_RTC
+	// Before anything reads the wall clock: a board with a battery-backed RTC
+	// boots with the time it kept while powered off.
+	gea::platform::rtc::restoreSystemTime();
+#endif
 	// A static-archive trap: a TU whose only effect is a static initializer is
 	// dropped by the linker unless something references it. Three different
 	// `wifi.cpp` files all archive as `wifi.cpp.obj` in `libmain.a`; symbol-
