@@ -44,7 +44,7 @@ if(NOT DEFINED GEA_EMBEDDED_TARGET_LDFRAGMENTS)
     set(GEA_EMBEDDED_TARGET_LDFRAGMENTS "")
 endif()
 
-set(GEA_EMBEDDED_ROOT "${GEA_EMBEDDED_TARGET_MAIN_DIR}/../../..")
+set(GEA_EMBEDDED_ROOT "${CMAKE_CURRENT_LIST_DIR}/../..")
 cmake_path(ABSOLUTE_PATH GEA_EMBEDDED_ROOT NORMALIZE)
 
 # geastack split: resolve the gea framework via npm + the shared manifest.
