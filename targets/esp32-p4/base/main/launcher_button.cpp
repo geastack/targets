@@ -20,9 +20,11 @@ namespace gea::platform::esp32::apps {
 namespace {
 
 constexpr const char *kTag = "launcher_button";
-// BOOT: the launcher button the board's definition names.
+// The launcher button the board's definition names, at the level it reads
+// while pressed: BOOT pulls its pin low, a switch behind an inverter (the
+// P4 Knob's PWR) drives it high.
 constexpr gpio_num_t kGpio = gea::platform::board::launcherButton.pin;
-constexpr int kActiveLevel = 0;
+constexpr int kActiveLevel = gea::platform::board::launcherButton.activeLevel;
 constexpr int kDebounceMs = 50;
 constexpr int kPollMs = 25;
 constexpr int kLongPressMs = 800;
@@ -74,13 +76,15 @@ public:
 		gpio_config_t config = {
 			.pin_bit_mask = 1ULL << kGpio,
 			.mode = GPIO_MODE_INPUT,
-			.pull_up_en = GPIO_PULLUP_ENABLE,
+			// An active-low button needs the pull-up; an active-high one is
+			// driven both ways by its inverter, as Waveshare's firmware reads it.
+			.pull_up_en = kActiveLevel == 0 ? GPIO_PULLUP_ENABLE : GPIO_PULLUP_DISABLE,
 			.pull_down_en = GPIO_PULLDOWN_DISABLE,
 			.intr_type = GPIO_INTR_DISABLE,
 		};
 		const esp_err_t err = gpio_config(&config);
 		if (err != ESP_OK) {
-			ESP_LOGE(kTag, "Failed to configure BOOT launcher button on GPIO0: %s", esp_err_to_name(err));
+			ESP_LOGE(kTag, "Failed to configure the launcher button on GPIO%d: %s", static_cast<int>(kGpio), esp_err_to_name(err));
 			return;
 		}
 

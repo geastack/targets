@@ -391,8 +391,6 @@ endif()
 
 target_compile_definitions(${COMPONENT_LIB} PRIVATE
     GEA_EMBEDDED_PIXEL_PANEL_ENDIAN=0
-    # The ST7796 panel's corners are square: nothing on screen needs to keep clear of them.
-    GEA_EMBEDDED_DISPLAY_SQUARE_CORNERS=1
     GEA_CPP_ENABLE_REGEX=0
     GEA_CPP_USE_TO_CHARS_DOUBLE=0
     GEA_EMBEDDED_HEAP_DIAGNOSTICS_LOG=${GEA_EMBEDDED_HEAP_DIAGNOSTICS_LOG_VALUE}
