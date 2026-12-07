@@ -29,6 +29,8 @@
       "interface": "mipi-dsi",
       "width": 466,
       "height": 466,
+      "_corners": "The panel is round: what draws near the edges keeps to the circle.",
+      "corners": "round",
       "_timing": "Waveshare's board definition: one data lane at 480Mbps, a 16MHz DPI clock, hsync 4/32/32 and vsync 4/12/18. The DSI PHY is powered from LDO channel 3 at 2.5V. Brightness is the panel's DCS 0x51.",
       "pclkHz": 16000000,
       "hsyncPulseWidth": 4,
@@ -82,11 +84,12 @@
       "interface": "i2c"
     }
   },
-  "_controls": "The knob's detents pull GPIO20 low turning clockwise and GPIO21 low turning counter-clockwise (Waveshare's knob service). The motor is a DRV8837 with IN1 on GPIO22 and IN2 on GPIO23; while it spins it disturbs the P4's SYSTIMER, which Waveshare's firmware guards against and so does ours. BOOT is GPIO35.",
+  "_controls": "The knob's detents pull GPIO20 low turning clockwise and GPIO21 low turning counter-clockwise (Waveshare's knob service). The motor is a DRV8837 with IN1 on GPIO22 and IN2 on GPIO23; while it spins it disturbs the P4's SYSTIMER, which Waveshare's firmware guards against and so does ours. BOOT is GPIO35; the launcher button is PWR on GPIO2.",
   "controls": {
+    "_launcherButton": "The PWR button, the knob's one button outside the case: GPIO2, high while pressed (the switch reaches it through a BSS138 inverter, Waveshare's pin_config.h). BOOT (GPIO35) is the download strap.",
     "launcherButton": {
-      "pin": 35,
-      "activeLevel": 0
+      "pin": 2,
+      "activeLevel": 1
     },
     "knob": {
       "kind": "detent-switches",

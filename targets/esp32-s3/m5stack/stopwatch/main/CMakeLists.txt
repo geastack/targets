@@ -21,6 +21,8 @@ set(GEA_BOARD_EXTRA_COMPILE_DEFINITIONS
     GEA_EMBEDDED_CO5300_STOPWATCH_INIT=1
     GEA_EMBEDDED_CO5300_PANEL_X_GAP=6
     GEA_EMBEDDED_CO5300_PANEL_Y_GAP=0
+    # A round 1.75" panel: what draws near the edges keeps to the circle.
+    GEA_EMBEDDED_DISPLAY_ROUND=1
 )
 
 # Keep the application pipeline shared; only the native board wiring differs.
