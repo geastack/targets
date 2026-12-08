@@ -462,6 +462,10 @@ export function abiFacts(elfBuffer, { keepText = false } = {}) {
         // A declaration no source file made: GCC's own (the __cxa_atexit it
         // registers static destructors through), with no types to compare.
         if (decl.attrs[AT.declaration] && decl.attrs[AT.declFile] === undefined && attrs[AT.declFile] === undefined) continue
+        // GCC's builtin declarations (__builtin_fputc where it rewrote a
+        // printf, linkage name fputc) carry no parameter or return types, so
+        // they would record fputc as fn()->void against the real prototype.
+        if (decl.attrs[AT.declaration] && String(attrs[AT.name] ?? decl.attrs[AT.name] ?? '').startsWith('__builtin_')) continue
         if (!(attrs[AT.external] || decl.attrs[AT.external] || decl.parent && RECORDS.has(decl.parent.tag))) continue
         if (model.scopeOf(decl).includes('(anonymous)')) continue
         const text = tag === TAG.variable
