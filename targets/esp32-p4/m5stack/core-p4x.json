@@ -1,0 +1,120 @@
+{
+  "id": "esp32-p4-m5stack-core-p4x",
+  "extends": "esp32-p4",
+  "adapter": "esp32-idf",
+  "mcu": "esp32p4",
+  "_comment": "M5Stack CoreP4X (SKU C157): a Stamp-P4X module (ESP32-P4NRW32X, rev v3.x, 32MB in-package PSRAM, 16MB flash) behind a 2.64-inch 480x480 ST7102 IPS LCD on 2-lane MIPI-DSI, a CST3530 touch controller, an M5IOE1 I/O expander that owns every power rail, reset and the backlight PWM, and an M5PM1 power controller. Sources: M5Stack's M5CoreP4X-UserDemo factory firmware (pin map, ST7102 init table, LCD and touch bring-up, sdkconfig), M5GFX's CoreP4X board support and M5Stack's M5IOE1/M5PM1 libraries. Not wired up yet: the ES8311/ES7210 codecs (I2S: MCLK 2, BCLK 6, WS 4, DOUT 5, DIN 3; audio power M5IOE1 P2, speaker amplifier P4), the LSM6DS3TR-C IMU (0x6A), the RX8130CE RTC (0x32), the IP101GRI Ethernet PHY, IR (TX 49, RX 13), the microSD slot (SPI: SCK 10, MOSI 7, MISO 8, CS 50; the P4 base has no SPI card path yet) and the optional ESP32-C6 add-on (SDIO slot 1: CLK 43, CMD 44, D0-D3 45-48, reset 42).",
+  "chipRevision": 3,
+  "flashSize": "16MB",
+  "_flash": "QIO at 80MHz, as M5Stack's factory sdkconfig.",
+  "flashMode": "qio",
+  "flashFreq": 80,
+  "_psramMalloc": "Small allocations stay in internal RAM, as on the CrowPanel 5.0: with every allocation in PSRAM a gea3d frame build and the raster share the PSRAM bus.",
+  "psramMallocAlwaysInternal": 16384,
+  "psramMallocReserveInternal": 32768,
+  "_console": "The Debug USB-C is the P4's own USB Serial/JTAG. CoreP4X ships with the USB_PHY_SEL eFuse burnt, which moves it to GPIO26/27; GPIO24/25 become the USB-C host port.",
+  "console": {
+    "transport": "usb-serial-jtag"
+  },
+  "_buses": "The internal I2C bus on GPIO11 (SDA) / GPIO9 (SCL) carries the CST3530 (0x58), the M5IOE1 (0x4F), the M5PM1 (0x6E), the codecs, the IMU and the RTC.",
+  "buses": {
+    "i2c": {
+      "sda": 11,
+      "scl": 9
+    }
+  },
+  "chips": {
+    "display": {
+      "driver": "st7102",
+      "interface": "mipi-dsi",
+      "width": 480,
+      "height": 480,
+      "_timing": "M5Stack's factory firmware: two data lanes at 700Mbps, a 24MHz DPI clock, hsync 2/40/40 and vsync 4/8/200. The DSI PHY is powered from LDO channel 3 at 2.5V. The panel's reset, power and backlight are M5IOE1 lines, not GPIOs.",
+      "pclkHz": 24000000,
+      "hsyncPulseWidth": 2,
+      "hsyncBackPorch": 40,
+      "hsyncFrontPorch": 40,
+      "vsyncPulseWidth": 4,
+      "vsyncBackPorch": 8,
+      "vsyncFrontPorch": 200,
+      "lanes": 2,
+      "laneBitRateMbps": 700,
+      "phyLdo": {
+        "channel": 3,
+        "voltageMv": 2500
+      },
+      "scanFramebuffers": 3,
+      "_commandsInVideoMode": "Both M5Stack drivers start the DPI stream first and send the init table over it (esp_lcd_st7102's init_in_command_mode = false, M5GFX's initInCommandMode() = false).",
+      "commandsInVideoMode": true,
+      "_flipRows": "MADCTL 0x01 scans the rows bottom-up: the framebuffer stores them flipped so the picture is upright.",
+      "flipRows": true,
+      "pins": {},
+      "_initCommands": "esp_lcd_st7102's sequence as the factory firmware sends it: MADCTL and COLMOD (RGB565), the vendor table, sleep out (120ms), MADCTL, display on, tearing effect on. The MADCTL after sleep out must keep bit 0 set: on this ST7102 it sets the gate scan direction the panel's GIP timing expects (0x00 shows scanning gray lines, 0x02 bars, while every register reads healthy). Bit 1 flips the source direction freely. The factory's 0x03 shows the picture upside down, which its UI undoes with a software 180-degree turn; 0x01 here leaves only the rows mirrored, which flipRows undoes for free.",
+      "initCommands": [
+        { "command": 54, "data": [0] },
+        { "command": 58, "data": [85] },
+        { "command": 153, "data": [113, 2, 162] },
+        { "command": 153, "data": [113, 2, 163] },
+        { "command": 153, "data": [113, 2, 164] },
+        { "command": 120, "data": [33] },
+        { "command": 121, "data": [207] },
+        { "command": 176, "data": [34, 67, 30, 67, 47, 87, 87] },
+        { "command": 183, "data": [125, 125] },
+        { "command": 191, "data": [122, 122] },
+        { "command": 200, "data": [0, 0, 19, 35, 62, 0, 106, 3, 176, 6, 17, 15, 7, 133, 3, 33, 213, 1, 24, 0, 34, 86, 15, 152, 10, 50, 248, 13, 72, 15, 243, 128, 15, 172, 193, 3, 196] },
+        { "command": 201, "data": [0, 0, 19, 35, 62, 0, 106, 3, 176, 6, 17, 15, 7, 133, 3, 33, 213, 1, 24, 0, 34, 86, 15, 152, 10, 50, 248, 13, 72, 15, 243, 128, 15, 172, 193, 3, 196] },
+        { "command": 215, "data": [16, 12, 2, 25, 64, 64] },
+        { "command": 163, "data": [64, 3, 128, 207, 68, 0, 0, 0, 2, 5, 111, 111, 0, 26, 0, 69, 5, 0, 0, 0, 0, 70, 0, 0, 2, 32, 82, 0, 5, 0, 0, 255] },
+        { "command": 166, "data": [2, 0, 36, 85, 53, 0, 56, 0, 151, 151, 0, 36, 85, 54, 0, 55, 0, 151, 151, 2, 172, 81, 58, 0, 0, 0, 151, 151, 0, 172, 33, 0, 11, 0, 0, 151, 151, 0, 0, 6, 0, 0, 0, 0] },
+        { "command": 167, "data": [25, 25, 0, 100, 64, 7, 22, 64, 0, 4, 3, 151, 151, 0, 100, 64, 37, 52, 0, 0, 2, 1, 151, 151, 0, 100, 64, 75, 90, 0, 0, 2, 1, 151, 151, 0, 36, 64, 105, 120, 0, 0, 0, 0, 151, 151, 0, 68] },
+        { "command": 172, "data": [17, 8, 19, 10, 24, 26, 27, 0, 6, 3, 25, 27, 27, 27, 24, 27, 16, 9, 18, 11, 24, 26, 27, 2, 6, 1, 25, 27, 27, 27, 24, 27, 255, 103, 255, 103, 0] },
+        { "command": 173, "data": [204, 64, 70, 17, 4, 111, 111] },
+        { "command": 232, "data": [48, 7, 0, 179, 179, 156, 0, 226, 4, 0, 0, 0, 0, 239] },
+        { "command": 117, "data": [3, 4] },
+        { "command": 231, "data": [139, 60, 0, 12, 240, 93, 0, 93, 0, 93, 0, 93, 0, 255, 0, 8, 123, 0, 0, 200, 106, 90, 8, 26, 60, 0, 113, 1, 140, 1, 127, 240, 34] },
+        { "command": 233, "data": [60, 127, 8, 7, 26, 122, 34, 26, 51] },
+        { "command": 17, "data": [], "delayMs": 120 },
+        { "command": 54, "data": [1] },
+        { "command": 41, "data": [], "delayMs": 20 },
+        { "command": 53, "data": [0] },
+        { "command": 41, "data": [] }
+      ]
+    },
+    "touch": {
+      "driver": "cst3530",
+      "interface": "i2c",
+      "_pins": "INT is GPIO1 (an LP GPIO, so it can also wake the chip); reset is M5IOE1 P9.",
+      "pins": {
+        "interrupt": 1
+      },
+      "_orientation": "With the picture upright (MADCTL 0x01 plus flipRows) the CST3530's axes match the screen's as they are."
+    },
+    "_expander": "M5IOE1 at 0x4F (M5GFX's address for it on this board; M5Stack's library default is 0x6F). Lines (0-based = P1-P14): 0 audio power, 1 USB-A 5V out, 2 speaker amplifier, 3 USB-C host 5V out, 4 Grove power, 5 charge status (in), 7 touch reset, 8 backlight (PWM1), 9 LCD power, 10 LCD reset, 11 L3B rail (Ethernet PHY, IR, microSD and the touch controller's supply side), 12 card detect (in). Boot levels are the state M5Stack's factory firmware leaves it in: audio power, USB-A 5V, USB-C host 5V, Grove power, LCD power and L3B on, both resets released (open drain), the speaker amplifier off; the backlight stays dark until the first frame.",
+    "expander": {
+      "driver": "m5ioe1",
+      "interface": "i2c",
+      "address": 79,
+      "initialDirections": 12384,
+      "initialOutputs": 3995,
+      "outputs": {
+        "backlight": 8,
+        "touchReset": 7,
+        "displayReset": 10
+      }
+    },
+    "_power": "M5PM1 at 0x6E: its watchdog and I2C sleep are turned off at boot; VBAT is read from it.",
+    "power": {
+      "driver": "m5pm1",
+      "interface": "i2c"
+    }
+  },
+  "_controls": "The only button is the power key, which belongs to the M5PM1 (click: power on / reset, double click: power off).",
+  "_partitions": "16MB flash: two ~7.9MB OTA app slots (the esp32-p4 base's own table is laid out for 32MB).",
+  "partitions": {
+    "nvs": { "type": "data", "subtype": "nvs", "offset": "0x9000", "size": "0x6000" },
+    "otadata": { "type": "data", "subtype": "ota", "offset": "0xf000", "size": "0x2000" },
+    "phy_init": { "type": "data", "subtype": "phy", "offset": "0x11000", "size": "0x1000" },
+    "ota_0": { "type": "app", "subtype": "ota_0", "offset": "0x20000", "size": "0x7f0000" },
+    "ota_1": { "type": "app", "subtype": "ota_1", "offset": "0x810000", "size": "0x7f0000" }
+  }
+}

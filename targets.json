@@ -234,6 +234,16 @@
     "esptoolChip": "esp32p4",
     "ipcTaskStackSize": "4096"
   },
+  "esp32-p4-m5stack-core-p4x": {
+    "adapter": "esp32-idf",
+    "targetPath": "targets/esp32-p4/base",
+    "definition": "targets/esp32-p4/m5stack/core-p4x.json",
+    "flashSize": "16MB",
+    "appPlatform": "esp32",
+    "idfTarget": "esp32p4",
+    "esptoolChip": "esp32p4",
+    "ipcTaskStackSize": "4096"
+  },
   "esp32-p4-waveshare-knob-touch-amoled-1.75": {
     "adapter": "esp32-idf",
     "targetPath": "targets/esp32-p4/base",
