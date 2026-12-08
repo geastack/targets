@@ -7,7 +7,8 @@
 // therefore: copy the PT_LOAD segments into one PSRAM block at any address,
 // fill the GOT/PLT from the firmware's export table, and the code runs where it
 // landed. The only relocations such an object carries are R_RISCV_RELATIVE,
-// R_RISCV_32 and R_RISCV_JUMP_SLOT.
+// R_RISCV_32 and R_RISCV_JUMP_SLOT, and R_RISCV_TLS_TPREL32 for its
+// thread-local variables (see "Thread-local storage" below).
 //
 // Binding follows ELF symbol interposition with the firmware first: a symbol
 // the firmware exports wins over the program's own copy. That is what keeps one
@@ -70,6 +71,16 @@ extern "C" int lwip_close(int fd) __attribute__((weak));
 extern "C" void __register_frame_info(const void *begin, void *object);
 extern "C" void *__deregister_frame_info(const void *begin);
 extern "C" int __cxa_atexit(void (*destructor)(void *), void *object, void *dso);
+extern "C" int __cxa_thread_atexit(void (*destructor)(void *), void *object, void *dso);
+
+// The running program's own thread-local variables, in every task's TLS block
+// (see "Thread-local storage" in the loader below). Exported: its entry gives
+// its offset in the firmware's TLS segment. The firmware's own code reaches it
+// local-exec, so &geapp_program_tls is the current task's area.
+constexpr std::size_t kGeappProgramTlsBytes = 64;
+extern "C" {
+alignas(16) __attribute__((used)) thread_local unsigned char geapp_program_tls[kGeappProgramTlsBytes];
+}
 
 namespace gea::platform::geapp {
 
@@ -112,7 +123,9 @@ constexpr std::uintptr_t kCodeOffset = 0;
 constexpr std::uint32_t kPfExecute = 1;
 constexpr std::uint32_t kPtLoad = 1;
 constexpr std::uint32_t kPtDynamic = 2;
+constexpr std::uint32_t kPtTls = 7;
 constexpr std::uint32_t kPtGnuEhFrame = 0x6474e550;
+constexpr unsigned char kTypeTls = 6;  // STT_TLS
 
 constexpr std::int32_t kDtNull = 0;
 constexpr std::int32_t kDtNeeded = 1;
@@ -138,6 +151,7 @@ constexpr std::uint32_t kRelRtld = 2;
 constexpr std::uint32_t kRelGlobDat = 3;
 constexpr std::uint32_t kRelJumpSlot = 4;
 constexpr std::uint32_t kRelRelative = 5;
+constexpr std::uint32_t kRelTpOffset = 53;  // R_XTENSA_TLS_TPOFF
 constexpr bool kRelInPlace = true;
 #else
 constexpr std::uint32_t kRelNone = 0;
@@ -146,6 +160,7 @@ constexpr std::uint32_t kRelRtld = 0x100;     // none on RISC-V
 constexpr std::uint32_t kRelGlobDat = 0x101;  // none on RISC-V
 constexpr std::uint32_t kRelRelative = 3;
 constexpr std::uint32_t kRelJumpSlot = 5;
+constexpr std::uint32_t kRelTpOffset = 10;  // R_RISCV_TLS_TPREL32
 constexpr bool kRelInPlace = false;
 #endif
 
@@ -205,6 +220,16 @@ struct AtExit {
 	void *object;
 };
 
+// A destructor a program registered for one of its own thread-local objects
+// (__cxa_thread_atexit), with the task it belongs to and that task's program
+// area (see "Thread-local storage").
+struct ThreadExit {
+	TaskHandle_t task;
+	void (*destructor)(void *);
+	void *object;
+	std::uintptr_t area;
+};
+
 // An RTOS task a program created, deleted with the program if still alive.
 struct OwnedTask {
 	TaskHandle_t handle;
@@ -236,6 +261,10 @@ struct Module {
 	FrameObject frameObject{};
 	bool framesRegistered = false;
 	std::vector<AtExit> atExit;
+	// Its PT_TLS segment's size: 0 when it has no thread-local variables of
+	// its own.
+	std::uint32_t threadLocalSize = 0;
+	std::vector<ThreadExit> threadExits;
 	std::vector<OwnedTask> tasks;
 	std::vector<QueueHandle_t> queues;
 	// What the program's own code allocated or opened and has not given back
@@ -256,6 +285,14 @@ namespace {
 // its own, to run when it unloads rather than never (the firmware never exits).
 Module *g_constructing = nullptr;
 std::vector<Module *> g_modules;
+// The constructed program whose thread-local variables geapp_program_tls holds.
+Module *g_threadLocalOwner = nullptr;
+// The program between finalize() and release(): its memory is about to be
+// given back (gea_program_memory_retiring), with its heap blocks sorted by
+// address once someone asks.
+Module *g_retiring = nullptr;
+std::vector<std::pair<std::uintptr_t, std::uint32_t>> g_retiringBlocks;
+bool g_retiringBlocksReady = false;
 
 bool inCode(const Module &module, std::uint32_t offset)
 {
@@ -343,15 +380,30 @@ void forgetTask(TaskHandle_t handle)
 			}
 }
 
+void endThreadLocals(Module *module, TaskHandle_t task, bool run);
+
+// A task deleting itself runs the destructors of its program thread-locals
+// first, as a thread does when it exits; another task's are dropped (its
+// stack, where they live, goes with it; what they held is the program's and
+// is reclaimed when it unloads).
+void endDeletedTaskThreadLocals(TaskHandle_t handle)
+{
+	if (!g_threadLocalOwner) return;
+	const TaskHandle_t current = xTaskGetCurrentTaskHandle();
+	endThreadLocals(g_threadLocalOwner, handle ? handle : current, !handle || handle == current);
+}
+
 extern "C" void geapp_vTaskDelete(TaskHandle_t handle)
 {
 	forgetTask(handle);
+	endDeletedTaskThreadLocals(handle);
 	vTaskDelete(handle);
 }
 
 extern "C" void geapp_vTaskDeleteWithCaps(TaskHandle_t handle)
 {
 	forgetTask(handle);
+	endDeletedTaskThreadLocals(handle);
 	vTaskDeleteWithCaps(handle);
 }
 
@@ -456,6 +508,125 @@ void recordBlock(const void *returnAddress, void *block, std::size_t size)
 [[maybe_unused]] void trackBlocks(Module *, bool) {}
 void recordBlock(const void *, void *, std::size_t) {}
 #endif
+
+// ---- Thread-local storage ---------------------------------------------------
+//
+// A program's thread_local variables are compiled initial-exec
+// (geapp_tls.specs): code reaches one at the thread pointer plus an offset it
+// reads from its GOT, which relocate() writes (R_RISCV_TLS_TPREL32,
+// R_XTENSA_TLS_TPOFF). Every task's TLS block is a copy of the firmware's
+// segment, so an offset can only name something in that block:
+//  - a variable the firmware exports (a header-inline static the runtime
+//    shares, such as the active realm, or errno) binds to the firmware's own,
+//    as every other symbol does: its export entry is its offset in the
+//    firmware's TLS segment, tagged kTlsExportTag;
+//  - the program's own live in geapp_program_tls, the area every task's block
+//    reserves for the running program, at their offsets in the program's
+//    PT_TLS segment. A new task's area is zero, so that segment must have no
+//    initial values and must fit (map() refuses it otherwise).
+// The running program owns the area: construct() clears the constructing
+// task's, and finalize() runs the destructors its thread-locals registered
+// and clears the area of every task that registered one. A program-only
+// thread_local with no destructor, set on a firmware task other than the one
+// that constructed the program, is not cleared.
+
+void fail(char *error, std::size_t errorSize, const char *format, ...);
+
+std::uintptr_t threadPointer()
+{
+	std::uintptr_t pointer;
+#if GEAPP_XTENSA
+	asm volatile("rur.threadptr %0" : "=r"(pointer));
+#else
+	asm volatile("mv %0, tp" : "=r"(pointer));
+#endif
+	return pointer;
+}
+
+std::uintptr_t programTlsArea() { return reinterpret_cast<std::uintptr_t>(geapp_program_tls); }
+
+// geapp_program_tls's offset from the thread pointer: the same in every task.
+std::uint32_t programTlsOffset() { return static_cast<std::uint32_t>(programTlsArea() - threadPointer()); }
+
+// The thread-pointer offset a TLS relocation against symbol `index` writes
+// (before its addend).
+bool resolveThreadLocal(const Module &module, std::uint32_t index, std::uint32_t &out, char *error, std::size_t errorSize)
+{
+	const std::uint32_t area = programTlsOffset();
+	if (index == 0) {
+		// The addend is the offset in the program's own segment.
+		out = area;
+		return true;
+	}
+	if (index >= module.symbolCount) {
+		fail(error, errorSize, "symbol index %u out of range", static_cast<unsigned>(index));
+		return false;
+	}
+	const Symbol &symbol = module.symbols[index];
+	const char *name = module.strings + symbol.name;
+	if (const std::uintptr_t exported = findExport(name)) {
+		const std::uintptr_t anchor = findExport("geapp_program_tls");
+		if (!(exported & kTlsExportTag)) {
+			fail(error, errorSize, "%s is thread-local in the app but not in this firmware; rebuild the app", name);
+			return false;
+		}
+		if (!(anchor & kTlsExportTag)) {
+			fail(error, errorSize, "this firmware does not export its thread-local storage; rebuild Home");
+			return false;
+		}
+		// Both are offsets in the firmware's segment; the area's is known.
+		out = area + static_cast<std::uint32_t>((exported & ~kTlsExportTag) - (anchor & ~kTlsExportTag));
+		return true;
+	}
+	if (symbol.shndx != kShnUndef && (symbol.info & 0xf) == kTypeTls && symbol.value + symbol.size <= module.threadLocalSize) {
+		out = area + symbol.value;
+		return true;
+	}
+	fail(error, errorSize, "unresolved thread-local symbol %s", name);
+	return false;
+}
+
+// Bound in place of __cxa_thread_atexit for every program. A destructor for
+// an object in the program's area runs when its task deletes itself or when
+// the program unloads, never later from code that is gone; anything else (a
+// firmware thread-local the program's code constructed first) is the
+// firmware's, as for geapp_cxa_atexit.
+extern "C" int geapp_cxa_thread_atexit(void (*destructor)(void *), void *object, void *dso)
+{
+	const std::uintptr_t area = programTlsArea();
+	const std::uintptr_t at = reinterpret_cast<std::uintptr_t>(object);
+	if (at >= area && at < area + kGeappProgramTlsBytes) {
+		OwnGuard guard;
+		if (g_threadLocalOwner) {
+			g_threadLocalOwner->threadExits.push_back({xTaskGetCurrentTaskHandle(), destructor, object, area});
+			return 0;
+		}
+	}
+	return __cxa_thread_atexit(destructor, object, dso);
+}
+
+// Takes `task`'s thread-exit destructors off the program's record; with
+// `run`, runs them newest first on the calling thread and clears that task's
+// area after them.
+void endThreadLocals(Module *module, TaskHandle_t task, bool run)
+{
+	std::vector<ThreadExit> exits;
+	{
+		OwnGuard guard;
+		auto &all = module->threadExits;
+		for (auto it = all.begin(); it != all.end();) {
+			if (it->task == task) {
+				exits.push_back(*it);
+				it = all.erase(it);
+			} else {
+				++it;
+			}
+		}
+	}
+	if (!run || exits.empty()) return;
+	for (auto it = exits.rbegin(); it != exits.rend(); ++it) it->destructor(it->object);
+	std::memset(reinterpret_cast<void *>(exits.front().area), 0, kGeappProgramTlsBytes);
+}
 
 }  // namespace
 }  // namespace gea::platform::geapp
@@ -734,6 +905,7 @@ std::uintptr_t specialSymbol(const char *name)
 	};
 	static const Special specials[] = {
 		{"__cxa_atexit", reinterpret_cast<std::uintptr_t>(&geapp_cxa_atexit)},
+		{"__cxa_thread_atexit", reinterpret_cast<std::uintptr_t>(&geapp_cxa_thread_atexit)},
 		{"xTaskCreatePinnedToCore", reinterpret_cast<std::uintptr_t>(&geapp_xTaskCreatePinnedToCore)},
 		{"xTaskCreatePinnedToCoreWithCaps", reinterpret_cast<std::uintptr_t>(&geapp_xTaskCreatePinnedToCoreWithCaps)},
 		{"vTaskDelete", reinterpret_cast<std::uintptr_t>(&geapp_vTaskDelete)},
@@ -800,6 +972,10 @@ bool resolve(Module &module, std::uint32_t index, std::uintptr_t &out, char *err
 		return true;
 	}
 	if (const std::uintptr_t exported = findExport(name)) {
+		if (exported & kTlsExportTag) {
+			fail(error, errorSize, "%s is thread-local in this firmware but not in the app; rebuild the app", name);
+			return false;
+		}
 		out = exported;
 		return true;
 	}
@@ -847,6 +1023,16 @@ bool relocate(Module &module, std::uint32_t tableOffset, std::uint32_t tableSize
 			// A jump slot holds the lazy resolver's stub until bound: overwrite it.
 			const std::uint32_t addend = type == kRelJumpSlot ? (kRelInPlace ? rela.addend : 0) : held + rela.addend;
 			*target = static_cast<std::uint32_t>(value + addend);
+			break;
+		}
+		case kRelTpOffset: {
+			std::uint32_t offset = 0;
+			if (!resolveThreadLocal(module, symbolIndex, offset, error, errorSize)) return false;
+			if (symbolIndex == 0 && static_cast<std::uint32_t>(rela.addend) >= module.threadLocalSize) {
+				fail(error, errorSize, "thread-local relocation at 0x%x outside the app's TLS segment", static_cast<unsigned>(rela.offset));
+				return false;
+			}
+			*target = offset + static_cast<std::uint32_t>(rela.addend);
 			break;
 		}
 		default:
@@ -1025,6 +1211,7 @@ Module *map(const char *path, std::uint32_t offset, std::uint32_t length, char *
 	std::uint32_t span = 0, codeStart = 0, codeEnd = 0;
 	const ProgramHeader *dynamic = nullptr;
 	const ProgramHeader *ehFrameHeader = nullptr;
+	const ProgramHeader *threadLocals = nullptr;
 	for (int i = 0; i < header.phnum; ++i) {
 		const ProgramHeader &program = programs[i];
 		if (program.type == kPtLoad) {
@@ -1042,11 +1229,21 @@ Module *map(const char *path, std::uint32_t offset, std::uint32_t length, char *
 			dynamic = &program;
 		} else if (program.type == kPtGnuEhFrame) {
 			ehFrameHeader = &program;
+		} else if (program.type == kPtTls) {
+			threadLocals = &program;
 		}
 	}
 	if (span == 0 || !dynamic) {
 		std::fclose(file);
 		fail(error, errorSize, "%s has no loadable image or no dynamic section", path);
+		return nullptr;
+	}
+	if (threadLocals && (threadLocals->memsz > kGeappProgramTlsBytes || threadLocals->align > 16 ||
+	                     threadLocals->filesz > threadLocals->memsz || threadLocals->vaddr + threadLocals->filesz > span)) {
+		std::fclose(file);
+		fail(error, errorSize, "%s needs %u bytes of thread-local storage aligned to %u; apps get %u aligned to 16", path,
+		     static_cast<unsigned>(threadLocals->memsz), static_cast<unsigned>(threadLocals->align),
+		     static_cast<unsigned>(kGeappProgramTlsBytes));
 		return nullptr;
 	}
 	if (const std::size_t room = freeProgramMemory(); span > room) {
@@ -1085,6 +1282,17 @@ Module *map(const char *path, std::uint32_t offset, std::uint32_t length, char *
 		}
 	}
 	std::fclose(file);
+	if (threadLocals) {
+		// Every task's area starts zero: there is nowhere to copy initial values from.
+		const std::uint8_t *initial = module->image + threadLocals->vaddr;
+		for (std::uint32_t i = 0; i < threadLocals->filesz; ++i)
+			if (initial[i]) {
+				fail(error, errorSize, "%s has thread-local variables with initial values; an app's must start zero", path);
+				destroy(module);
+				return nullptr;
+			}
+		module->threadLocalSize = threadLocals->memsz;
+	}
 
 	std::uint32_t symbolTable = 0, stringTable = 0, hashTable = 0;
 	std::uint32_t rela = 0, relaSize = 0, jmpRel = 0, pltRelSize = 0;
@@ -1182,6 +1390,12 @@ void construct(Module *module)
 	}
 	if (module->blockSlots) trackBlocks(module, true);
 #endif
+	if (module->threadLocalSize) {
+		if (g_threadLocalOwner && g_threadLocalOwner != module)
+			ESP_LOGE(kTag, "two running apps have thread-local variables; they share one area");
+		g_threadLocalOwner = module;
+		std::memset(reinterpret_cast<void *>(programTlsArea()), 0, kGeappProgramTlsBytes);
+	}
 	g_constructing = module;
 	const auto *constructors = reinterpret_cast<void (*const *)()>(module->image + module->initArray);
 	for (std::uint32_t i = 0; i < module->initArraySize / sizeof(void *); ++i)
@@ -1224,12 +1438,15 @@ void finalize(Module *module)
 {
 	if (!module) return;
 	g_pending = ReleaseReport{};
+	g_retiring = module;
+	g_retiringBlocksReady = false;
 	g_pending.tasks = static_cast<unsigned>(module->tasks.size());
 	// Its tasks go first: none may run the program's code while its statics
 	// are destroyed, nor after. Its queues outlive the destructors, which may
 	// still signal or take them.
 	for (const OwnedTask &task : module->tasks) {
 		ESP_LOGI(kTag, "deleting program task %s", pcTaskGetName(task.handle));
+		endThreadLocals(module, task.handle, false);
 		if (task.withCaps) vTaskDeleteWithCaps(task.handle);
 		else vTaskDelete(task.handle);
 	}
@@ -1256,6 +1473,13 @@ void finalize(Module *module)
 			drainTimerCommands();
 		}
 		module->rtosTimers.clear();
+	}
+	// Thread-locals before statics, as at exit. What is left was registered on
+	// firmware tasks, which outlive the program; they run here.
+	while (!module->threadExits.empty()) endThreadLocals(module, module->threadExits.back().task, true);
+	if (g_threadLocalOwner == module) {
+		std::memset(reinterpret_cast<void *>(programTlsArea()), 0, kGeappProgramTlsBytes);
+		g_threadLocalOwner = nullptr;
 	}
 	for (auto it = module->atExit.rbegin(); it != module->atExit.rend(); ++it) it->destructor(it->object);
 	module->atExit.clear();
@@ -1311,6 +1535,11 @@ namespace {
 
 void forgetModule(Module *module)
 {
+	if (g_retiring == module) {
+		g_retiring = nullptr;
+		g_retiringBlocksReady = false;
+		std::vector<std::pair<std::uintptr_t, std::uint32_t>>().swap(g_retiringBlocks);
+	}
 	for (auto it = g_modules.begin(); it != g_modules.end(); ++it) {
 		if (*it == module) {
 			g_modules.erase(it);
@@ -1405,9 +1634,45 @@ void unload(Module *module)
 	release(module);
 }
 
+// Asked by the runtime when a program retires (gea_runtime.h,
+// gea_cpp_retire_finalized_program): whether `address` is in the image or the
+// heap blocks of the program being unloaded, which release() gives back while
+// the runtime's side tables may still be keyed by them.
+extern "C" bool gea_program_memory_retiring(const void *address)
+{
+	Module *module = g_retiring;
+	if (!module || !address) return false;
+	if (contains(module, address)) return true;
+#if CONFIG_HEAP_USE_HOOKS
+	if (!module->blockSlots) return false;
+	if (!g_retiringBlocksReady) {
+		// Reserved first: the copy runs under the heap lock, which no
+		// allocation may take.
+		g_retiringBlocks.clear();
+		g_retiringBlocks.reserve(module->blocks.count() + 64);
+		portENTER_CRITICAL(&g_heapMux);
+		module->blocks.forEach([](std::uintptr_t key, std::uint32_t size) {
+			if (g_retiringBlocks.size() < g_retiringBlocks.capacity()) g_retiringBlocks.emplace_back(key, size);
+		});
+		portEXIT_CRITICAL(&g_heapMux);
+		std::sort(g_retiringBlocks.begin(), g_retiringBlocks.end());
+		g_retiringBlocksReady = true;
+	}
+	const std::uintptr_t at = reinterpret_cast<std::uintptr_t>(address);
+	auto after = std::upper_bound(g_retiringBlocks.begin(), g_retiringBlocks.end(), at,
+		[](std::uintptr_t value, const std::pair<std::uintptr_t, std::uint32_t> &block) { return value < block.first; });
+	if (after == g_retiringBlocks.begin()) return false;
+	--after;
+	return at < after->first + after->second;
+#else
+	return false;
+#endif
+}
+
 std::uintptr_t firmwareSymbol(const char *name)
 {
-	return findExport(name);
+	const std::uintptr_t address = findExport(name);
+	return address & kTlsExportTag ? 0 : address;
 }
 
 bool contains(const Module *module, const void *address)

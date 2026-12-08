@@ -18,6 +18,33 @@
 #include <mutex>
 
 namespace {
+
+// ESP-SR's AEC allocates some of its internal FFT buffers with plain internal
+// caps, ignoring aec_config_t::caps. On chips whose internal heap includes LP
+// RAM (the S31's 0x2E000000 window) one of those buffers can land there, and
+// esp-sr's vector memcpy (dl_esp32p4_sr_memcpy) faults on LP RAM: a load
+// access fault inside esp_aec3_dlfft_process the first time audio runs. While
+// the AEC is created, every free LP RAM block is held so its buffers come from
+// HP RAM or PSRAM, then released again for everyone else.
+aec_handle_t *createAecOutsideLpRam(aec_config_t *config) {
+#ifdef MALLOC_CAP_RTCRAM
+  constexpr int kMaxFenceBlocks = 32;
+  void *fence[kMaxFenceBlocks];
+  int held = 0;
+  while (held < kMaxFenceBlocks) {
+    const size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_RTCRAM);
+    if (largest < 8) break;
+    void *block = heap_caps_malloc(largest, MALLOC_CAP_RTCRAM);
+    if (!block) break;
+    fence[held++] = block;
+  }
+  aec_handle_t *handle = aec_create_from_config(config);
+  while (held > 0) heap_caps_free(fence[--held]);
+  return handle;
+#else
+  return aec_create_from_config(config);
+#endif
+}
 constexpr uint32_t kMaxFrame = 512, kDmaFrames = 240, kCaptureRing = 1024;
 portMUX_TYPE dmaMux = portMUX_INITIALIZER_UNLOCKED;
 int16_t dmaMic[kCaptureRing]{}, dmaMic2[kCaptureRing]{}, dmaRef[kCaptureRing]{};
@@ -177,7 +204,7 @@ bool geaAudioAecStart(bool useHardwareReference, float gain, bool aggressiveNlp,
   config.nlp_level = static_cast<aec_nlp_level_t>(experimentNlpLevel);
   experimentAecConfig = config;
 #endif
-  aec = aec_create_from_config(&config);
+  aec = createAecOutsideLpRam(&config);
   if (!aec) {
     ESP_LOGE("gea_aec", "ESP-SR AEC allocation failed");
     heap_caps_free(scratch);
@@ -548,7 +575,7 @@ bool geaAudioAecConfigure(const char *key, float value) {
     if (aec) {
       auto config = experimentAecConfig;
       config.nlp_level = static_cast<aec_nlp_level_t>(number);
-      auto *replacement = aec_create_from_config(&config);
+      auto *replacement = createAecOutsideLpRam(&config);
       if (!replacement) return false;
       if (size_t(aec_get_chunksize(replacement)) != frameSize) { aec_destroy(replacement); return false; }
       aec_destroy(aec);
