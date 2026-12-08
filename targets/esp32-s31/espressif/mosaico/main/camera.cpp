@@ -18,8 +18,11 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "esp_heap_caps.h"
 #include "freertos/task.h"
 #include "mosaico_module_camera.h"
+#include "bsp/subboard.h"
+#include "driver/i2c_master.h"
 
 namespace gea::platform::camera {
 namespace {
@@ -156,7 +159,8 @@ public:
       self.latest.swap(url);
     }
     xSemaphoreGive(self.exited);
-    vTaskDelete(nullptr);
+    // Created WithCaps (PSRAM stack): plain vTaskDelete would leak it.
+    vTaskDeleteWithCaps(nullptr);
   }
 
   void closeResources() {
@@ -210,8 +214,24 @@ public:
     // either sensor's UYVY default, then downsample for upload on this worker.
     // Keep the SDK's 1000ms deadline: stream startup dequeues the first
     // frame too, and the SC101IOT does not reliably deliver it within 100ms.
-    auto result = mosaico_camera_new(&config, &camera);
-    if (result == ESP_OK) result = mosaico_camera_open(camera);
+    // The module bus (SCCB plus the module EEPROM, internal pull-ups only)
+    // occasionally hangs mid-way through the sensor's register table: the
+    // sensor is detected, then a write times out with the bus still busy.
+    // Opening tears everything down on failure, so clock the bus free and try
+    // again before reporting the camera unavailable.
+    constexpr int kOpenAttempts = 3;
+    esp_err_t result = ESP_FAIL;
+    for (int attempt = 1; attempt <= kOpenAttempts; ++attempt) {
+      result = mosaico_camera_new(&config, &camera);
+      if (result == ESP_OK) result = mosaico_camera_open(camera);
+      if (result == ESP_OK || result == ESP_ERR_NO_MEM || result == ESP_ERR_NOT_SUPPORTED ||
+          result == ESP_ERR_INVALID_STATE || result == ESP_ERR_NOT_FOUND || attempt == kOpenAttempts) break;
+      ESP_LOGW(kTag, "Camera open attempt %d failed (%s); resetting the module I2C bus", attempt, esp_err_to_name(result));
+      closeResources();
+      if (camera) break;
+      if (i2c_master_bus_handle_t bus = bsp_subboard_get_i2c_bus()) i2c_master_bus_reset(bus);
+      vTaskDelay(pdMS_TO_TICKS(50));
+    }
     mosaico_camera_info_t info{};
     if (result == ESP_OK) result = mosaico_camera_get_info(camera, &info);
     if (result == ESP_OK) {
@@ -243,7 +263,11 @@ public:
     if (!exited) { closeResources(); return false; }
     running.store(true);
     TaskHandle_t worker = nullptr;
-    if (xTaskCreatePinnedToCore(captureTask, "gea_camera", 6144, this, 2, &worker, 1) != pdPASS) {
+    // Capture and the hardware JPEG encoder never touch flash, so the stack
+    // lives in PSRAM: the internal DMA heap is what the camera's own DVP
+    // descriptors and the codec's I2S rings must share.
+    if (xTaskCreatePinnedToCoreWithCaps(captureTask, "gea_camera", 6144, this, 2, &worker, 1,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
       // No worker exists to signal the completion semaphore.
       vSemaphoreDelete(exited); exited = nullptr;
       closeResources();

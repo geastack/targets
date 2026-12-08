@@ -4,6 +4,7 @@
 #if GEA_BOARD_HAS_EXPANDER
 #include "chip_bindings/expanders/io_expander.h"
 #endif
+#include "display.h"
 #include "audio/es8311/es8311.h"
 
 #include "i2c.h"
@@ -450,7 +451,33 @@ private:
   }
 #endif
 
+  // Both I2S rings at their largest slot layout (four 16-bit TDM slots),
+  // plus descriptors and alignment.
+  static constexpr std::size_t kI2sDmaReserveBytes =
+      2u * GEA_AUDIO_DMA_DESCRIPTORS * GEA_AUDIO_DMA_FRAMES * 8u + 2048u;
+
+  // The I2S rings must be internal DMA RAM, which the display's flush
+  // pipeline sizes itself into at boot. Under a Home that leaves too little
+  // for them (ESP_ERR_NO_MEM in i2s_alloc_dma_desc). The pipeline is the
+  // elastic consumer: ask it to give the rings' size back, as Wi-Fi bring-up
+  // does, wait for the frame task to apply it, and allocate again. Releasing
+  // the reservation afterwards lets the pipeline grow into what remains.
   esp_err_t initI2s(int sampleRate) {
+    esp_err_t err = initI2sOnce(sampleRate);
+    if (err != ESP_ERR_NO_MEM) return err;
+    using ::gea::platform::display::Display;
+    const int before = Display::flushBufferBytes();
+    Display::reserveInternal(kI2sDmaReserveBytes);
+    for (int waited = 0; before > 0 && waited < 50 && Display::flushBufferBytes() == before; ++waited)
+      vTaskDelay(pdMS_TO_TICKS(10));
+    err = initI2sOnce(sampleRate);
+    Display::reserveInternal(0);
+    if (err == ESP_OK)
+      ESP_LOGI(kTag, "I2S DMA allocated after the display released internal RAM (staging %d -> %d bytes)", before, Display::flushBufferBytes());
+    return err;
+  }
+
+  esp_err_t initI2sOnce(int sampleRate) {
     if (txChannel_ && i2sDataIf_) {
       if (i2sSampleRate_ == sampleRate) return ESP_OK;
       return reconfigureI2sClock(sampleRate);

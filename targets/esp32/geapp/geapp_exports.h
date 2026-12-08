@@ -56,7 +56,12 @@ constexpr std::uint64_t exportHash(const char *name)
 	return hash;
 }
 
-// The firmware address of `name`, or 0 when the firmware does not export it.
+// An export entry for a thread-local variable holds its offset in the
+// firmware's TLS segment with this bit set (no firmware address has it).
+inline constexpr std::uintptr_t kTlsExportTag = 0x80000000u;
+
+// The firmware address of `name` (or, tagged kTlsExportTag, its TLS offset),
+// or 0 when the firmware does not export it.
 std::uintptr_t findExport(const char *name);
 std::uint32_t exportCount();
 std::uint32_t layoutCount();
