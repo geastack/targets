@@ -113,15 +113,26 @@ function readSections(elf, readelf) {
   return sections
 }
 
+// A thread-local variable's entry is its offset in Home's TLS segment with
+// this bit set (geapp_exports.h kTlsExportTag): the loader binds a program's
+// TLS relocations to it. No firmware address has the bit.
+export const TLS_EXPORT_TAG = 0x80000000
+
 export function exportedSymbols(symbols) {
   const byName = new Map()
   for (const symbol of symbols) {
     // UNIQUE: a header-inline function's static local, the singleton programs must share.
     if (symbol.bind !== 'GLOBAL' && symbol.bind !== 'WEAK' && symbol.bind !== 'UNIQUE') continue
-    if (symbol.ndx === 'UND' || symbol.value === 0) continue
-    if (symbol.type === 'FILE' || symbol.type === 'SECTION' || symbol.type === 'TLS') continue
-    if (!isExportable(symbol.name)) continue
-    if (!byName.has(symbol.name)) byName.set(symbol.name, symbol.value)
+    if (symbol.ndx === 'UND' || symbol.type === 'FILE' || symbol.type === 'SECTION') continue
+    if (!isExportable(symbol.name) || byName.has(symbol.name)) continue
+    if (symbol.type === 'TLS') {
+      // Offset 0 is a real variable (errno).
+      byName.set(symbol.name, (TLS_EXPORT_TAG | symbol.value) >>> 0)
+      continue
+    }
+    if (symbol.value === 0) continue
+    if (symbol.value & TLS_EXPORT_TAG) throw new Error(`${symbol.name} at 0x${symbol.value.toString(16)} collides with the TLS export tag`)
+    byName.set(symbol.name, symbol.value)
   }
   return byName
 }

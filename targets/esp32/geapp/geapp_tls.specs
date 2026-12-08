@@ -1,0 +1,15 @@
+# A loaded program's thread-local variables (see geapp_loader.cpp, "TLS").
+# picolibc.specs forces -ftls-model=local-exec unless a bare -ftls-model is
+# given, and its %{!ftls-model:...} test never matches -ftls-model=<model>, so
+# a program's own flag loses. Local-exec offsets are fixed at link time, which
+# a shared object cannot have; initial-exec reads each offset from the GOT,
+# where the loader writes it. Load this after picolibc.specs.
+
+%rename cc1 geapp_tls_cc1
+%rename cc1plus geapp_tls_cc1plus
+
+*cc1:
+%(geapp_tls_cc1) -ftls-model=initial-exec
+
+*cc1plus:
+%(geapp_tls_cc1plus) -ftls-model=initial-exec

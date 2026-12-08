@@ -2,6 +2,7 @@
 // variants of one "Home" (VARIANT): the base, a compatible change, a layout
 // break and a signature break. Rebuild the fixtures with ./build.sh.
 #include <stdint.h>
+#include <stdio.h>
 
 namespace gea {
 
@@ -99,4 +100,10 @@ int cipherAlg(const Cipher &cipher) { return cipher.alg + cipher.iv[0]; }
 #if VARIANT == 1
 void extra(Extra *e) { e->value = 1; }
 #endif
+}  // namespace gea
+
+// GCC rewrites this printf into fputc and describes the call with a typeless
+// __builtin_fputc declaration (linkage name fputc), which is no signature.
+namespace gea {
+void say(FILE *stream, int c) { fprintf(stream, "%c", c); }
 }  // namespace gea

@@ -51,6 +51,9 @@ for (const arch of ['riscv32', 'xtensa']) {
   assert.match(base.texts.get('gea::Holder'), /m pair@\d+ \{struct size=4;m a@0 short int;m b@2 short int\}/, `${arch}: an unnamed member type`)
   assert.equal(base.texts.get('_ZN3gea4makeEi'), 'fn(int)->int', `${arch}: make's signature`)
   assert.equal(base.texts.get('_ZN3gea7counterE'), 'var int', `${arch}: counter's type`)
+  // say's fprintf becomes fputc, described only by GCC's typeless
+  // __builtin_fputc declaration: that is no signature for fputc.
+  assert.equal(base.texts.get('fputc'), undefined, `${arch}: a builtin declaration records no signature`)
   assert.equal(base.texts.get('_ZN3gea4drawERNS_6HolderEPKNS_5ShapeE'), 'fn(gea::Holder&,const gea::Shape*)->void', `${arch}: draw's signature`)
 
   // Spellings of one ABI: a parameter's top-level const and an Mbed TLS
