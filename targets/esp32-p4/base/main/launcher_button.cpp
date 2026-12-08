@@ -61,6 +61,11 @@ public:
 	void start()
 	{
 		if (task_) return;
+		// A board whose only button belongs to its PMIC (the M5Stack CoreP4X's
+		// power key) has no launcher GPIO.
+		if constexpr (kGpio < 0) {
+			return;
+		} else {
 		if (!gea::host::system::installed()) {
 			ESP_LOGW(kTag, "BOOT launcher button disabled: no system shell");
 			return;
@@ -74,7 +79,7 @@ public:
 		gpio_reset_pin(kGpio);
 
 		gpio_config_t config = {
-			.pin_bit_mask = 1ULL << kGpio,
+			.pin_bit_mask = 1ULL << static_cast<unsigned>(kGpio),
 			.mode = GPIO_MODE_INPUT,
 			// An active-low button needs the pull-up; an active-high one is
 			// driven both ways by its inverter, as Waveshare's firmware reads it.
@@ -115,6 +120,7 @@ public:
 #if GEA_EMBEDDED_HEAP_DIAGNOSTICS_LOG
 		logInternalHeap("launcher_button:after_start");
 #endif
+		}
 	}
 
 private:

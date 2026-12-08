@@ -164,6 +164,16 @@ namespace {
 constexpr const char *kTag = "rgb_panel";
 constexpr int kWidth = gea::platform::display::kWidth;
 constexpr int kHeight = gea::platform::display::kHeight;
+// A panel that scans its rows bottom-up (GEA_EMBEDDED_DISPLAY_FLIP_ROWS) holds
+// logical row y at physical framebuffer row kHeight - 1 - y: the draw canvases
+// store rows that way (Canvas::setFlipRows) and every copy here maps through
+// flipRow / mapRow.
+#if GEA_EMBEDDED_DISPLAY_FLIP_ROWS
+constexpr bool kFlipRows = true;
+#else
+constexpr bool kFlipRows = false;
+#endif
+constexpr int flipRow(int y) { return kFlipRows ? kHeight - 1 - y : y; }
 constexpr std::size_t kPixelCount = static_cast<std::size_t>(kWidth) * static_cast<std::size_t>(kHeight);
 constexpr std::size_t kFramebufferBytes = kPixelCount * sizeof(std::uint16_t);
 #ifdef GEA_EMBEDDED_DISPLAY_RGB_PCLK_HZ
@@ -379,6 +389,11 @@ std::size_t g_internalCacheHeadroom = 0;
 		(void)buffer; (void)x0; (void)y0; (void)x1; (void)y1;
 #else
 		if (!buffer || !clipRect(&x0, &y0, &x1, &y1)) return;
+		if (kFlipRows) {  // logical rows [y0, y1] are physical rows [flip(y1), flip(y0)]
+			const int top = flipRow(y1);
+			y1 = flipRow(y0);
+			y0 = top;
+		}
 		const std::size_t begin = static_cast<std::size_t>(y0) * kWidth + static_cast<std::size_t>(x0);
 		const std::size_t end = static_cast<std::size_t>(y1) * kWidth + static_cast<std::size_t>(x1) + 1;
 		if (end <= begin || end > kPixelCount) return;
@@ -542,10 +557,10 @@ ScanMap g_scanMap;
 
 __attribute__((always_inline)) inline int mapRow(const ScanMap &m, int y)
 {
-	if (m.h <= 0 || y < m.y || y >= m.y + m.h) return y;
+	if (m.h <= 0 || y < m.y || y >= m.y + m.h) return flipRow(y);
 	int rel = y - m.y + m.off;
 	if (rel >= m.h) rel -= m.h;
-	return m.y + rel;
+	return flipRow(m.y + rel);
 }
 
 int normOffset(int value, int h) { return h > 0 ? ((value % h) + h) % h : 0; }
@@ -555,8 +570,14 @@ std::uint16_t *drawRow(int y) { return g_drawFramebuffer + static_cast<std::size
 void applyCanvasMap()
 {
 	const ScanMap &m = g_map[g_drawIndex];
-	if (g_canvas.pixels() == g_drawFramebuffer) g_canvas.setScrollRegion(m.y, m.h, m.off);
-	if (g_workerCanvas.pixels() == g_drawFramebuffer) g_workerCanvas.setScrollRegion(m.y, m.h, m.off);
+	if (g_canvas.pixels() == g_drawFramebuffer) {
+		g_canvas.setScrollRegion(m.y, m.h, m.off);
+		g_canvas.setFlipRows(kFlipRows);
+	}
+	if (g_workerCanvas.pixels() == g_drawFramebuffer) {
+		g_workerCanvas.setScrollRegion(m.y, m.h, m.off);
+		g_workerCanvas.setFlipRows(kFlipRows);
+	}
 }
 
 // When the panel last started displaying a frame, and when the bounce ISR last
@@ -1325,9 +1346,9 @@ void patchRect(const StaleRect &r)
 	// the DMA copies it (see dmaScrollCopy). A gesture's first frame patches the
 	// whole stale buffer, 16 ms on the CPU and 5.5 ms this way.
 	constexpr int kMinDmaRows = 16;
-	if (r.x0 == 0 && r.x1 == kWidth - 1 && r.y1 - r.y0 + 1 >= kMinDmaRows && mapRow(ms, r.y0) == r.y0 && mapRow(md, r.y0) == r.y0 &&
-	    mapRow(ms, r.y1) == r.y1 && mapRow(md, r.y1) == r.y1 && (ms.h == 0 || ms.off == 0) && (md.h == 0 || md.off == 0)) {
-		const std::size_t at = static_cast<std::size_t>(r.y0) * kWidth;
+	if (r.x0 == 0 && r.x1 == kWidth - 1 && r.y1 - r.y0 + 1 >= kMinDmaRows && mapRow(ms, r.y0) == flipRow(r.y0) && mapRow(md, r.y0) == flipRow(r.y0) &&
+	    mapRow(ms, r.y1) == flipRow(r.y1) && mapRow(md, r.y1) == flipRow(r.y1) && (ms.h == 0 || ms.off == 0) && (md.h == 0 || md.off == 0)) {
+		const std::size_t at = static_cast<std::size_t>(kFlipRows ? flipRow(r.y1) : r.y0) * kWidth;
 		if (dmaScrollCopy(&src[at], &dst[at], static_cast<std::size_t>(r.y1 - r.y0 + 1) * kWidth * sizeof(std::uint16_t))) return;
 	}
 #endif
@@ -1625,7 +1646,9 @@ esp_err_t applyBacklight()
 esp_err_t initBacklight()
 {
 #if GEA_EMBEDDED_DISPLAY_DSI
-	return ESP_OK;  // brightness is a panel command (updateBacklightDuty)
+	// An AMOLED's brightness is a panel command (updateBacklightDuty); an LCD
+	// on DSI has a real backlight, which the board routes through its expander.
+	if constexpr (kExpanderBacklightPin < 0) return ESP_OK;
 #endif
 	if constexpr (kBacklightPin < 0) {
 #if GEA_BOARD_HAS_EXPANDER
@@ -1795,9 +1818,9 @@ esp_err_t createDsiPanel()
 		return err;
 	}
 
-	if (display.reset != GPIO_NUM_NC) {
+	if constexpr (gea::platform::board::display.reset != GPIO_NUM_NC) {
 		gpio_config_t reset = {};
-		reset.pin_bit_mask = 1ULL << display.reset;
+		reset.pin_bit_mask = 1ULL << static_cast<unsigned>(display.reset);
 		reset.mode = GPIO_MODE_OUTPUT;
 		gpio_config(&reset);
 		const int idle = display.resetActiveHigh ? 0 : 1;
@@ -1847,30 +1870,53 @@ esp_err_t createDsiPanel()
 		if (!g_frameSem || !g_readyMutex) return ESP_ERR_NO_MEM;
 	}
 
-	std::uint8_t id[3] = {};
-	if (esp_lcd_panel_io_rx_param(g_dsiIo, 0x04, id, sizeof(id)) == ESP_OK) {
-		ESP_LOGI(kTag, "DSI panel ID %02X %02X %02X", id[0], id[1], id[2]);
-	}
-	for (const auto &command : gea::platform::board::dsiInitCommands) {
-		err = esp_lcd_panel_io_tx_param(g_dsiIo, command.command, command.length ? command.data : nullptr, command.length);
-		if (err != ESP_OK) {
-			ESP_LOGE(kTag, "panel command %02Xh failed: %s", command.command, esp_err_to_name(err));
+	const auto sendInitCommands = []() -> esp_err_t {
+		// A panel brought up over a running stream is not read back: an ID read
+		// turns the link around mid-video, which the ST7102's own driver never does.
+		if (!gea::platform::board::display.commandsInVideoMode) {
+			std::uint8_t id[3] = {};
+			if (esp_lcd_panel_io_rx_param(g_dsiIo, 0x04, id, sizeof(id)) == ESP_OK) {
+				ESP_LOGI(kTag, "DSI panel ID %02X %02X %02X", id[0], id[1], id[2]);
+			}
+		}
+		for (const auto &command : gea::platform::board::dsiInitCommands) {
+			const esp_err_t sent = esp_lcd_panel_io_tx_param(g_dsiIo, command.command, command.length ? command.data : nullptr, command.length);
+			if (sent != ESP_OK) {
+				ESP_LOGE(kTag, "panel command %02Xh failed: %s", command.command, esp_err_to_name(sent));
+				return sent;
+			}
+			if (command.delayMs) vTaskDelay(pdMS_TO_TICKS(command.delayMs));
+		}
+		return ESP_OK;
+	};
+	const auto startVideo = []() -> esp_err_t {
+		esp_lcd_dpi_panel_event_callbacks_t callbacks = {};
+		callbacks.on_refresh_done = onDsiRefreshDone;
+		esp_err_t started = esp_lcd_dpi_panel_register_event_callbacks(g_panel, &callbacks, nullptr);
+		if (started != ESP_OK) {
+			ESP_LOGE(kTag, "failed to register DPI refresh callback: %s", esp_err_to_name(started));
+			return started;
+		}
+		started = esp_lcd_panel_init(g_panel);  // starts the video stream
+		if (started != ESP_OK) ESP_LOGE(kTag, "failed to start DPI panel: %s", esp_err_to_name(started));
+		return started;
+	};
+	// Most controllers are configured in command mode and then fed video; the
+	// ST7102 (as both M5Stack drivers bring it up) wants the stream running
+	// first and its init table sent over it.
+	if (display.commandsInVideoMode) {
+		// Both M5Stack drivers soft-reset the controller in command mode and
+		// give it 120ms before the stream starts.
+		if ((err = esp_lcd_panel_io_tx_param(g_dsiIo, 0x01, nullptr, 0)) != ESP_OK) {
+			ESP_LOGE(kTag, "panel soft reset failed: %s", esp_err_to_name(err));
 			return err;
 		}
-		if (command.delayMs) vTaskDelay(pdMS_TO_TICKS(command.delayMs));
-	}
-
-	esp_lcd_dpi_panel_event_callbacks_t callbacks = {};
-	callbacks.on_refresh_done = onDsiRefreshDone;
-	err = esp_lcd_dpi_panel_register_event_callbacks(g_panel, &callbacks, nullptr);
-	if (err != ESP_OK) {
-		ESP_LOGE(kTag, "failed to register DPI refresh callback: %s", esp_err_to_name(err));
-		return err;
-	}
-	err = esp_lcd_panel_init(g_panel);  // starts the video stream
-	if (err != ESP_OK) {
-		ESP_LOGE(kTag, "failed to start DPI panel: %s", esp_err_to_name(err));
-		return err;
+		vTaskDelay(pdMS_TO_TICKS(120));
+		if ((err = startVideo()) != ESP_OK) return err;
+		if ((err = sendInitCommands()) != ESP_OK) return err;
+	} else {
+		if ((err = sendInitCommands()) != ESP_OK) return err;
+		if ((err = startVideo()) != ESP_OK) return err;
 	}
 
 	void *fb0 = nullptr;
@@ -1891,6 +1937,7 @@ esp_err_t createDsiPanel()
 	return ESP_OK;
 }
 #endif
+
 
 esp_err_t initRgbPanel()
 {
@@ -2042,7 +2089,7 @@ esp_err_t initRgbPanel()
 	g_scanFb[2] = static_cast<std::uint16_t *>(fb2);
 #endif
 #endif  // GEA_EMBEDDED_DISPLAY_DSI
-	g_ringScroll = GEA_EMBEDDED_DISPLAY_RGB_BOUNCE && g_swapFbs;
+	g_ringScroll = GEA_EMBEDDED_DISPLAY_RGB_BOUNCE && g_swapFbs && !kFlipRows;
 	g_frontIndex = 0;
 	g_drawIndex = g_scanFbCount > 1 ? 1 : 0;
 	g_framebuffer = g_scanFb[0];
@@ -2073,6 +2120,8 @@ esp_err_t initRgbPanel()
 	}
 	g_canvas.bindPixels(g_drawFramebuffer, kWidth, kHeight);
 	g_workerCanvas.bindPixels(g_drawFramebuffer, kWidth, kHeight);
+	g_canvas.setFlipRows(kFlipRows);
+	g_workerCanvas.setFlipRows(kFlipRows);
 
 #if GEA_EMBEDDED_DISPLAY_RGB_STRIP_RASTER
 	// Internal SRAM (not PSRAM): the whole point is to raster off the scanout bus.
@@ -2329,7 +2378,7 @@ bool clipRect(int *x0, int *y0, int *x1, int *y1)
 		}
 		const std::int64_t c0 = esp_timer_get_time();
 		for (int y = y0; y <= y1; ++y) {
-		const std::size_t offset = static_cast<std::size_t>(y) * kWidth + static_cast<std::size_t>(x0);
+		const std::size_t offset = static_cast<std::size_t>(flipRow(y)) * kWidth + static_cast<std::size_t>(x0);
 		std::memcpy(&g_framebuffer[offset], &g_drawFramebuffer[offset], static_cast<std::size_t>(width) * sizeof(std::uint16_t));
 		forgetRowSumAt(&g_framebuffer[offset]);
 	}
@@ -2408,7 +2457,7 @@ void copyStripToScanoutThunk(void *ctx, int y0, int y1)
 	// evict inside its window (the overruns on every full-screen redraw, such
 	// as a tab switch).
 	for (int y = y0; y <= y1; ++y)
-		scanoutRowCopy(&g_stripTarget[static_cast<std::size_t>(y) * kWidth],
+		scanoutRowCopy(&g_stripTarget[static_cast<std::size_t>(flipRow(y)) * kWidth],
 		               &src[static_cast<std::size_t>(y - y0) * kWidth], kWidth * sizeof(std::uint16_t));
 	cacheWritebackRect(g_stripTarget, 0, y0, kWidth - 1, y1);
 }
@@ -4036,8 +4085,8 @@ void scrollCopyRows(void *ctx, int, int)
 		// Row by row, each written back at once (see scanoutRowCopy): batching
 		// the write-back left dirty lines for the bounce refills to evict, and
 		// the panel showed thin glitch lines.
-		scanoutRowCopy(&c.dst[static_cast<std::size_t>(row) * kWidth + c.dstX],
-		               &c.src[static_cast<std::size_t>(srcRow) * kWidth + c.srcX], c.bytes);
+		scanoutRowCopy(&c.dst[static_cast<std::size_t>(flipRow(row)) * kWidth + c.dstX],
+		               &c.src[static_cast<std::size_t>(flipRow(srcRow)) * kWidth + c.srcX], c.bytes);
 	}
 }
 }  // namespace
@@ -4108,7 +4157,8 @@ void Display::scrollRect(int x, int y, int w, int h, int dx, int dy)
 		// sideways shift then also carries a few pixels from each row's end into
 		// the next row's start, both inside the strip the shift exposes, which the
 		// caller repaints after this returns.
-		if (x0 == 0 && x1 == kWidth - 1) {
+		// (Rows stored bottom-up shift the other way in memory: the row path.)
+		if (!kFlipRows && x0 == 0 && x1 == kWidth - 1) {
 			const int ady = dy > 0 ? dy : -dy;
 			const int srcRow = dy < 0 ? y0 + ady : y0, dstRow = dy > 0 ? y0 + dy : y0;
 			const std::size_t len = dx != 0 ? (static_cast<std::size_t>(rh - 1) * kWidth) * sizeof(std::uint16_t) + bytes
