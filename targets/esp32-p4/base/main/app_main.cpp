@@ -41,7 +41,9 @@ void installSdCardFileCache();
 #include "esp_heap_caps.h"
 #endif
 #include "esp_log.h"
+#include "esp32p4/rom/cache.h"
 #include "sdkconfig.h"
+#include "soc/soc.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -107,8 +109,40 @@ void restoreSystemTime();
 // canvas-only build emits none.
 void gea_plugin_cpp_register_prelude() __attribute__((weak));
 
+// IDF's cache HAL (components/hal/cache_hal.c): records the current autoload
+// state as the state to restore. Not in a header, but not static either.
+extern "C" void s_cache_hal_init_ctx(void);
+
+namespace {
+// Cache autoload (the P4's hardware prefetch) over PSRAM: on a miss or hit
+// the L1 data cache and the L2 fetch the next lines ahead. IDF leaves it
+// off. Frames, vertex buffers and display lists in PSRAM are walked
+// forward, and with it gea3d's heavy 3D frames build and paint ~20% faster
+// (3,400 triangles: build 19 -> 16 ms, paint 19 -> 15 ms on the CoreP4X).
+void enablePsramAutoload()
+{
+	struct l1_dcache_l2_autoload_config config = {};
+	config.gid = 0;
+	config.order = CACHE_AUTOLOAD_POSITIVE;
+	config.trigger = CACHE_AUTOLOAD_BOTH_TRIGGER;
+	config.ena0 = 1;
+	// 32 MB, the most PSRAM a P4 package carries: with the whole 64 MB
+	// external window as the region the L2's autoload stayed off.
+	config.addr0 = SOC_EXTRAM_LOW;
+	config.size0 = 32u << 20;
+	Cache_Config_L2_Cache_Autoload(&config);
+	Cache_Enable_L2_Cache_Autoload();
+	Cache_Config_L1_DCache_Autoload(&config);
+	Cache_Enable_L1_DCache_Autoload();
+	// Every flash operation suspends the L2 and resumes it with the autoload
+	// state the HAL recorded at boot (off), so it is recorded again now.
+	s_cache_hal_init_ctx();
+}
+}  // namespace
+
 extern "C" void app_main(void)
 {
+	enablePsramAutoload();
 	if (gea_plugin_cpp_register_prelude) gea_plugin_cpp_register_prelude();
 #if GEA_BOARD_HAS_RTC
 	// Before anything reads the wall clock: a board with a battery-backed RTC
