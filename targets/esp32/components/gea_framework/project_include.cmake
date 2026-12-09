@@ -20,3 +20,19 @@ if(CMAKE_HOST_WIN32 AND NOT IDF_CUSTOM_TOOLCHAIN AND CONFIG_IDF_TOOLCHAIN_GCC AN
         idf_toolchain_add_flags(COMPILE_OPTIONS "--picolibc-prefix=${_gea_toolchain_root}")
     endif()
 endif()
+
+# std::shared_ptr's lock policy. Espressif builds libstdc++ without
+# _GLIBCXX_HAVE_ATOMIC_LOCK_POLICY, even for cores with atomics, so every
+# control block is _S_mutex: its constructor calls pthread_mutex_init, which
+# on ESP-IDF creates a FreeRTOS mutex -- 84 bytes of internal RAM for each
+# shared_ptr, never touched except by weak_ptr::lock. Every UI node token,
+# event listener and worker port paid it (a Settings screen: ~60 of them).
+# The atomic policy keeps the count in the control block and takes no mutex
+# (cores without atomic instructions get ESP-IDF's __atomic_* routines).
+# It must hold for all C++ in the image and in every program loaded into it:
+# the policy changes the control block's layout without changing
+# std::shared_ptr's mangled name. libstdc++'s own prebuilt objects keep the
+# mutex policy as a distinct template argument; the two that use it
+# (thread.o's pre-GCC 8 _M_start_thread, future.o's
+# set_value_at_thread_exit) take no shared_ptr from compiled code.
+idf_build_set_property(CXX_COMPILE_OPTIONS "-D_GLIBCXX_HAVE_ATOMIC_LOCK_POLICY=1" APPEND)
