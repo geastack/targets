@@ -8,7 +8,8 @@ endif()
 # own flags -- through gea.targets.esp32.componentDirs; they cannot be folded
 # into nativeSources because a component carries its own compile options,
 # REQUIRES and conditions, not just a list of files.
-if(DEFINED ENV{GEA_EMBEDDED_APP_COMPONENT_DIRS} AND NOT "$ENV{GEA_EMBEDDED_APP_COMPONENT_DIRS}" STREQUAL "")
+# Empty clears the cache, like the other app inputs (gea_framework.cmake).
+if(DEFINED ENV{GEA_EMBEDDED_APP_COMPONENT_DIRS})
     set(GEA_EMBEDDED_APP_COMPONENT_DIRS "$ENV{GEA_EMBEDDED_APP_COMPONENT_DIRS}"
         CACHE STRING "Gea app IDF component directories" FORCE)
 endif()

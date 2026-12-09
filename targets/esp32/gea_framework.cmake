@@ -25,16 +25,14 @@ if(DEFINED ENV{GEA_EMBEDDED_APP_META} AND NOT "$ENV{GEA_EMBEDDED_APP_META}" STRE
 endif()
 # An app may also contribute preprocessor defines and ESP-IDF linker fragments.
 # They travel in their own variables because the meta line above is positional
-# and already ends in a variable-length native-source list.
-if(DEFINED ENV{GEA_EMBEDDED_APP_DEFINES} AND NOT "$ENV{GEA_EMBEDDED_APP_DEFINES}" STREQUAL "")
-    set(GEA_EMBEDDED_APP_DEFINES "$ENV{GEA_EMBEDDED_APP_DEFINES}" CACHE STRING "Gea app compile definitions" FORCE)
-endif()
-if(DEFINED ENV{GEA_EMBEDDED_APP_LDFRAGMENTS} AND NOT "$ENV{GEA_EMBEDDED_APP_LDFRAGMENTS}" STREQUAL "")
-    set(GEA_EMBEDDED_APP_LDFRAGMENTS "$ENV{GEA_EMBEDDED_APP_LDFRAGMENTS}" CACHE STRING "Gea app linker fragment files" FORCE)
-endif()
-foreach(_GEA_APP_VAR GEA_EMBEDDED_APP_LINK_OPTIONS GEA_EMBEDDED_APP_EMBED_FILES GEA_EMBEDDED_APP_PARTITION_DATA
+# and already ends in a variable-length native-source list. The CLI exports
+# each one, empty included, and an empty one clears the cache: an app that
+# drops its last compiler plugin or define must not keep building with it
+# (a removed plugin's path then failed every configure below).
+foreach(_GEA_APP_VAR GEA_EMBEDDED_APP_DEFINES GEA_EMBEDDED_APP_LDFRAGMENTS GEA_EMBEDDED_APP_LINK_OPTIONS
+                     GEA_EMBEDDED_APP_EMBED_FILES GEA_EMBEDDED_APP_PARTITION_DATA
                      GEA_EMBEDDED_APP_COMPONENT_REQUIRES GEA_EMBEDDED_APP_GEATSC_PLUGINS)
-    if(DEFINED ENV{${_GEA_APP_VAR}} AND NOT "$ENV{${_GEA_APP_VAR}}" STREQUAL "")
+    if(DEFINED ENV{${_GEA_APP_VAR}})
         set(${_GEA_APP_VAR} "$ENV{${_GEA_APP_VAR}}" CACHE STRING "Gea app native build input" FORCE)
     endif()
 endforeach()
