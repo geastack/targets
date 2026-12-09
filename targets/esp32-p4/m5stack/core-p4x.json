@@ -3,7 +3,7 @@
   "extends": "esp32-p4",
   "adapter": "esp32-idf",
   "mcu": "esp32p4",
-  "_comment": "M5Stack CoreP4X (SKU C157): a Stamp-P4X module (ESP32-P4NRW32X, rev v3.x, 32MB in-package PSRAM, 16MB flash) behind a 2.64-inch 480x480 ST7102 IPS LCD on 2-lane MIPI-DSI, a CST3530 touch controller, an M5IOE1 I/O expander that owns every power rail, reset and the backlight PWM, and an M5PM1 power controller. Sources: M5Stack's M5CoreP4X-UserDemo factory firmware (pin map, ST7102 init table, LCD and touch bring-up, sdkconfig), M5GFX's CoreP4X board support and M5Stack's M5IOE1/M5PM1 libraries. Not wired up yet: the ES8311/ES7210 codecs (I2S: MCLK 2, BCLK 6, WS 4, DOUT 5, DIN 3; audio power M5IOE1 P2, speaker amplifier P4), the LSM6DS3TR-C IMU (0x6A), the RX8130CE RTC (0x32), the IP101GRI Ethernet PHY, IR (TX 49, RX 13), the microSD slot (SPI: SCK 10, MOSI 7, MISO 8, CS 50; the P4 base has no SPI card path yet) and the optional ESP32-C6 add-on (SDIO slot 1: CLK 43, CMD 44, D0-D3 45-48, reset 42).",
+  "_comment": "M5Stack CoreP4X (SKU C157): a Stamp-P4X module (ESP32-P4NRW32X, rev v3.x, 32MB in-package PSRAM, 16MB flash) behind a 2.64-inch 480x480 ST7102 IPS LCD on 2-lane MIPI-DSI, a CST3530 touch controller, an M5IOE1 I/O expander that owns every power rail, reset and the backlight PWM, and an M5PM1 power controller. Sources: M5Stack's M5CoreP4X-UserDemo factory firmware (pin map, ST7102 init table, LCD and touch bring-up, sdkconfig), M5GFX's CoreP4X board support and M5Stack's M5IOE1/M5PM1 libraries. Not wired up yet: the ES8311/ES7210 codecs (I2S: MCLK 2, BCLK 6, WS 4, DOUT 5, DIN 3; audio power M5IOE1 P2, speaker amplifier P4), the LSM6DS3TR-C IMU (0x6A), the RX8130CE RTC (0x32), the IP101GRI Ethernet PHY, IR (TX 49, RX 13), and the microSD slot (SPI: SCK 10, MOSI 7, MISO 8, CS 50; the P4 base has no SPI card path yet).",
   "chipRevision": 3,
   "flashSize": "16MB",
   "_flash": "QIO at 80MHz, as M5Stack's factory sdkconfig.",
@@ -12,6 +12,15 @@
   "_psramMalloc": "Small allocations stay in internal RAM, as on the CrowPanel 5.0: with every allocation in PSRAM a gea3d frame build and the raster share the PSRAM bus.",
   "psramMallocAlwaysInternal": 16384,
   "psramMallocReserveInternal": 32768,
+  "_psram": "Code and read-only data run from PSRAM (XIP), as on the Tab5 and the Waveshare P4 boards: with gea3d frames in PSRAM a flash cache miss would stall both cores.",
+  "psram": {
+    "xip": true
+  },
+  "_cache": "The L2 cache as M5Stack's factory sdkconfig sets it: 256 KB with 128-byte lines (ESP-IDF's default is 128 KB with 64-byte lines).",
+  "cache": {
+    "l2SizeKb": 256,
+    "l2LineBytes": 128
+  },
   "_console": "The Debug USB-C is the P4's own USB Serial/JTAG. CoreP4X ships with the USB_PHY_SEL eFuse burnt, which moves it to GPIO26/27; GPIO24/25 become the USB-C host port.",
   "console": {
     "transport": "usb-serial-jtag"
@@ -29,6 +38,8 @@
       "interface": "mipi-dsi",
       "width": 480,
       "height": 480,
+      "_corners": "The 2.64-inch IPS glass has right-angle corners.",
+      "corners": "square",
       "_timing": "M5Stack's factory firmware: two data lanes at 700Mbps, a 24MHz DPI clock, hsync 2/40/40 and vsync 4/8/200. The DSI PHY is powered from LDO channel 3 at 2.5V. The panel's reset, power and backlight are M5IOE1 lines, not GPIOs.",
       "pclkHz": 24000000,
       "hsyncPulseWidth": 2,
@@ -116,5 +127,23 @@
     "phy_init": { "type": "data", "subtype": "phy", "offset": "0x11000", "size": "0x1000" },
     "ota_0": { "type": "app", "subtype": "ota_0", "offset": "0x20000", "size": "0x7f0000" },
     "ota_1": { "type": "app", "subtype": "ota_1", "offset": "0x810000", "size": "0x7f0000" }
+  },
+  "_wireless": "The optional ESP32-C6 add-on on SDIO slot 1, 4-bit at 40MHz: CLK 43, CMD 44, D0-D3 45-48, reset 42 (active high), per M5Stack's factory sdkconfig.",
+  "wireless": {
+    "coprocessor": "esp32c6",
+    "transport": "sdio",
+    "slot": 1,
+    "busWidth": 4,
+    "clockKhz": 40000,
+    "resetActiveHigh": true,
+    "pins": {
+      "clk": 43,
+      "cmd": 44,
+      "d0": 45,
+      "d1": 46,
+      "d2": 47,
+      "d3": 48,
+      "reset": 42
+    }
   }
 }
