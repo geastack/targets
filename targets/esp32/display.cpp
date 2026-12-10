@@ -853,6 +853,9 @@ namespace gea::platform::esp32::display
     void setVSync(bool on)
     {
       vsyncEnabled_ = on && (teSync_ != nullptr);
+      // An app that asks for the free-running cadence gets it outright: its
+      // sync uploads are not phase-gated either (syncTeGate).
+      syncTeGate_ = on;
       // Single-clock: when TE-sync is active, the frame loop runs back-to-back so the
       // present's VBlank wait (the panel TE) is the one frame clock; otherwise the
       // scheduler's own timer would race the TE (two ~60Hz clocks → unstable pan fps).
@@ -864,12 +867,23 @@ namespace gea::platform::esp32::display
     }
     bool vsyncEnabled() const { return vsyncEnabled_; }
 
+    // A program host starts every app from the default: no TE frame clock,
+    // sync uploads tear-gated. Without this an app's setVSync(false) (Neon)
+    // would turn the gate off for every app after it.
+    void resetVSync()
+    {
+      vsyncEnabled_ = false;
+      syncTeGate_ = true;
+      gea::framework::services::FrameScheduler::setVsyncDriven(false);
+      armTeInterrupt();
+    }
+
     void armTeInterrupt()
     {
       if (!teSync_)
         return;
       const gpio_num_t te = gea::platform::board::display.te;
-      if (vsyncEnabled_ || streamVsync_ || presentTe_)
+      if (vsyncEnabled_ || streamVsync_ || presentTe_ || syncTeGate_)
         gpio_intr_enable(te);
       else
         gpio_intr_disable(te);
@@ -891,6 +905,8 @@ namespace gea::platform::esp32::display
         const int tearLine = (streamVsync_ || presentTe_) ? 0 : platform_display::kHeight - 120;
         if (panel().setTearScanline(tearLine) != ESP_OK)
           ESP_LOGW(kTag, "stream vsync: set tear scanline %d failed", tearLine);
+        else
+          teLine_ = tearLine;
         ESP_LOGI(kTag, "stream vsync %s (tear scanline %d)", streamVsync_ ? "on" : "off", tearLine);
       }
       armTeInterrupt();
@@ -911,6 +927,105 @@ namespace gea::platform::esp32::display
       waitForVsync();
       streamVsyncWaitUs_ += esp_timer_get_time() - t0;
       streamVsyncWaits_++;
+    }
+
+    // Sync-upload tear gate. A synchronous flush writes its windows into GRAM
+    // while the panel scans GRAM out; a window shows a tear when the scan line
+    // and the write cross inside it (half the window from each frame). From
+    // the last TE edge (at scan row teLine_) and the measured write rate this
+    // predicts the scan line over each window's write; when they would cross
+    // the flush waits for the first start that is clear, else it starts at
+    // once. Unlike setVSync(true) it never quantizes the frame to the TE.
+    bool syncWriteCrosses(const present::Rect *win, int n, int64_t startUs, int64_t edge, int64_t period) const
+    {
+      const int64_t H = platform_display::kHeight;
+      const int64_t pxNsQ8 = syncPxNsQ8_;
+      int64_t t = startUs; // when window i starts, relative to the edge
+      for (int i = 0; i < n; i++)
+      {
+        const int64_t y0 = win[i].y0 - kSyncTeBandRows;
+        const int64_t y1 = win[i].y1 + kSyncTeBandRows;
+        const int64_t rows = win[i].y1 - win[i].y0 + 1;
+        const int64_t px = rows * (win[i].x1 - win[i].x0 + 1);
+        const int64_t write = ((px * pxNsQ8) >> 8) / 1000 + kSyncTeMarginUs;
+        // Sample the write; a sign change of (scan - writer) while the scan is
+        // inside the band, with no wrap between the samples, is a crossing.
+        int prevSign = 0;
+        int64_t prevScan = -1;
+        for (int64_t dt = 0; dt <= write; dt += kSyncTeStepUs)
+        {
+          const int64_t at = t + dt - edge;
+          const int64_t scan = (teLine_ + ((at % period + period) % period) * H / period) % H;
+          const int64_t writer = win[i].y0 + (rows * dt) / (write > 0 ? write : 1);
+          const bool inBand = scan >= y0 && scan <= y1;
+          const int sign = scan >= writer ? 1 : -1;
+          if (prevScan >= 0 && scan < prevScan)
+            prevSign = 0; // the scan wrapped to row 0: a new pass, no crossing
+          if (inBand && prevSign != 0 && sign != prevSign)
+            return true;
+          prevSign = inBand ? sign : 0;
+          prevScan = scan;
+        }
+        t += write;
+      }
+      return false;
+    }
+
+    // After a gated upload: learn the write rate the gate predicts from (ns per
+    // pixel, Q8, smoothed) and log the gate's cost now and then.
+    void syncTeAccount(const present::Rect *win, int n, int64_t writeStartUs)
+    {
+      int64_t px = 0;
+      for (int i = 0; i < n; i++)
+        px += static_cast<int64_t>(win[i].y1 - win[i].y0 + 1) * (win[i].x1 - win[i].x0 + 1);
+      if (px >= 4096)
+      {
+        const int64_t sample = ((esp_timer_get_time() - writeStartUs) * 1000 * 256) / px;
+        syncPxNsQ8_ += (sample - syncPxNsQ8_) / 4;
+      }
+      if (++syncTeFrames_ >= 600)
+      {
+        ESP_LOGI(kTag, "sync tear gate: waits=%d/%d waitUs=%lld pxNs=%lld period=%lldus", syncTeWaits_, syncTeFrames_,
+                 static_cast<long long>(syncTeWaitUs_), static_cast<long long>(syncPxNsQ8_ >> 8),
+                 static_cast<long long>(tePeriodUs_));
+        syncTeFrames_ = 0;
+        syncTeWaits_ = 0;
+        syncTeWaitUs_ = 0;
+      }
+    }
+
+    void syncTeGate(const present::Rect *win, int n)
+    {
+      const int64_t edge = lastTeUs_;
+      const int64_t period = tePeriodUs_;
+      if (edge == 0 || period <= 0 || n <= 0)
+        return;
+      const int64_t now = esp_timer_get_time();
+      if (now - edge > 4 * period)
+        return; // TE stale (interrupt off or panel asleep): never stall on it
+      if (!syncWriteCrosses(win, n, now, edge, period))
+        return;
+      // The first clear start within one period.
+      int64_t wait = 0;
+      for (int64_t d = kSyncTeStepUs; d < period; d += kSyncTeStepUs)
+      {
+        if (!syncWriteCrosses(win, n, now + d, edge, period))
+        {
+          wait = d;
+          break;
+        }
+      }
+      if (wait <= 0)
+        return; // no clear start (a write longer than the scan): don't stall
+      syncTeWaits_++;
+      syncTeWaitUs_ += wait;
+      const int64_t until = now + wait;
+      const int64_t tickUs = static_cast<int64_t>(portTICK_PERIOD_MS) * 1000;
+      if (wait > tickUs + 500)
+        vTaskDelay(static_cast<TickType_t>((wait - 500) / tickUs));
+      const int64_t left = until - esp_timer_get_time();
+      if (left > 0)
+        esp_rom_delay_us(static_cast<uint32_t>(left));
     }
 
     // Damage-all: the next present treats the whole panel as changed and skips both
@@ -2150,7 +2265,17 @@ namespace gea::platform::esp32::display
         ok = flushFramebufferRect(x0, y0, x1, y1, /*allowPerChunkDrain=*/false);
       }
 #else
+      // The same scan-crossing gate the multi-rect flush applies: most UI frames
+      // (a carousel swipe) upload through this single-box path.
+      const present::Rect gateWin{x0, y0, x1, y1};
+      const bool teGate = syncTeGate_ && teSync_ && !vsyncEnabled_ && !presentTe_ && !softwareLandscapeActive() &&
+                          !forcedStaticTxProbeFlush;
+      if (teGate)
+        syncTeGate(&gateWin, 1);
+      const int64_t gateWriteStartUs = esp_timer_get_time();
       const bool ok = flushFramebufferRect(x0, y0, x1, y1, /*allowPerChunkDrain=*/false);
+      if (teGate && ok)
+        syncTeAccount(&gateWin, 1, gateWriteStartUs);
 #endif
 
       if (ok && !forcedStaticTxProbeFlush)
@@ -2282,6 +2407,10 @@ namespace gea::platform::esp32::display
       const bool streamGate = raster && streamVsync_ && !vsyncEnabled_ && n > 0;
       if (streamGate)
         streamVsyncGate();
+      const bool teGate = !raster && !streamGate && syncTeGate_ && teSync_ && !vsyncEnabled_ && !presentTe_ &&
+                          n > 0 && !softwareLandscapeActive();
+      if (teGate)
+        syncTeGate(win, n);
       const int64_t writeStartUs = esp_timer_get_time();
       for (int i = 0; i < n; i++)
       {
@@ -2297,6 +2426,8 @@ namespace gea::platform::esp32::display
         for (int i = 0; i < n; i++)
           addPresentDamageRect(win[i].x0, win[i].y0, win[i].x1, win[i].y1);
       }
+      if (teGate && ok)
+        syncTeAccount(win, n, writeStartUs);
       if (streamGate)
       {
         lastStreamWriteUs_ = esp_timer_get_time() - writeStartUs;
@@ -3544,9 +3675,9 @@ namespace gea::platform::esp32::display
         teSync_ = nullptr;
         return;
       }
-      // Vsync starts off; setVSync(true) arms the interrupt.
-      if (!vsyncEnabled_ && !streamVsync_)
-        gpio_intr_disable(te);
+      // Vsync starts off; setVSync(true) arms the interrupt. The sync-upload
+      // gate (syncTeGate) is on by default, so the edge stays armed for it.
+      armTeInterrupt();
       // Lead time: fire TE ~kVsyncLeadLines before the frame's last line so the
       // host has time to write the NEXT frame's top rows into GRAM before scanout
       // wraps to row 0 — closes the residual top-row tear that a pure VBlank TE
@@ -3560,6 +3691,8 @@ namespace gea::platform::esp32::display
       const int tearLine = platform_display::kHeight - kVsyncLeadLines;
       if (panel().setTearScanline(tearLine) != ESP_OK)
         ESP_LOGW(kTag, "TE vsync: set tear scanline %d failed", tearLine);
+      else
+        teLine_ = tearLine;
       ESP_LOGI(kTag, "TE vsync enabled on GPIO%d (tear scanline %d)", static_cast<int>(te), tearLine);
     }
 
@@ -3926,7 +4059,8 @@ namespace gea::platform::esp32::display
       {
         presentTe_ = false;
         if (teSync_ && !streamVsync_)
-          panel().setTearScanline(platform_display::kHeight - 120);
+          if (panel().setTearScanline(platform_display::kHeight - 120) == ESP_OK)
+            teLine_ = platform_display::kHeight - 120;
         armTeInterrupt();
       }
       if (presentMcp_)
@@ -4074,6 +4208,7 @@ namespace gea::platform::esp32::display
       // scan row 0.
       if (teSync_ && qspi_panel::qspiPanel().setTearScanline(0) == ESP_OK)
       {
+        teLine_ = 0;
         presentTe_ = true;
         armTeInterrupt();
       }
@@ -6198,6 +6333,14 @@ namespace gea::platform::esp32::display
     SemaphoreHandle_t teSync_ = nullptr; // released by teEdgeIsr on each TE (VBlank) edge
     bool vsyncEnabled_ = false;          // opt-in (Display.setVSync); gates the in-present VBlank wait
     bool streamVsync_ = false;           // opt-in (gea_display_set_stream_vsync); phase-gates streamed flushes
+    bool syncTeGate_ = true;             // sync uploads start where the scan cannot cross them (syncTeGate)
+    int teLine_ = 0;                     // the scan row the TE edge marks (setTearScanline)
+    int64_t syncPxNsQ8_ = 57 * 256;      // measured sync upload time per pixel, Q8 ns
+    int syncTeWaits_ = 0, syncTeFrames_ = 0;
+    int64_t syncTeWaitUs_ = 0;
+    static constexpr int64_t kSyncTeMarginUs = 1000;
+    static constexpr int64_t kSyncTeStepUs = 250;
+    static constexpr int kSyncTeBandRows = 4;
     static constexpr int64_t kStreamVsyncMarginUs = 2000;
     volatile int64_t lastTeUs_ = 0;      // esp_timer time of the last TE edge (scan row 0 under stream vsync)
     volatile int64_t tePeriodUs_ = 16667;
@@ -6339,6 +6482,11 @@ extern "C" bool gea_display_backdrop_prefix_end(int matched)
 extern "C" void gea_display_capture_hold(bool hold)
 {
   gea::platform::esp32::display::DisplayBackend::instance().holdPresented(hold);
+}
+
+extern "C" void gea_display_reset_vsync()
+{
+  gea::platform::esp32::display::DisplayBackend::instance().resetVSync();
 }
 
 extern "C" void gea_display_set_async_present(bool on)
