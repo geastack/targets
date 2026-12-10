@@ -241,6 +241,8 @@ if(GEA_EMBEDDED_APP)
         "${GEA_CORE}/program.cpp"
         "${GEA_ELEMENTS}/ui/camera_element.cpp"
         "${GEA_ELEMENTS}/ui/virtual_list.cpp"
+        "${GEA_HOST}/host/gpio.cpp"
+        "${GEA_HOST}/input.cpp"
         "${GEA_HOST}/host/image.cpp"
         "${GEA_HOST}/host/timers.cpp"
         "${GEA_HOST}/host/worker.cpp"
@@ -250,6 +252,7 @@ if(GEA_EMBEDDED_APP)
     add_executable(gea_rp2350_touch_amoled_241_app
         ${GEA_RP2350_LAYER}/app.cpp
         ${GEA_RP2350_LAYER}/rp2350_gea_platform.cpp
+        ${GEA_RP2350_LAYER}/rp2350_gpio.cpp
         ${GEA_RP2350_LAYER}/rp2350_host_fetch_stub.cpp
         ${GEA_RP2350_LAYER}/gea_cooperative_threads.cpp
         ${GEA_RP2350_LAYER}/gea_std_mutex.cpp
@@ -289,6 +292,8 @@ if(GEA_EMBEDDED_APP)
         # wait, so the runtime needs no atomic counts or per-thread pools.
         # Core 1 renders pixels and never touches a runtime object.
         GEA_RUNTIME_SINGLE_THREADED=1
+        # Board buttons (board.h): PWR, polled each frame.
+        GEA_RP2350_HAS_BUTTONS=1
         # Dedicated workers run as cooperative threads on core 0
         # (gea_cooperative_threads.cpp): a thread switches only where it waits.
         GEA_HOST_COOPERATIVE_THREADS=1
