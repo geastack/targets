@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+
 namespace gea::rp2350 {
 
 void memoryInit();
@@ -14,5 +16,9 @@ bool startSyntheticDrag(int x1, int y1, int x2, int y2, int steps, int delayMs);
 // software scroll register's circular remap is active). Lets GEADEV
 // SCREENSHOT serialize logical rows so captures are scroll-offset-invariant.
 int scanoutRowToPhysical(int row);
+// The frame loop's idle time: runs the cooperative threads dedicated workers
+// live on (gea_cooperative_threads.cpp) until `deadlineUs`, and sleeps through
+// whatever none of them needs.
+void runThreadsUntil(std::uint64_t deadlineUs);
 
 }  // namespace gea::rp2350

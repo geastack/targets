@@ -5,7 +5,8 @@ Drives the firmware's GEADEV DRAG synthetic-touch command (see
 rp2350_gea_platform.cpp: startSyntheticDrag) with a fixed gesture script and
 summarizes the gea.rp2350.perf / .phase / .refresh / .text_cache counters the
 firmware prints once per second (GEA_RP2350_PERF_LOG, and
-GEA_RP2350_FRAME_PHASE_PERF / GEA_RP2350_REFRESH_DETAIL_PERF when compiled in).
+GEA_RP2350_FRAME_PHASE_PERF / GEA_RP2350_REFRESH_DETAIL_PERF when compiled in;
+the phases inside a frame are gea_app_entry.cpp's GEA_FRAME_PERF_LOG line).
 
 Usage:
   python3 rp2350-scroll-bench.py [--port /dev/cu.usbmodemXXX] [--label name]
