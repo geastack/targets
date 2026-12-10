@@ -1,9 +1,12 @@
-/* Gea RP2350 memory map: the Pico SDK 2.2.0 rp2350 memmap_default.ld with two
+/* Gea RP2350 memory map: the Pico SDK 2.2.0 rp2350 memmap_default.ld with
    additions for native thread_local under newlib, which ships no
    __aeabi_read_tp (see gea_tls.c):
      __gea_tdata_start         start of the TLS segment (.tdata)
      __gea_tls_thread_pointer  the thread pointer for that segment
-   Everything else is the SDK file verbatim. */
+     __gea_tdata_load          the flash image .tdata is initialized from
+   and reserves .tbss's addresses: the SDK file lets .bss start on top of them,
+   so the main thread's zero-initialized thread_locals shared their bytes with
+   the first globals in .bss. Everything else is the SDK file verbatim. */
 
 /* Based on GCC ARM embedded samples.
    Defines the following symbols for use by code:
@@ -218,7 +221,7 @@ SECTIONS
         __tls_end = .;
     } > RAM
 
-    .bss (NOLOAD) : {
+    .bss ALIGN(__tls_end, 16) (NOLOAD) : {
         . = ALIGN(4);
         __tbss_end = .;
 
@@ -297,6 +300,7 @@ SECTIONS
     /* ARM local-exec TLS: a variable lives at tp + __arm32_tls_tcb_offset +
        its offset in the TLS segment. */
     __gea_tls_thread_pointer = __gea_tdata_start - __arm32_tls_tcb_offset;
+    __gea_tdata_load = LOADADDR(.tdata);
 
     /* llvm-libc */
     PROVIDE (_end = __end__);

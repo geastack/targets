@@ -1,6 +1,8 @@
 #include <rp2350_gea_platform.h>
 #include <rp2350_panel.h>
 
+#include "app.h"
+
 #include "display.h"
 #include "events.h"
 #include "image.h"
@@ -13,7 +15,6 @@
 #include "ui/document.h"
 #include "ui/tree_internal.h"
 #include "ui/refresh_perf.h"
-#include "ui/signal.h"
 #include "ui/style.h"
 
 #include "hardware/clocks.h"
@@ -30,17 +31,12 @@
 #include <cstdarg>
 #include <cstring>
 
-extern void __gea_top_level();
 // Deferred CSS/prelude registration: the codegen emits it as this function
 // (via --cpp-prelude-symbol) so it runs after memoryInit() and the stylesheet
 // allocates from PSRAM, not the small pre-main SRAM heap. Weak + C++ linkage
 // (the emitter writes a plain C++ function); bringup builds without an app
 // don't define it.
 void gea_plugin_cpp_register_prelude() __attribute__((weak));
-
-namespace gea::framework::app::generated {
-void drainMicrotasks();
-}  // namespace gea::framework::app::generated
 
 // ---- Pre-main crash logger (boot-debug aid) --------------------------------
 // A HardFault before main() leaves the board dark on USB with nothing to
@@ -205,68 +201,46 @@ namespace {
 #define GEA_RP2350_REFRESH_DETAIL_PERF 0
 #endif
 
-#ifndef GEA_RP2350_PERF_LOG
-#define GEA_RP2350_PERF_LOG 1
-#endif
-
 #if GEA_RP2350_FRAME_PHASE_PERF
+// The loop's own budget accounting: how long each frame's work took against
+// the frame interval, and how long the loop then idled. The phases inside a
+// frame are gea_app_entry.cpp's GEA_FRAME_PERF_LOG line.
 struct FramePhaseStats {
 	std::uint64_t workUs = 0;
-	std::uint64_t inputUs = 0;
-	std::uint64_t microtaskUs = 0;
-	std::uint64_t rafUs = 0;
-	std::uint64_t cssUs = 0;
-	std::uint64_t documentUs = 0;
-	std::uint64_t refreshUs = 0;
-	std::uint64_t sleepUs = 0;
+	std::uint64_t idleUs = 0;
 	std::uint32_t frames = 0;
 	std::uint32_t overBudgetFrames = 0;
 	std::uint32_t worstWorkUs = 0;
 };
 
 FramePhaseStats gFramePhaseStats;
-std::uint64_t gFramePhaseStartUs = 0;
 
-void phaseBeginFrame(std::uint64_t startUs)
+void phaseRecordFrame(std::uint64_t workUs, std::uint64_t idleUs, std::uint64_t budgetUs)
 {
-	gFramePhaseStartUs = startUs;
-}
-
-void phaseEndFrame(std::uint64_t endUs, std::uint32_t budgetUs)
-{
-	const auto workUs = static_cast<std::uint32_t>(endUs - gFramePhaseStartUs);
 	gFramePhaseStats.workUs += workUs;
+	gFramePhaseStats.idleUs += idleUs;
 	++gFramePhaseStats.frames;
 	if (budgetUs > 0 && workUs > budgetUs) ++gFramePhaseStats.overBudgetFrames;
-	if (workUs > gFramePhaseStats.worstWorkUs) gFramePhaseStats.worstWorkUs = workUs;
-}
-
-void phaseAddSleep(std::uint32_t sleepUs)
-{
-	gFramePhaseStats.sleepUs += sleepUs;
+	if (workUs > gFramePhaseStats.worstWorkUs) gFramePhaseStats.worstWorkUs = static_cast<std::uint32_t>(workUs);
 }
 
 void phaseLogAndReset()
 {
 	const auto frames = gFramePhaseStats.frames;
 	const std::uint64_t avgWorkUs = frames > 0 ? (gFramePhaseStats.workUs + frames / 2u) / frames : 0;
-	const std::uint64_t avgRefreshUs = frames > 0 ? (gFramePhaseStats.refreshUs + frames / 2u) / frames : 0;
-	std::printf("gea.rp2350.phase frames=%u work_ms=%llu avg_work_us=%llu worst_work_us=%u over_budget=%u input_ms=%llu micro_ms=%llu raf_ms=%llu css_ms=%llu doc_ms=%llu refresh_ms=%llu avg_refresh_us=%llu sleep_ms=%llu\n",
+	std::printf("gea.rp2350.phase frames=%u work_ms=%llu avg_work_us=%llu worst_work_us=%u over_budget=%u sleep_ms=%llu\n",
 	            static_cast<unsigned>(frames),
 	            static_cast<unsigned long long>(gFramePhaseStats.workUs / 1000u),
 	            static_cast<unsigned long long>(avgWorkUs),
 	            static_cast<unsigned>(gFramePhaseStats.worstWorkUs),
 	            static_cast<unsigned>(gFramePhaseStats.overBudgetFrames),
-	            static_cast<unsigned long long>(gFramePhaseStats.inputUs / 1000u),
-	            static_cast<unsigned long long>(gFramePhaseStats.microtaskUs / 1000u),
-	            static_cast<unsigned long long>(gFramePhaseStats.rafUs / 1000u),
-	            static_cast<unsigned long long>(gFramePhaseStats.cssUs / 1000u),
-	            static_cast<unsigned long long>(gFramePhaseStats.documentUs / 1000u),
-	            static_cast<unsigned long long>(gFramePhaseStats.refreshUs / 1000u),
-	            static_cast<unsigned long long>(avgRefreshUs),
-	            static_cast<unsigned long long>(gFramePhaseStats.sleepUs / 1000u));
+	            static_cast<unsigned long long>(gFramePhaseStats.idleUs / 1000u));
 	gFramePhaseStats = {};
 }
+#endif
+
+#ifndef GEA_RP2350_PERF_LOG
+#define GEA_RP2350_PERF_LOG 1
 #endif
 
 #if GEA_RP2350_REFRESH_DETAIL_PERF
@@ -389,109 +363,23 @@ void configureClock()
 	                kSysClockKhz * 1000);
 }
 
+// What gea_app_entry.cpp's frame leaves to the platform loop, as every other
+// target's loop does: CSS animations and this board's input.
 void runFrame(int timestampMs)
 {
 	static bool cssAnimationsStarted = false;
 	const auto nowMs = static_cast<std::uint32_t>(timestampMs);
-#if GEA_RP2350_FRAME_PHASE_PERF
-	std::uint64_t phaseUs = time_us_64();
-#endif
 	if (!cssAnimationsStarted) {
 		gea::css::DeclarativeAnimations::scanAndStart(nowMs);
-		gea::embedded::ui::StyleSheet::instance().startCssAnimations(nowMs);
 		cssAnimationsStarted = true;
 	}
+	gea::embedded::ui::StyleSheet::instance().startCssAnimations(nowMs);
+	gea::css::AnimationEngine::instance().tick(nowMs);
 
 	gea::rp2350::pollTouch();
 	gea::rp2350::pollButtons();
 	gea::rp2350::dispatchQueuedEvents();
-#if GEA_RP2350_FRAME_PHASE_PERF
-	{
-		const std::uint64_t nowUs = time_us_64();
-		gFramePhaseStats.inputUs += nowUs - phaseUs;
-		phaseUs = nowUs;
-	}
-#endif
-	// Coalesce class-style recomputes from this frame's reactive updates
-	// (microtasks + rAF): a city/theme switch flips a near-root class plus a
-	// few descendant classes, and unbatched each flip re-walks its subtree
-	// against the stylesheet. endStyleMountBatch() below runs one coalesced,
-	// dependency-filtered pass before layout/paint. Same bracketing as
-	// gea_app_entry.cpp's frame().
-	gea::embedded::ui::beginStyleMountBatch();
-	gea::framework::app::generated::drainMicrotasks();
-#if GEA_RP2350_FRAME_PHASE_PERF
-	{
-		const std::uint64_t nowUs = time_us_64();
-		gFramePhaseStats.microtaskUs += nowUs - phaseUs;
-		phaseUs = nowUs;
-	}
-#endif
-	gea::host::runAnimationFrameCallbacks(timestampMs);
-#if GEA_RP2350_FRAME_PHASE_PERF
-	{
-		const std::uint64_t nowUs = time_us_64();
-		gFramePhaseStats.rafUs += nowUs - phaseUs;
-		phaseUs = nowUs;
-	}
-#endif
-	gea::css::AnimationEngine::instance().tick(nowMs);
-#if GEA_RP2350_FRAME_PHASE_PERF
-	{
-		const std::uint64_t nowUs = time_us_64();
-		gFramePhaseStats.cssUs += nowUs - phaseUs;
-		phaseUs = nowUs;
-	}
-#endif
-	gea::rp2350::dispatchQueuedEvents();
-#if GEA_RP2350_FRAME_PHASE_PERF
-	{
-		const std::uint64_t nowUs = time_us_64();
-		gFramePhaseStats.inputUs += nowUs - phaseUs;
-		phaseUs = nowUs;
-	}
-#endif
-	// Bound nodes written this frame (`ui/signal.h`'s deferred queue) apply once,
-	// against their final values, before the style pass and paint read them.
-	// The same point as gea_app_entry.cpp's frame(), which this loop mirrors.
-	// GEA_BINDING_FLUSH_LOG=1 prints what the flush ran and cost, as
-	// gea_app_entry.cpp does, for benchmarks that time only the writing loop.
-	{
-#if defined(GEA_BINDING_FLUSH_LOG) && GEA_BINDING_FLUSH_LOG
-		const std::uint64_t flushStartUs = time_us_64();
-		const std::uint32_t ran = gea::embedded::ui::flushDeferredSubscribers();
-		if (ran > 0)
-			std::printf("bindflush runs=%u us=%llu\n", static_cast<unsigned>(ran),
-				static_cast<unsigned long long>(time_us_64() - flushStartUs));
-#else
-		gea::embedded::ui::flushDeferredSubscribers();
-#endif
-	}
-	// Apply the coalesced recompute so layout/paint below see final styles.
-	gea::embedded::ui::endStyleMountBatch();
-	gea::embedded::ui::Document::instance().frame(timestampMs);
-#if GEA_RP2350_FRAME_PHASE_PERF
-	{
-		const std::uint64_t nowUs = time_us_64();
-		gFramePhaseStats.documentUs += nowUs - phaseUs;
-		phaseUs = nowUs;
-	}
-#endif
-	gea::framework::app::generated::drainMicrotasks();
-#if GEA_RP2350_FRAME_PHASE_PERF
-	{
-		const std::uint64_t nowUs = time_us_64();
-		gFramePhaseStats.microtaskUs += nowUs - phaseUs;
-		phaseUs = nowUs;
-	}
-#endif
-	gea::embedded::ui::Document::instance().refreshMountedIfDirty();
-#if GEA_RP2350_FRAME_PHASE_PERF
-	{
-		const std::uint64_t nowUs = time_us_64();
-		gFramePhaseStats.refreshUs += nowUs - phaseUs;
-	}
-#endif
+	gea::framework::app::Application::frame(timestampMs);
 }
 
 void logFlushStats(int timestampMs)
@@ -685,8 +573,8 @@ void writeScreenshot()
 // Boot-time snapshot, queryable over GEADEV BOOTSTATS: the boot prints happen
 // before a host console can attach, so main() stores them here instead.
 struct BootStatsSnapshot {
+	// Application::init: the mount and the first styled present.
 	std::uint32_t topLevelUs = 0;
-	std::uint32_t initialRefreshUs = 0;
 	std::uint32_t loopEnterUs = 0;
 	// PC-ring indices bracketing the boot phases (1 sample/ms).
 	int profTopLevelStart = 0;
@@ -710,9 +598,8 @@ BootStatsSnapshot gBootStats;
 
 void printBootStats()
 {
-	std::printf("GEADEV:BOOTSTATS top_level_us=%lu initial_refresh_us=%lu loop_enter_us=%lu",
+	std::printf("GEADEV:BOOTSTATS top_level_us=%lu loop_enter_us=%lu",
 	            static_cast<unsigned long>(gBootStats.topLevelUs),
-	            static_cast<unsigned long>(gBootStats.initialRefreshUs),
 	            static_cast<unsigned long>(gBootStats.loopEnterUs));
 #if GEA_RP2350_REFRESH_DETAIL_PERF
 	std::printf(" node_calls=%d memo_hits=%d text_us=%lld set_text=%d/%d refreshes=%d full_records=%d replay_us=%lld par=%d/%d direct=%d",
@@ -880,12 +767,6 @@ int main()
 	gea::platform::display::Display::init();
 #if GEA_RP2350_STARTUP_TRACE
 	startupLog("displayInit", stageUs);
-#endif
-	gea::embedded::ui::Document::setPreferredMountSize(gea::rp2350::kPanelWidth, gea::rp2350::kPanelHeight);
-	gea::embedded::ui::setViewportMetrics(gea::rp2350::kPanelWidth,
-	                                       gea::rp2350::kPanelHeight,
-	                                       GEA_EMBEDDED_CSS_DEVICE_PIXEL_RATIO);
-#if GEA_RP2350_STARTUP_TRACE
 	stageUs = time_us_64();
 #endif
 	auto queue = gea::framework::services::FrameScheduler::createEventQueue();
@@ -900,41 +781,16 @@ int main()
 
 	const std::uint64_t topLevelStartUs = time_us_64();
 	gBootStats.profTopLevelStart = static_cast<int>(gea_pc_ring_ptr - gea_pc_ring);
-	// Defer per-node class-style recomputes for the whole initial mount:
-	// without the batch every setClassName/appendChild re-walks the growing
-	// subtree against the stylesheet — O(nodes^2 x rules) (this was ~420ms of
-	// weather's boot). endStyleMountBatch() runs ONE coalesced pass instead.
-	// Same bracketing as gea_app_entry.cpp's launcher path.
-	gea::embedded::ui::beginStyleMountBatch();
-	__gea_top_level();
-	gea::embedded::ui::endStyleMountBatch();
+	// Mounts the app inside one style batch and presents its first styled frame.
+	gea::framework::app::Application::init(gea::rp2350::kPanelWidth,
+	                                       gea::rp2350::kPanelHeight,
+	                                       GEA_EMBEDDED_CSS_DEVICE_PIXEL_RATIO);
 	gBootStats.profTopLevelEnd = static_cast<int>(gea_pc_ring_ptr - gea_pc_ring);
 	gBootStats.topLevelUs = static_cast<std::uint32_t>(time_us_64() - topLevelStartUs);
-#if GEA_RP2350_STARTUP_TRACE
-	startupLog("topLevel", stageUs);
-	stageUs = time_us_64();
-#endif
-	gea::framework::app::generated::drainMicrotasks();
-#if GEA_RP2350_STARTUP_TRACE
-	startupLog("initialDrain", stageUs);
-	stageUs = time_us_64();
-#endif
-	const std::uint64_t initialRefreshStartUs = time_us_64();
-	// The mount inside __gea_top_level() ran while the style batch was open, so
-	// Tree::mount skipped its layout/paint (that frame would have been
-	// unstyled). Re-mount now for the first styled present; the refresh below
-	// is then a no-op unless the drain above dirtied something.
-	{
-		auto &tree = gea::embedded::ui::Tree::instance();
-		const int root = tree.mountedRoot();
-		if (root >= 0) tree.mount(root, tree.mountedWidth(), tree.mountedHeight());
-	}
-	gea::embedded::ui::Document::instance().refreshMountedIfDirty();
-	gBootStats.initialRefreshUs = static_cast<std::uint32_t>(time_us_64() - initialRefreshStartUs);
 	gBootStats.loopEnterUs = static_cast<std::uint32_t>(time_us_64());
 	gBootStats.profLoopEnter = static_cast<int>(gea_pc_ring_ptr - gea_pc_ring);
 #if GEA_RP2350_STARTUP_TRACE
-	startupLog("initialRefresh", stageUs);
+	startupLog("init", stageUs);
 #endif
 	gea::rp2350::panelFlushStatsReset();
 #if GEA_RP2350_REFRESH_DETAIL_PERF
@@ -963,43 +819,25 @@ int main()
 	while (true) {
 		const std::uint64_t frameStartUs = time_us_64();
 		const int nowMs = static_cast<int>(frameStartUs / 1000u);
-#if GEA_RP2350_FRAME_PHASE_PERF
-		phaseBeginFrame(frameStartUs);
-#endif
 		runFrame(nowMs);
 		pollDevControl();
 		const int intervalMs = gea::framework::services::FrameScheduler::frameIntervalMs();
-		if (intervalMs > 0) {
-			const std::uint64_t frameBudgetUs = static_cast<std::uint64_t>(intervalMs) * 1000u;
-			std::uint64_t elapsedUs = time_us_64() - frameStartUs;
-			// Idle-time image pre-decode: drain one deferred decode per mostly-idle
-			// frame so lazy-loaded assets (decodeDeferred) never bunch their decode
-			// cost into a later first-draw frame. Runs on core 0 while the core-1
-			// raster worker is parked, so ImageStore access stays single-threaded.
-			if (elapsedUs * 2 < frameBudgetUs &&
-			    gea::framework::graphics::ImageStore::instance().materializeOneDeferred()) {
-				elapsedUs = time_us_64() - frameStartUs;
-			}
+		const std::uint64_t frameBudgetUs = static_cast<std::uint64_t>(intervalMs > 0 ? intervalMs : 0) * 1000u;
+		// Idle-time image pre-decode: drain one deferred decode per mostly-idle
+		// frame so lazy-loaded assets (decodeDeferred) never bunch their decode
+		// cost into a later first-draw frame. Runs on core 0 while the core-1
+		// raster worker is parked, so ImageStore access stays single-threaded.
+		if (frameBudgetUs > 0 && (time_us_64() - frameStartUs) * 2 < frameBudgetUs)
+			gea::framework::graphics::ImageStore::instance().materializeOneDeferred();
 #if GEA_RP2350_FRAME_PHASE_PERF
-			phaseEndFrame(frameStartUs + elapsedUs, static_cast<std::uint32_t>(frameBudgetUs));
+		const std::uint64_t workEndUs = time_us_64();
 #endif
-			logFlushStats(nowMs);
-			if (elapsedUs < frameBudgetUs) {
-				const auto sleepDurationUs = static_cast<std::uint32_t>(frameBudgetUs - elapsedUs);
-				sleep_us(sleepDurationUs);
+		logFlushStats(nowMs);
+		// Workers run in what is left of the frame (1 ms when it is unpaced), and
+		// get one turn even when the frame used all of it.
+		gea::rp2350::runThreadsUntil(frameBudgetUs > 0 ? frameStartUs + frameBudgetUs : time_us_64() + 1000u);
 #if GEA_RP2350_FRAME_PHASE_PERF
-				phaseAddSleep(sleepDurationUs);
+		phaseRecordFrame(workEndUs - frameStartUs, time_us_64() - workEndUs, frameBudgetUs);
 #endif
-			}
-		} else {
-#if GEA_RP2350_FRAME_PHASE_PERF
-			phaseEndFrame(time_us_64(), 0);
-#endif
-			logFlushStats(nowMs);
-			sleep_us(1000);
-#if GEA_RP2350_FRAME_PHASE_PERF
-			phaseAddSleep(1000);
-#endif
-		}
 	}
 }

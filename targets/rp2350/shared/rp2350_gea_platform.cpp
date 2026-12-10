@@ -28,7 +28,6 @@
 #endif
 #include "ui/document.h"
 #include "ui/internal.h"
-#include "ui/signal.h"
 #include "ui/style.h"
 #include "ui/tree_internal.h"
 
@@ -141,10 +140,6 @@ extern "C" {
 #ifndef GEA_RP2350_PANEL_HW_VSCROLL
 #define GEA_RP2350_PANEL_HW_VSCROLL 0
 #endif
-
-namespace gea::framework::app::generated {
-void drainMicrotasks();
-}  // namespace gea::framework::app::generated
 
 namespace {
 
@@ -439,22 +434,6 @@ struct FlushWindow {
 constexpr int kMaxCollectedWindows = 64;
 constexpr int kWindowMergeGapShift = 2;
 constexpr int kDenseWindowMergeThresholdPercent = 75;
-
-struct ScheduledTimer {
-	double id = 0;
-	gea::host::TimerCallback callback;
-	double delayMs = 0;
-	double nextFireMs = 0;
-	bool interval = false;
-	bool active = false;
-};
-
-std::array<ScheduledTimer, 16> gTimers{};
-std::array<gea::host::AnimationFrameCallback, 16> gPendingRaf{};
-std::array<gea::host::AnimationFrameCallback, 16> gActiveRaf{};
-int gPendingRafCount = 0;
-double gNextTimerId = 1;
-double gLastTimestampMs = 0;
 
 std::array<gea::framework::events::Event, gea::framework::services::FrameScheduler::kEventQueueDepth> gEvents{};
 int gEventHead = 0;
@@ -1611,96 +1590,6 @@ double MemoryBackend::allocationPsramPeakBytes() { return static_cast<double>(gP
 
 namespace gea::host {
 
-double setTimeout(TimerCallback callback, double delayMs)
-{
-	if (!callback) return 0;
-	for (auto &timer : gTimers) {
-		if (timer.active) continue;
-		timer.id = gNextTimerId++;
-		timer.callback = std::move(callback);
-		timer.delayMs = std::max(0.0, delayMs);
-		timer.nextFireMs = gLastTimestampMs + timer.delayMs;
-		timer.interval = false;
-		timer.active = true;
-		return timer.id;
-	}
-	return 0;
-}
-
-double setInterval(TimerCallback callback, double delayMs)
-{
-	if (!callback) return 0;
-	for (auto &timer : gTimers) {
-		if (timer.active) continue;
-		timer.id = gNextTimerId++;
-		timer.callback = std::move(callback);
-		timer.delayMs = std::max(1.0, delayMs);
-		timer.nextFireMs = gLastTimestampMs + timer.delayMs;
-		timer.interval = true;
-		timer.active = true;
-		return timer.id;
-	}
-	return 0;
-}
-
-void clearTimeout(double id)
-{
-	for (auto &timer : gTimers) {
-		if (timer.id == id) timer.active = false;
-	}
-}
-
-void clearInterval(double id)
-{
-	clearTimeout(id);
-}
-
-void resetScheduledTimers()
-{
-	for (auto &timer : gTimers) timer.active = false;
-}
-
-double requestAnimationFrame(AnimationFrameCallback callback)
-{
-	if (!callback || gPendingRafCount >= static_cast<int>(gPendingRaf.size())) return 0;
-	const double id = gNextTimerId++;
-	gPendingRaf[static_cast<std::size_t>(gPendingRafCount++)] = std::move(callback);
-	return id;
-}
-
-void runAnimationFrameCallbacks(AnimationFrameTimestamp timestampMs)
-{
-	gLastTimestampMs = timestampMs;
-	for (auto &timer : gTimers) {
-		if (!timer.active || timer.nextFireMs > timestampMs || !timer.callback) continue;
-		timer.callback();
-		if (timer.interval) timer.nextFireMs = timestampMs + timer.delayMs;
-		else timer.active = false;
-	}
-
-	const int count = gPendingRafCount;
-	for (int i = 0; i < count; ++i) {
-		gActiveRaf[static_cast<std::size_t>(i)] = std::move(gPendingRaf[static_cast<std::size_t>(i)]);
-		gPendingRaf[static_cast<std::size_t>(i)] = nullptr;
-	}
-	gPendingRafCount = 0;
-	for (int i = 0; i < count; ++i) {
-		auto &callback = gActiveRaf[static_cast<std::size_t>(i)];
-		if (callback) callback(timestampMs);
-		callback = nullptr;
-	}
-}
-
-void resetAnimationFrameCallbacks()
-{
-	for (auto &callback : gPendingRaf) callback = nullptr;
-	for (auto &callback : gActiveRaf) callback = nullptr;
-	gPendingRafCount = 0;
-}
-
-void animationFramePerfStatsReset() {}
-AnimationFramePerfStats animationFramePerfStatsRead() { return {}; }
-
 AudioDestinationProperty::operator AudioDestinationNode() const { return AudioDestinationNode(); }
 AudioDestinationProperty::operator double() const { return 0.0; }
 AudioContextCurrentTimeProperty::operator double() const { return 0.0; }
@@ -1837,54 +1726,6 @@ bool StorageService::loadKv(std::string &out)
 void StorageService::saveKv(const std::string &) {}
 
 }  // namespace gea::framework::services
-
-namespace gea::framework::app {
-
-void Application::init(int width, int height, double devicePixelRatio)
-{
-	gea::embedded::ui::Document::setPreferredMountSize(width, height);
-	gea::embedded::ui::setViewportMetrics(width, height, devicePixelRatio);
-}
-
-void Application::frame(int timestampMs)
-{
-	generated::drainMicrotasks();
-	gea::host::runAnimationFrameCallbacks(timestampMs);
-	// Bound nodes written this frame apply once, before the document lays out
-	// and paints (`ui/signal.h`'s deferred queue), as in gea_app_entry.cpp.
-	gea::embedded::ui::flushDeferredSubscribers();
-	gea::embedded::ui::Document::instance().frame(timestampMs);
-	generated::drainMicrotasks();
-	gea::embedded::ui::flushDeferredSubscribers();
-	gea::embedded::ui::Document::instance().refreshMountedIfDirty();
-}
-
-void applicationFramePerfStatsReset() {}
-void applicationFramePerfStatsAdd(ApplicationFramePhase, std::int64_t) {}
-void applicationFramePerfStatsAdd(ApplicationFramePerfStats &, ApplicationFramePhase, std::int64_t) {}
-ApplicationFramePerfStats applicationFramePerfStatsRead() { return {}; }
-void applicationFramePhaseSet(ApplicationFramePhase) {}
-ApplicationFramePhase applicationFramePhaseRead() { return ApplicationFramePhase::Idle; }
-const char *applicationFramePhaseName(ApplicationFramePhase phase)
-{
-	switch (phase) {
-	case ApplicationFramePhase::DrainMicrotasks:
-		return "drainMicrotasks";
-	case ApplicationFramePhase::AnimationFrameCallbacks:
-		return "animationFrameCallbacks";
-	case ApplicationFramePhase::StyleRecompute:
-		return "styleRecompute";
-	case ApplicationFramePhase::DocumentFrame:
-		return "documentFrame";
-	case ApplicationFramePhase::RefreshMounted:
-		return "refreshMounted";
-	case ApplicationFramePhase::Idle:
-	default:
-		return "idle";
-	}
-}
-
-}  // namespace gea::framework::app
 
 namespace gea::platform::display {
 
