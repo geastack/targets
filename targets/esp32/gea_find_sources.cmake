@@ -73,6 +73,6 @@ function(_gea_collect_app_assets OUT_VAR APP_DIR)
     list(JOIN _GEA_FIND_DEFAULT_PRUNES "," _prune_arg)
     _gea_run_find_files(_assets "${APP_DIR}"
         --prune "${_prune_arg}"
-        --ext ".png,.jpg,.jpeg,.gif")
+        --ext ".png,.jpg,.jpeg,.gif,.json")
     set(${OUT_VAR} "${_assets}" PARENT_SCOPE)
 endfunction()
