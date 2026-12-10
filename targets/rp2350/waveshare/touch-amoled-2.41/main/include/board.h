@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 
 #include "displays/rm690b0/rm690b0.h"
@@ -59,6 +60,18 @@ struct Eta6098PowerConfig {
 	int batteryAdc;
 	int batteryAdcChannel;
 	gea::chips::eta6098::BatteryAdcConfig battery;
+};
+
+struct ButtonConfig {
+	// The silkscreen name, in PascalCase: the key event's `code`.
+	const char *code;
+	// The key it stands in for: the key event's `key`.
+	const char *key;
+	int pin;
+	int keyCode;
+	bool activeLow;
+	bool pullUp;
+	bool repeat = false;
 };
 
 struct StorageConfig {
@@ -123,6 +136,12 @@ public:
 	    .flashBytes = 16U * 1024U * 1024U,
 	    .psramBytes = 2U * 1024U * 1024U,
 	};
+
+	// PWR, sensed on the power key line (BOOT is the flash chip select, not a
+	// GPIO). It stands in for Enter, as PWR does on the Waveshare ESP32-S3 boards.
+	static constexpr std::array<ButtonConfig, 1> buttons{{
+	    {.code = "Power", .key = "Enter", .pin = power.powerKey, .keyCode = 13, .activeLow = true, .pullUp = true},
+	}};
 };
 
 using Board = WaveshareRp2350TouchAmoled241;
@@ -134,5 +153,6 @@ inline constexpr auto imu = Board::imu;
 inline constexpr auto rtc = Board::rtc;
 inline constexpr auto power = Board::power;
 inline constexpr auto storage = Board::storage;
+inline constexpr auto buttons = Board::buttons;
 
 }  // namespace gea::platform::board

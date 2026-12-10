@@ -46,6 +46,10 @@ struct StorageConfig {
 };
 
 struct ButtonConfig {
+	// The silkscreen name, in PascalCase: the key event's `code`.
+	const char *code;
+	// The key it stands in for: the key event's `key`.
+	const char *key;
 	int pin;
 	int keyCode;
 	bool activeLow;
@@ -103,12 +107,12 @@ public:
 	};
 
 	static constexpr std::array<ButtonConfig, 6> buttons{{
-	    {.pin = 6, .keyCode = kKeyCodeArrowDown, .activeLow = true, .pullUp = true, .repeat = true},
-	    {.pin = 7, .keyCode = kKeyCodeButtonA, .activeLow = true, .pullUp = true},
-	    {.pin = 9, .keyCode = kKeyCodeButtonB, .activeLow = true, .pullUp = true},
-	    {.pin = 10, .keyCode = kKeyCodeButtonC, .activeLow = true, .pullUp = true},
-	    {.pin = 11, .keyCode = kKeyCodeArrowUp, .activeLow = true, .pullUp = true, .repeat = true},
-	    {.pin = 22, .keyCode = kKeyCodeEscape, .activeLow = true, .pullUp = true},
+	    {.code = "Down", .key = "ArrowDown", .pin = 6, .keyCode = kKeyCodeArrowDown, .activeLow = true, .pullUp = true, .repeat = true},
+	    {.code = "A", .key = "a", .pin = 7, .keyCode = kKeyCodeButtonA, .activeLow = true, .pullUp = true},
+	    {.code = "B", .key = "b", .pin = 9, .keyCode = kKeyCodeButtonB, .activeLow = true, .pullUp = true},
+	    {.code = "C", .key = "c", .pin = 10, .keyCode = kKeyCodeButtonC, .activeLow = true, .pullUp = true},
+	    {.code = "Up", .key = "ArrowUp", .pin = 11, .keyCode = kKeyCodeArrowUp, .activeLow = true, .pullUp = true, .repeat = true},
+	    {.code = "Home", .key = "Escape", .pin = 22, .keyCode = kKeyCodeEscape, .activeLow = true, .pullUp = true},
 	}};
 };
 
