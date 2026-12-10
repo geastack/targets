@@ -235,11 +235,15 @@ if(GEA_EMBEDDED_APP)
         "${GEA_ENGINE}/image_store.cpp"
         "${GEA_ENGINE}/rasterized_font.cpp"
         "${GEA_ENGINE}/touch_runtime.cpp"
+        "${GEA_CORE}/app_frame_perf.cpp"
         "${GEA_CORE}/events.cpp"
+        "${GEA_CORE}/gea_app_entry.cpp"
         "${GEA_CORE}/program.cpp"
         "${GEA_ELEMENTS}/ui/camera_element.cpp"
         "${GEA_ELEMENTS}/ui/virtual_list.cpp"
         "${GEA_HOST}/host/image.cpp"
+        "${GEA_HOST}/host/timers.cpp"
+        "${GEA_HOST}/host/worker.cpp"
         ${GEA_ENGINE_UI_SOURCES}
     )
 
@@ -247,6 +251,7 @@ if(GEA_EMBEDDED_APP)
         ${GEA_RP2350_LAYER}/app.cpp
         ${GEA_RP2350_LAYER}/rp2350_gea_platform.cpp
         ${GEA_RP2350_LAYER}/rp2350_host_fetch_stub.cpp
+        ${GEA_RP2350_LAYER}/gea_cooperative_threads.cpp
         ${GEA_RP2350_LAYER}/gea_std_mutex.cpp
         ${GEA_RP2350_LAYER}/gea_tls.c
         main/rp2350_panel.cpp
@@ -280,9 +285,17 @@ if(GEA_EMBEDDED_APP)
 
     target_compile_definitions(gea_rp2350_touch_amoled_241_app PRIVATE
         ${GEA_EMBEDDED_APP_DEFINES}
-        # The JS program runs on core 0 only; core 1 renders pixels and never
-        # touches a runtime object. Bare-metal has no TLS (__aeabi_read_tp).
+        # The program and its workers share core 0 and switch only where they
+        # wait, so the runtime needs no atomic counts or per-thread pools.
+        # Core 1 renders pixels and never touches a runtime object.
         GEA_RUNTIME_SINGLE_THREADED=1
+        # Dedicated workers run as cooperative threads on core 0
+        # (gea_cooperative_threads.cpp): a thread switches only where it waits.
+        GEA_HOST_COOPERATIVE_THREADS=1
+        # No radio: the frame loop skips the network callback pumps.
+        GEA_EMBEDDED_NETWORK_SERVICES_DISABLED=1
+        # No video host is linked.
+        GEA_UI_VIDEO_NODES=0
         GEA_EMBEDDED_PIXEL_PANEL_ENDIAN=1
         GEA_EMBEDDED_DISPLAY_WIDTH=${GEA_EMBEDDED_DISPLAY_WIDTH}
         GEA_EMBEDDED_DISPLAY_HEIGHT=${GEA_EMBEDDED_DISPLAY_HEIGHT}
