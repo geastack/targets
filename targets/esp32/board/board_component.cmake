@@ -669,7 +669,6 @@ add_custom_command(
             --build-config "${GEA_BUILD_CONFIG_JSON}"
             --app-dir ${GEA_EMBEDDED_APP_DIR}
             --entry ${GEA_EMBEDDED_APP_ENTRY}
-            --cpp-board "${GEA_EMBEDDED_CPP_BOARD}"
             --out-dir ${GENERATED_APP_DIR}
             --geatsc-bin ${_GEATSC_BIN}
             --font-viewport-width ${_GEA_EFFECTIVE_GEA_EMBEDDED_DISPLAY_WIDTH}
