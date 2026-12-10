@@ -461,6 +461,9 @@ if(GEA_APP_CANVAS_ONLY)
     set(GEA_FW_C_SOURCES_FOR_APP "")
 endif()
 
+# The BOOT button reports to a system shell when one is installed (host/system.h).
+set(GEA_BOARD_LAUNCHER_BUTTON_SOURCES "launcher_button.cpp")
+
 if(NOT GEA_APP_CANVAS_ONLY)
     # i2c.cpp, launcher_button.cpp and sdcard_mount.cpp are already NC-tolerant:
     # each checks GPIO_NUM_NC and declines to bring its peripheral up, so a board
@@ -616,8 +619,6 @@ if(NOT GEA_CUSTOM_QSPI_PCLK_HZ)
     set(GEA_CUSTOM_QSPI_PCLK_HZ 80000000)
 endif()
 
-# The BOOT button reports to a system shell when one is installed (host/system.h).
-set(GEA_BOARD_LAUNCHER_BUTTON_SOURCES "launcher_button.cpp")
 idf_component_register(
     SRCS
         ${GEA_EMBEDDED_BOARD_SOURCES}
