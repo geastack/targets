@@ -221,6 +221,7 @@ if(GEA_EMBEDDED_APP)
         "${GEA_ELEMENTS}/ui/camera_element.cpp"
         "${GEA_ELEMENTS}/ui/virtual_list.cpp"
         "${GEA_HOST}/input.cpp"
+        "${GEA_HOST}/host/gpio.cpp"
         "${GEA_HOST}/host/image.cpp"
         "${GEA_HOST}/host/timers.cpp"
         "${GEA_HOST}/host/worker.cpp"
@@ -230,6 +231,7 @@ if(GEA_EMBEDDED_APP)
     add_executable(gea_rp2350_tufty_2350_app
         "${GEA_RP2350_LAYER}/app.cpp"
         "${GEA_RP2350_LAYER}/rp2350_gea_platform.cpp"
+        "${GEA_RP2350_LAYER}/rp2350_gpio.cpp"
         "${GEA_RP2350_LAYER}/rp2350_host_fetch_stub.cpp"
         "${GEA_RP2350_LAYER}/gea_cooperative_threads.cpp"
         "${GEA_RP2350_LAYER}/gea_std_mutex.cpp"
