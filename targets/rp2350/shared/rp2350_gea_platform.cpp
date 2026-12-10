@@ -17,6 +17,7 @@
 #include "input.h"
 #include "memory.h"
 #include "pixel.h"
+#include "rp2350_gpio.h"
 #include "services/frame_scheduler.h"
 #include "services/storage_service.h"
 #include "touch.h"
@@ -442,17 +443,28 @@ bool gEventQueueStarted = false;
 
 #if GEA_RP2350_HAS_BUTTONS
 std::array<bool, board::buttons.size()> gButtonDown{};
+// Each button's id in the framework's named-button table (input.h), so its
+// presses reach the app with `code` set and Buttons can list it.
+std::array<int, board::buttons.size()> gButtonId{};
 // Next time (µs since boot) a held auto-repeat button re-fires its keydown.
 std::array<std::uint64_t, board::buttons.size()> gButtonNextRepeatUs{};
 
 void dispatchKeyInput()
 {
 	auto &tree = gea::embedded::ui::Tree::instance();
-	for (int keyCode = gea::framework::input::consumeKeyDown(); keyCode != 0;
-	     keyCode = gea::framework::input::consumeKeyDown()) {
+	gea::framework::input::HardwareKeyEvent key{};
+	while (gea::framework::input::consumeKeyEvent(key)) {
+		const int keyCode = key.keyCode;
 		gea::framework::events::PointerEvent event{};
-		event.type = gea::framework::events::PointerEventType::KeyDown;
+		event.type = key.pressed ? gea::framework::events::PointerEventType::KeyDown
+		                         : gea::framework::events::PointerEventType::KeyUp;
 		event.keyCode = keyCode;
+		// A board button names itself in `code`; `key` is its default alias.
+		if (key.button >= 0) {
+			event.code = gea::framework::input::buttonCode(key.button);
+			const char *alias = gea::framework::input::buttonKey(key.button);
+			event.key = *alias ? alias : "Unidentified";
+		}
 		event.bubbles = true;
 		event.cancelable = true;
 
@@ -478,7 +490,7 @@ void dispatchKeyInput()
 		constexpr int kKeyCodeArrowUp = 38;    // web keyCode for ArrowUp
 		constexpr int kKeyCodeArrowDown = 40;  // web keyCode for ArrowDown
 		constexpr int kButtonScrollStepPx = 12;
-		if (inputId < 0 && !event.defaultPrevented) {
+		if (key.pressed && inputId < 0 && !event.defaultPrevented) {
 			if (keyCode == kKeyCodeArrowDown) {
 				tree.scrollByKeyStep(kButtonScrollStepPx);
 			} else if (keyCode == kKeyCodeArrowUp) {
@@ -1445,6 +1457,8 @@ void boardIoInit()
 		gpio_set_dir(button.pin, GPIO_IN);
 		if (button.pullUp) gpio_pull_up(button.pin);
 		gButtonDown[i] = button.activeLow ? gpio_get(button.pin) == 0 : gpio_get(button.pin) != 0;
+		gButtonId[i] = gea::framework::input::registerButton(button.code, button.key, button.keyCode, button.pin);
+		gea::platform::rp2350::gpio::claimPin(button.pin);
 	}
 #endif
 }
@@ -1510,7 +1524,7 @@ bool startSyntheticDrag(int x1, int y1, int x2, int y2, int steps, int delayMs)
 void pollButtons()
 {
 #if GEA_RP2350_HAS_BUTTONS
-	// Press edge always queues one keydown. Buttons flagged `repeat` also
+	// Press edge queues a keydown, release a keyup. Buttons flagged `repeat` also
 	// auto-repeat while held — an initial delay, then a steady interval —
 	// matching a keyboard's typematic repeat, so holding Up/Down keeps the
 	// view scrolling instead of nudging once per press.
@@ -1521,11 +1535,13 @@ void pollButtons()
 		const auto &button = board::buttons[i];
 		const bool down = button.activeLow ? gpio_get(button.pin) == 0 : gpio_get(button.pin) != 0;
 		if (down && !gButtonDown[i]) {
-			gea::framework::input::queueKeyDown(button.keyCode);
+			gea::framework::input::queueButton(gButtonId[i], true);
 			gButtonNextRepeatUs[i] = nowUs + kButtonRepeatInitialDelayUs;
 		} else if (down && button.repeat && nowUs >= gButtonNextRepeatUs[i]) {
-			gea::framework::input::queueKeyDown(button.keyCode);
+			gea::framework::input::queueButton(gButtonId[i], true);
 			gButtonNextRepeatUs[i] = nowUs + kButtonRepeatIntervalUs;
+		} else if (!down && gButtonDown[i]) {
+			gea::framework::input::queueButton(gButtonId[i], false);
 		}
 		gButtonDown[i] = down;
 	}
