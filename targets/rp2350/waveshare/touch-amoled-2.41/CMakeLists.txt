@@ -334,7 +334,7 @@ if(GEA_EMBEDDED_APP)
             -Wno-unused-variable
             -Wno-return-type
             -Wno-format-truncation
-            -Os
+            -O2
     )
 
     # SDK memmap plus the TLS thread pointer gea_tls.c returns.

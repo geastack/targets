@@ -221,13 +221,13 @@ set(APP_GENERATED_SOURCES
 set(GEATSC_COMPILE_OPTIONS
     -Wno-unused-variable
     -Wno-return-type
-    -Os
+    -O2
 )
 set(GEATSC_COMPILE_DEFINITIONS "")
 if(NOT CMAKE_SCRIPT_MODE_FILE)
     set_source_files_properties(
         "${GEA_HOST}/host/rtc_esp.cpp"
-        PROPERTIES COMPILE_OPTIONS "-Wno-unused-variable;-Os"
+        PROPERTIES COMPILE_OPTIONS "-Wno-unused-variable;-O2"
     )
 endif()
 set(GEA_EMBEDDED_HTTPS_REQUIRES "")
