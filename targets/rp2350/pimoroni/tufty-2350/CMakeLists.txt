@@ -30,6 +30,17 @@ foreach(_GEA_REQUIRED_ENV GEA_CORE_DIR GEA_COMPILER_DIR GEA_CHIPS_DIR GEA_ENGINE
 endforeach()
 get_filename_component(GEA_CORE "$ENV{GEA_CORE_DIR}" REALPATH)
 get_filename_component(GEA_COMPILER "$ENV{GEA_COMPILER_DIR}" REALPATH)
+# The compiler is the one GEA_COMPILER_DIR names, passed to the codegen script
+# explicitly as every ESP32 target does: left out, the script falls back to the
+# installed @geastack/compiler and an override silently builds with the release.
+# Its dist and the runtime headers it copies into each app are codegen inputs,
+# so switching compiler, or editing a header, regenerates the app's C++.
+set(GEA_GEATSC_BIN "${GEA_COMPILER}/dist/cli.js")
+file(GLOB_RECURSE GEA_GEATSC_DEPS CONFIGURE_DEPENDS
+    "${GEA_COMPILER}/dist/*.js"
+    "${GEA_COMPILER}/src/targets/cpp/runtime/*.h"
+    "${GEA_COMPILER}/src/targets/cpp/runtime/*.cpp"
+)
 get_filename_component(GEA_CHIPS "$ENV{GEA_CHIPS_DIR}" REALPATH)
 get_filename_component(GEA_ENGINE "$ENV{GEA_ENGINE_DIR}" REALPATH)
 get_filename_component(GEA_HOST "$ENV{GEA_HOST_DIR}" REALPATH)
@@ -168,6 +179,7 @@ if(GEA_EMBEDDED_APP)
             --app-dir "${GEA_APP_DIR}"
             --entry "${GEA_APP_ENTRY}"
             --out-dir "${GEA_APP_BUILD_DIR}"
+            --geatsc-bin "${GEA_GEATSC_BIN}"
             --gea-ir-backend
             --pixel-panel-endian 1
             --font-viewport-width ${GEA_RP2350_TUFTY_DISPLAY_WIDTH}
@@ -179,6 +191,8 @@ if(GEA_EMBEDDED_APP)
             "${GEA_BUILD_CONFIG_JSON}"
             "${GEA_CORE}/scripts/build-gea-vite-geatsc.mjs"
             ${GEA_APP_INPUTS}
+            "${GEA_GEATSC_BIN}"
+            ${GEA_GEATSC_DEPS}
         VERBATIM
     )
     add_custom_target(gea_rp2350_tufty_2350_codegen DEPENDS "${GEA_APP_STAMP}")
