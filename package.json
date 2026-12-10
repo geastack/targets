@@ -1,6 +1,6 @@
 {
   "name": "@geastack/targets",
-  "version": "0.2.12",
+  "version": "0.2.13",
   "description": "Native embedded build targets (ESP32-IDF, RP2350) for geastack apps: board sources, target catalog, and CMake glue driven by the gea CLI.",
   "license": "GPL-3.0-only",
   "repository": {
@@ -39,11 +39,11 @@
   "dependencies": {
     "@geastack/chips": "^0.1.10",
     "@geastack/compiler": "^1.0.90",
-    "@geastack/core": "^0.1.85",
+    "@geastack/core": "^0.1.86",
     "@geastack/elements": "^0.1.8",
     "@geastack/engine": "^0.1.49",
-    "@geastack/geatsc-plugin-gea": "^0.1.39",
-    "@geastack/host": "^0.1.39"
+    "@geastack/geatsc-plugin-gea": "^0.1.40",
+    "@geastack/host": "^0.1.40"
   },
   "scripts": {
     "test": "for f in $(git ls-files | grep -E '(^|/)(test[-_][^/]*|[^/]*\\.test)\\.mjs$'); do echo \"==> $f\"; node \"$f\" || exit 1; done"
