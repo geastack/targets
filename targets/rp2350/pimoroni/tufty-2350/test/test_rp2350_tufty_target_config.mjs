@@ -187,7 +187,7 @@ assert.match(rp2350Platform, /queueKeyDown\(button\.keyCode\)/, 'RP2350 button p
 assert.match(rp2350Platform, /dispatchKeyInput\(\)/, 'RP2350 platform should dispatch queued hardware key events')
 assert.match(rp2350App, /const std::uint64_t frameStartUs = time_us_64\(\)/, 'RP2350 app loop should measure frame work before sleeping')
 assert.match(rp2350App, /gea\.rp2350\.alloc sram_allocs=%u psram_allocs=%u/, 'RP2350 app should log per-pool allocation counts')
-assert.match(rp2350App, /frameBudgetUs - elapsedUs/, 'RP2350 app loop should sleep only the remaining frame budget')
+assert.match(rp2350App, /runThreadsUntil\(frameBudgetUs > 0 \? frameStartUs \+ frameBudgetUs/, 'RP2350 app loop should idle (running workers) only until the frame budget ends')
 assert.doesNotMatch(rp2350App, /sleep_ms\(intervalMs > 0 \? intervalMs : 1\)/, 'RP2350 app loop should not sleep a full frame after rendering')
 assert.ok(
   rp2350App.indexOf('gea::rp2350::boardIoInit();') < rp2350App.indexOf('waitForUsbConsole();'),
