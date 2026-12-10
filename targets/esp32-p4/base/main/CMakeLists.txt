@@ -249,7 +249,7 @@ set(APP_GENERATED_SOURCES
     ${GENERATED_ASSETS_CPP}
 )
 if(NOT GEA_BUILD_COMPILER_GENERATED_CODE_OPTIMIZATION)
-    set(GEA_BUILD_COMPILER_GENERATED_CODE_OPTIMIZATION "Os")
+    set(GEA_BUILD_COMPILER_GENERATED_CODE_OPTIMIZATION "O2")
 endif()
 set(GEATSC_COMPILE_OPTIONS
     -Wno-unused-variable
@@ -260,7 +260,7 @@ set(GEATSC_COMPILE_DEFINITIONS "")
 if(NOT CMAKE_SCRIPT_MODE_FILE)
     set_source_files_properties(
         "${GEA_HOST}/host/rtc_esp.cpp"
-        PROPERTIES COMPILE_OPTIONS "-Wno-unused-variable;-Os"
+        PROPERTIES COMPILE_OPTIONS "-Wno-unused-variable;-O2"
     )
 endif()
 set(GEA_EMBEDDED_HTTPS_REQUIRES "")
@@ -540,7 +540,6 @@ add_custom_command(
             --build-config "${GEA_BUILD_CONFIG_JSON}"
             --app-dir ${GEA_EMBEDDED_APP_DIR}
             --entry ${GEA_EMBEDDED_APP_ENTRY}
-            --cpp-board "${GEA_EMBEDDED_CPP_BOARD}"
             --out-dir ${GENERATED_APP_DIR}
             --geatsc-bin ${_GEATSC_BIN}
             --font-device-pixel-ratio ${GEA_EMBEDDED_CSS_DEVICE_PIXEL_RATIO}

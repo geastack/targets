@@ -28,6 +28,7 @@
 #endif
 #include "ui/document.h"
 #include "ui/internal.h"
+#include "ui/signal.h"
 #include "ui/style.h"
 #include "ui/tree_internal.h"
 
@@ -1849,8 +1850,12 @@ void Application::frame(int timestampMs)
 {
 	generated::drainMicrotasks();
 	gea::host::runAnimationFrameCallbacks(timestampMs);
+	// Bound nodes written this frame apply once, before the document lays out
+	// and paints (`ui/signal.h`'s deferred queue), as in gea_app_entry.cpp.
+	gea::embedded::ui::flushDeferredSubscribers();
 	gea::embedded::ui::Document::instance().frame(timestampMs);
 	generated::drainMicrotasks();
+	gea::embedded::ui::flushDeferredSubscribers();
 	gea::embedded::ui::Document::instance().refreshMountedIfDirty();
 }
 

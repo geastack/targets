@@ -19,7 +19,7 @@ for (const entry of readdirSync(targets, { recursive: true })) {
   if (entry.split(/[\\/]/).some((part) => skipped.includes(part))) continue
   const file = join(targets, entry)
   const source = readFileSync(file, 'utf8')
-  if (!source.includes('--cpp-board') || !source.includes('build-gea-vite-geatsc.mjs')) continue
+  if (!/--font-device-pixel-ratio\s/.test(source) || !source.includes('build-gea-vite-geatsc.mjs')) continue
   assert.match(source, /--font-viewport-width\s+\$\{\w+\}/, `${file} should forward the render width`)
   assert.match(source, /--font-viewport-height\s+\$\{\w+\}/, `${file} should forward the render height`)
   checked++

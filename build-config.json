@@ -326,7 +326,7 @@
       ],
       "defaults": {
         "compiler": {
-          "generatedCodeOptimization": "Os",
+          "generatedCodeOptimization": "O2",
           "numberPrecision": "float64"
         },
         "renderer": {
@@ -441,7 +441,7 @@
       ],
       "defaults": {
         "compiler": {
-          "generatedCodeOptimization": "Os",
+          "generatedCodeOptimization": "O2",
           "numberPrecision": "float64"
         },
         "renderer": {
@@ -530,7 +530,7 @@
       ],
       "defaults": {
         "compiler": {
-          "generatedCodeOptimization": "Os",
+          "generatedCodeOptimization": "O2",
           "numberPrecision": "float64"
         },
         "renderer": {
@@ -614,7 +614,7 @@
       ],
       "defaults": {
         "compiler": {
-          "generatedCodeOptimization": "Os",
+          "generatedCodeOptimization": "O2",
           "numberPrecision": "float64"
         },
         "renderer": {
@@ -654,7 +654,7 @@
       ],
       "defaults": {
         "compiler": {
-          "generatedCodeOptimization": "Os",
+          "generatedCodeOptimization": "O2",
           "numberPrecision": "float64"
         },
         "renderer": {
@@ -726,7 +726,7 @@
       ],
       "defaults": {
         "compiler": {
-          "generatedCodeOptimization": "Os",
+          "generatedCodeOptimization": "O2",
           "numberPrecision": "float64"
         },
         "renderer": {
