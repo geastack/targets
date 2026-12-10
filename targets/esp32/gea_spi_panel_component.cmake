@@ -275,14 +275,14 @@ set(APP_GENERATED_SOURCES
 set(GEATSC_COMPILE_OPTIONS
     -Wno-unused-variable
     -Wno-return-type
-    -Os
+    -O2
     ${GEA_XTENSA_LITERALS}  # -mtext-section-literals on xtensa, empty on riscv (gea_framework.cmake)
 )
 set(GEATSC_COMPILE_DEFINITIONS "")
 if(NOT CMAKE_SCRIPT_MODE_FILE)
     set_source_files_properties(
         "${GEA_HOST}/host/rtc_esp.cpp"
-        PROPERTIES COMPILE_OPTIONS "-Wno-unused-variable;-Os"
+        PROPERTIES COMPILE_OPTIONS "-Wno-unused-variable;-O2"
     )
 endif()
 set(GEA_EMBEDDED_HTTPS_REQUIRES "")
@@ -524,6 +524,10 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE
     GEA_CPP_USE_TO_CHARS_DOUBLE=0
     GEA_EMBEDDED_HEAP_DIAGNOSTICS_LOG=${GEA_EMBEDDED_HEAP_DIAGNOSTICS_LOG_VALUE}
     GEA_EMBEDDED_CSS_DEVICE_PIXEL_RATIO=${GEA_EMBEDDED_CSS_DEVICE_PIXEL_RATIO}
+    # Read back from Home's flags by .geapp builds, so an installed app bakes its
+    # glyphs the way Home did; 0 = the default.
+    GEA_EMBEDDED_FONT_SUPERSAMPLE=$<IF:$<BOOL:${GEA_EMBEDDED_TARGET_FONT_SUPERSAMPLE}>,${GEA_EMBEDDED_TARGET_FONT_SUPERSAMPLE},0>
+    GEA_EMBEDDED_FONT_ATLAS_BITS=$<IF:$<BOOL:${GEA_EMBEDDED_TARGET_FONT_ATLAS_BITS}>,${GEA_EMBEDDED_TARGET_FONT_ATLAS_BITS},0>
     GEA_EMBEDDED_HAS_GENERATED_FONTS=1
     GEA_EMBEDDED_APP_FRAME_TASK_CORE=0
     GEA_EMBEDDED_FRAME_SCHEDULER_DROP_CATCHUP_FRAMES=0
@@ -571,6 +575,16 @@ _gea_collect_app_assets(_ACTIVE_APP_ASSETS "${GEA_EMBEDDED_APP_DIR}")
 set(_GEATSC_BIN "${GEA_COMPILER}/dist/cli.js")
 set(_GEATSC_BUILD_STAMP "${GENERATED_APP_DIR}/geatsc_build.stamp")
 set(_GEA_VITE_GEATSC_SCRIPT "${GEA_CORE}/scripts/build-gea-vite-geatsc.mjs")
+# Glyph baking a panel needs, from the board config: GEA_EMBEDDED_TARGET_FONT_SUPERSAMPLE
+# (1 = crisp, non-antialiased glyphs for a 1-bit panel) and GEA_EMBEDDED_TARGET_FONT_ATLAS_BITS
+# (2 = four coverage levels for a four-gray panel). Unset, fonts bake at 4x AA and 8 bits.
+set(_GEA_PANEL_FONT_ARGS "")
+if(GEA_EMBEDDED_TARGET_FONT_SUPERSAMPLE)
+    list(APPEND _GEA_PANEL_FONT_ARGS --font-supersample ${GEA_EMBEDDED_TARGET_FONT_SUPERSAMPLE})
+endif()
+if(GEA_EMBEDDED_TARGET_FONT_ATLAS_BITS)
+    list(APPEND _GEA_PANEL_FONT_ARGS --font-atlas-bits ${GEA_EMBEDDED_TARGET_FONT_ATLAS_BITS})
+endif()
 file(GLOB_RECURSE _GEATSC_DIST_SRCS CONFIGURE_DEPENDS
     "${GEA_COMPILER}/dist/*.js"
     "${GEA_COMPILER}/dist/targets/cpp/runtime/*.cpp"
@@ -582,13 +596,13 @@ add_custom_command(
             --build-config "${GEA_BUILD_CONFIG_JSON}"
             --app-dir ${GEA_EMBEDDED_APP_DIR}
             --entry ${GEA_EMBEDDED_APP_ENTRY}
-            --cpp-board "${GEA_EMBEDDED_CPP_BOARD}"
             --out-dir ${GENERATED_APP_DIR}
             --geatsc-bin ${_GEATSC_BIN}
             --geatsc-gea-plugin "${GEA_PLUGIN}/dist/index.js"
             --font-viewport-width ${GEA_EMBEDDED_TARGET_DISPLAY_WIDTH}
             --font-viewport-height ${GEA_EMBEDDED_TARGET_DISPLAY_HEIGHT}
             --font-device-pixel-ratio ${GEA_EMBEDDED_CSS_DEVICE_PIXEL_RATIO}
+            ${_GEA_PANEL_FONT_ARGS}
             --pixel-panel-endian ${GEA_EMBEDDED_TARGET_PIXEL_PANEL_ENDIAN}
             --gea-ir-backend
             # Stylesheet registration as a function app_main calls at boot (and the

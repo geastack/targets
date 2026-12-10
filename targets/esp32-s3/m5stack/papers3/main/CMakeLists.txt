@@ -24,6 +24,9 @@ set(GEA_EMBEDDED_TARGET_DISPLAY_NATIVE_HEIGHT 960)
 # board it was authored for.
 set(GEA_EMBEDDED_TARGET_CSS_DEVICE_PIXEL_RATIO "1.0")
 set(GEA_EMBEDDED_TARGET_DISPLAY_MONOCHROME 1)
+# A 16-level framebuffer, but glyph antialiasing needs only four offline-quantized coverage
+# levels: the edge treatment is baked into the atlas and XIP reads a quarter of the bytes.
+set(GEA_EMBEDDED_TARGET_FONT_ATLAS_BITS 2)
 # Real BMI270 accelerometer/gyroscope, not the no-op default.
 set(GEA_EMBEDDED_TARGET_IMU_SOURCE "imu.cpp")
 set(GEA_EMBEDDED_TARGET_AUDIO_SOURCE "${CMAKE_CURRENT_LIST_DIR}/audio_stub.cpp")

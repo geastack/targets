@@ -31,8 +31,6 @@ test('T-Display-S3 Long target matches the vendor display wiring and geometry', 
   assert.match(cmake, /GEA_EMBEDDED_FLUSH_UNITE_ALL=0/)
   assert.match(cmake, /GEA_EMBEDDED_FRAME_SCHEDULER_MAX_CATCHUP_FRAMES_BEFORE_YIELD=60/)
   assert.match(cmake, /GEA_EMBEDDED_DISPLAY_SPI_TRANSACTION_QUEUE_DEPTH=2/)
-  // -Os on purpose: the one-time large-partition migration image must fit the
-  // original 2 MiB OTA layout (see the CMakeLists comment).
   assert.match(cmake, /GEA_EMBEDDED_AXS15231B_PANEL=1/)
   assert.match(cmake, /GEA_EMBEDDED_AXS15231B_BACKLIGHT_GPIO=1/)
 
@@ -73,7 +71,7 @@ test('T-Display-S3 Long target reads both physical touch-controller revisions', 
 test('LILYGO build defaults and restrictions are independent of app identity', async () => {
   const catalog = JSON.parse(await readFile(path.join(targetsRoot, 'build-config.json'), 'utf8'))
   const board = catalog.boards['esp32-s3-lilygo-t-display-s3-long']
-  assert.equal(board.defaults.compiler.generatedCodeOptimization, 'Os')
+  assert.equal(board.defaults.compiler.generatedCodeOptimization, 'O2')
   assert.equal(board.defaults.renderer.fuseReplayFlush, false)
   assert.deepEqual(board.constraints['renderer.fuseReplayFlush'], [false])
   assert.deepEqual(board.constraints['display.framebufferStream'], ['independent'])

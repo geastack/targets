@@ -13,6 +13,7 @@
 #include "ui/document.h"
 #include "ui/tree_internal.h"
 #include "ui/refresh_perf.h"
+#include "ui/signal.h"
 #include "ui/style.h"
 
 #include "hardware/clocks.h"
@@ -450,6 +451,22 @@ void runFrame(int timestampMs)
 		phaseUs = nowUs;
 	}
 #endif
+	// Bound nodes written this frame (`ui/signal.h`'s deferred queue) apply once,
+	// against their final values, before the style pass and paint read them.
+	// The same point as gea_app_entry.cpp's frame(), which this loop mirrors.
+	// GEA_BINDING_FLUSH_LOG=1 prints what the flush ran and cost, as
+	// gea_app_entry.cpp does, for benchmarks that time only the writing loop.
+	{
+#if defined(GEA_BINDING_FLUSH_LOG) && GEA_BINDING_FLUSH_LOG
+		const std::uint64_t flushStartUs = time_us_64();
+		const std::uint32_t ran = gea::embedded::ui::flushDeferredSubscribers();
+		if (ran > 0)
+			std::printf("bindflush runs=%u us=%llu\n", static_cast<unsigned>(ran),
+				static_cast<unsigned long long>(time_us_64() - flushStartUs));
+#else
+		gea::embedded::ui::flushDeferredSubscribers();
+#endif
+	}
 	// Apply the coalesced recompute so layout/paint below see final styles.
 	gea::embedded::ui::endStyleMountBatch();
 	gea::embedded::ui::Document::instance().frame(timestampMs);
