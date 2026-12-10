@@ -199,7 +199,6 @@ if(GEA_EMBEDDED_APP)
             --out-dir "${GEA_APP_BUILD_DIR}"
             --geatsc-bin "${GEA_GEATSC_BIN}"
             --gea-ir-backend
-            --cpp-board "${GEA_EMBEDDED_CPP_BOARD}"
             --cpp-prelude-symbol gea_plugin_cpp_register_prelude
             --pixel-panel-endian 1
             --font-viewport-width ${GEA_EMBEDDED_DISPLAY_WIDTH}
