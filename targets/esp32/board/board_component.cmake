@@ -131,6 +131,8 @@ endif()
 list(APPEND _GEA_COMPILER_DEP_SRCS
     "${GEA_CORE}/scripts/build-gea-vite-geatsc.mjs"
     "${GEA_CORE}/scripts/gea-embedded-compat-transform.mjs"
+    "${GEA_CORE}/scripts/gea-vite-lottie-plugin.mjs"
+    "${GEA_CORE}/scripts/lottie-compile.mjs"
     "${GEA_CORE}/scripts/generate-gea-embedded-fonts.mjs"
     ${_GEA_UPSTREAM_GEA_SRCS}
     ${_GEATSC_GEA_PLUGIN_SRCS}
