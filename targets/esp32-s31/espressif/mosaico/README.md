@@ -88,7 +88,11 @@ whose compiler analysis reaches the `Camera` binding. The BSP owns the separate
 expansion I2C1 bus on GPIO0/1; Gea continues to own the onboard I2C0 bus, panel,
 touch and audio. The Type-C USB-OTG console works while DVP capture is active.
 
-`Camera.open()` starts continuous UYVY capture on a native worker. The worker
+`Camera.open()` starts continuous UYVY capture on a native worker. The SC101IOT
+streams 640 × 480, its default mode in `sdkconfig.defaults`: the stream's two
+buffers and the DVP driver's backup frame are each a whole frame, and three
+1.8 MB frames at 1280 × 720 often do not fit in PSRAM beside a loaded app, so the
+open failed. The preview takes every frame at the sensor's 15 fps. The worker
 returns each borrowed camera buffer immediately after downsampling, and JPEG
 encoding runs at most once every two seconds. `Camera.captureFrame()` consumes
 the newest JPEG data URL without waiting; it returns an empty string when no
@@ -97,11 +101,10 @@ cannot accumulate frames.
 
 Images are rotated counter-clockwise by 90 degrees to correct the module's
 mounting orientation, then fit inside **320 × 240 pixels** at JPEG quality 70.
-The encoder uses whole 16-pixel blocks: the SC101IOT's 1280 × 720 default becomes
-an upright **128 × 240** image; the OV3640's 1024 × 768 default becomes
-**176 × 240**. Encoded images are capped at 96 KiB before base64 encoding.
+The encoder uses whole 16-pixel blocks: the SC101IOT's 640 × 480 stream becomes
+an upright **176 × 240** image, as does the OV3640's 1024 × 768 default. Encoded images are capped at 96 KiB before base64 encoding.
 Local preview and still captures retain the sensor's original capture aspect
-ratio at 160 pixels wide (160 × 90 on SC101IOT, 160 × 120 on OV3640), without
+ratio at 160 pixels wide (160 × 120 on both), without
 the upload's portrait rotation or JPEG block alignment. `Camera.orientation`
 reports the configured 180° mounting; preview pixels are already corrected for it.
 The two paths transform the raw sensor frame differently: the upload rotates it

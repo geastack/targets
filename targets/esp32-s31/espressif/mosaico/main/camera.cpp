@@ -30,6 +30,8 @@ namespace pixel = gea::framework::graphics::pixel;
 namespace frame = gea::host::camera_frame;
 constexpr char kTag[] = "mosaico_camera";
 constexpr std::int64_t kFrameIntervalUs = 2'000'000;
+constexpr std::int64_t kPreviewIntervalUs = 1'000'000 / 15 - 2'000;
+
 
 class CameraDriver final : public CameraFrameProvider {
 public:
@@ -88,7 +90,8 @@ public:
           source.size / stride >= source.height) {
         // Keep a fixed cadence: scheduling from each received frame would
         // drop every other frame on a 15 Hz sensor and cap preview at 7.5 Hz.
-        nextPreview = (now / 100000 + 1) * 100000;
+        // The cadence matches the sensor, so every frame reaches the preview.
+        nextPreview = (now / kPreviewIntervalUs + 1) * kPreviewIntervalUs;
         const int w = self.previewSize.width, h = self.previewSize.height;
         preview.resize(std::size_t(w) * h);
         const auto channel = [](int value) { return std::uint8_t(std::clamp(value, 0, 255)); };
@@ -212,6 +215,12 @@ public:
     mosaico_camera_config_t config = MOSAICO_CAMERA_DEFAULT_CONFIG();
     // The two sensors have different supported sizes. Let the SDK detect
     // either sensor's UYVY default, then downsample for upload on this worker.
+    // esp_video only accepts the sensor's current mode, so the stream size is
+    // the sensor's Kconfig default: VGA on the SC101IOT (sdkconfig.defaults).
+    // Its stream buffers and the DVP backup frame are each a whole frame; at
+    // 1280 x 720 those are three 1.8 MB blocks, which often do not fit in PSRAM
+    // beside a loaded app ("no mem for DVP backup buffer"). Every frame the app
+    // sees is a 160-pixel preview or a small upload, so VGA loses nothing.
     // Keep the SDK's 1000ms deadline: stream startup dequeues the first
     // frame too, and the SC101IOT does not reliably deliver it within 100ms.
     // The module bus (SCCB plus the module EEPROM, internal pull-ups only)
