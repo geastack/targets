@@ -30,6 +30,8 @@ set(GEA_BOARD_PARTIAL_PAD_Y 0)
 # board_power.cpp's, and it gives display init its prepareDisplayPanel().
 set(GEA_BOARD_EXTRA_REQUIRES
     esp_codec_dev
+    # display.cpp: the PPA scales full-frame images (ppa_scaled_blit.h).
+    esp_driver_ppa
     esp_driver_ledc
     espressif__bmm150
     espressif__esp_tinyusb
