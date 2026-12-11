@@ -212,6 +212,8 @@ if(GEA_EMBEDDED_APP)
         "${GEA_ENGINE}/bitmap_font.cpp"
         "${GEA_ENGINE}/canvas.cpp"
         "${GEA_ENGINE}/image_store.cpp"
+        # lottie::drawFrame for ui/lottie_element.cpp (engine 0.1.52+), which the glob above takes.
+        "${GEA_ENGINE}/lottie_raster.cpp"
         "${GEA_ENGINE}/rasterized_font.cpp"
         "${GEA_ENGINE}/touch_runtime.cpp"
         "${GEA_CORE}/app_frame_perf.cpp"
