@@ -18,6 +18,9 @@ const write = (rel, content = '') => {
 write('app/src/App.tsx')
 write('app/src/style.css')
 write('app/package.json')
+write('app/tsconfig.app.json')
+write('app/package-lock.json')
+write('app/assets/rocket.json')
 write('app/README.md')
 write('app/logo.PNG')
 write('app/node_modules/dep/index.js')
@@ -77,7 +80,8 @@ message(STATUS "VENDOR=\${_vendor}")
     const list = (key) => (out.match(new RegExp(`${key}=(.*)`)) || [, ''])[1].split(';').filter(Boolean)
     assert.deepEqual(rel(list('SOURCES')), ['app/link/target.ts', 'app/package.json', 'app/src/App.tsx', 'app/src/style.css'],
       'CMake wrapper follows symlinks and prunes build output')
-    assert.deepEqual(rel(list('ASSETS')), ['app/logo.PNG'], 'CMake asset wrapper finds images')
+    assert.deepEqual(rel(list('ASSETS')), ['app/assets/rocket.json', 'app/logo.PNG'],
+      'CMake asset wrapper finds images and animation JSON, not the project config')
     assert.ok(!list('VENDOR').some((f) => f.includes('/vendor/')), 'PRUNE_VENDOR skips vendor')
   } else {
     console.log('cmake not on PATH; skipping the CMake wrapper probe')
