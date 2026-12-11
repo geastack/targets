@@ -1,0 +1,33 @@
+{
+  "id": "esp32-s3-qemu",
+  "extends": "esp32-s3",
+  "adapter": "esp32-idf",
+  "mcu": "esp32s3",
+
+  "_comment": "Espressif's QEMU ESP32-S3 machine (github.com/espressif/qemu, esp-develop; `-machine esp32s3`). Run the image with: qemu-system-xtensa -machine esp32s3 -m 8M -global ssi_psram.is_octal=true -drive file=<merged 16MB image>,if=mtd,format=raw",
+
+  "_flash": "QEMU accepts flash images of 2, 4, 8 or 16MB only.",
+  "flashSize": "16MB",
+
+  "_console": "UART0 is the only serial port QEMU's S3 machine emulates; it has no USB-Serial/JTAG.",
+  "console": { "transport": "uart", "uart": 0, "baud": 115200 },
+
+  "_psram": "8MB octal, matching -m 8M with -global ssi_psram.is_octal=true. QEMU's PSRAM defaults to quad mode, which an octal build aborts on at boot.",
+  "psram": { "mode": "octal", "speed": 80 },
+
+  "_canvas": "No panel driver: QEMU models none of our panels. The headless canvas (display_headless.cpp) detects QEMU and mirrors each presented frame to QEMU's virtual RGB display (hw/display/esp_rgb.c, at most 800x600). 410x502 is the AMOLED 2.06 viewport most apps are tuned for; an app that declares its own display size overrides it.",
+  "canvas": { "width": 410, "height": 502 },
+
+  "controls": {
+    "launcherButton": { "pin": 0, "activeLevel": 0 }
+  },
+
+  "partitions": {
+    "nvs":      { "type": "data", "subtype": "nvs",    "offset": "0x9000",  "size": "0x6000" },
+    "otadata":  { "type": "data", "subtype": "ota",    "offset": "0xf000",  "size": "0x2000" },
+    "phy_init": { "type": "data", "subtype": "phy",    "offset": "0x11000", "size": "0x1000" },
+    "ota_0":    { "type": "app",  "subtype": "ota_0",  "offset": "0x20000", "size": "0x600000" },
+    "ota_1":    { "type": "app",  "subtype": "ota_1",  "offset": "0x620000","size": "0x600000" },
+    "storage":  { "type": "data", "subtype": "spiffs", "offset": "0xC20000","size": "0x3E0000" }
+  }
+}
