@@ -491,6 +491,7 @@ target_compile_options(${COMPONENT_LIB} PRIVATE
 # --- App compilation: vite-plugin-gea -> geatsc ---
 
 _gea_collect_app_sources(_ACTIVE_APP_SRCS "${GEA_EMBEDDED_APP_DIR}")
+_gea_collect_app_assets(_ACTIVE_APP_ASSETS "${GEA_EMBEDDED_APP_DIR}")
 # The Gea compiler emits JS and IR, then geatsc emits C++. We use a stamp file as
 # the canonical OUTPUT because geatsc now writes a source manifest plus multiple
 # translation units. The generated archive consumes geatsc-sources.txt after this
@@ -528,6 +529,7 @@ add_custom_command(
         "${GEA_BUILD_CONFIG_JSON}"
         ${GEA_EMBEDDED_APP_GEATSC_PLUGINS}
         ${_ACTIVE_APP_SRCS}
+        ${_ACTIVE_APP_ASSETS}
         ${_GEATSC_BIN}
         ${_GEATSC_DIST_SRCS}
         ${_GEA_COMPILER_DEP_SRCS}
