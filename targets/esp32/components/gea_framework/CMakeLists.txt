@@ -48,10 +48,11 @@ endif()
 
 # engine/canvas_hw.h hands large fills, blends and image scales to the PPA, and
 # engine/image_store.cpp decodes JPEGs on the JPEG codec, on the chips that have
-# them; both compile out on the rest.
+# them; both compile out on the rest. esp_mm: canvas_hw.h syncs the cache over
+# the PPA's windows itself (esp_cache.h), and the PPA driver keeps esp_mm private.
 set(GEA_EMBEDDED_FRAMEWORK_2D_REQUIRES "")
 if(IDF_TARGET STREQUAL "esp32p4" OR IDF_TARGET STREQUAL "esp32s31")
-    set(GEA_EMBEDDED_FRAMEWORK_2D_REQUIRES esp_driver_ppa esp_driver_jpeg)
+    set(GEA_EMBEDDED_FRAMEWORK_2D_REQUIRES esp_driver_ppa esp_driver_jpeg esp_mm)
 endif()
 
 idf_component_register(
