@@ -46,6 +46,14 @@ if(GEA_APP_CAPABILITY_DEPENDENCIES)
     list(APPEND GEA_EMBEDDED_APP_COMPONENT_REQUIRES gea_app_dependencies)
 endif()
 
+# engine/canvas_hw.h hands large fills, blends and image scales to the PPA, and
+# engine/image_store.cpp decodes JPEGs on the JPEG codec, on the chips that have
+# them; both compile out on the rest.
+set(GEA_EMBEDDED_FRAMEWORK_2D_REQUIRES "")
+if(IDF_TARGET STREQUAL "esp32p4" OR IDF_TARGET STREQUAL "esp32s31")
+    set(GEA_EMBEDDED_FRAMEWORK_2D_REQUIRES esp_driver_ppa esp_driver_jpeg)
+endif()
+
 idf_component_register(
     SRCS
         ${GEA_FW_CXX_SOURCES}
@@ -71,6 +79,7 @@ idf_component_register(
         esp_driver_gpio
         esp_driver_rmt
         esp_driver_uart
+        ${GEA_EMBEDDED_FRAMEWORK_2D_REQUIRES}
         # gea.targets.esp32.componentRequires: the components an app's own native
         # sources need headers or PUBLIC definitions from. REQUIRES is transitive,
         # so listing them here reaches the app sources compiled into `main` without

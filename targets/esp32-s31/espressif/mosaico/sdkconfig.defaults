@@ -230,3 +230,8 @@ CONFIG_HEAP_USE_HOOKS=y
 # mDNS advertises the GeaOS install endpoint (_geaos._tcp); its console
 # commands would pull in the console component.
 CONFIG_MDNS_ENABLE_CONSOLE_CLI=n
+
+# The left-slot camera streams VGA (see main/camera.cpp): esp_video opens a
+# sensor in its default mode, so make the SC101IOT's 640 x 480 mode the default.
+CONFIG_CAMERA_SC101IOT_DVP_YUV422_640X480_15FPS=y
+CONFIG_CAMERA_SC101IOT_DVP_DEFAULT_FMT_YUV422_640X480_15FPS=y
