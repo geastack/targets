@@ -82,95 +82,6 @@ void promote(int x0, int y0, int x1, int y1)
 	gOdometerPixels += static_cast<std::uint64_t>(run) * static_cast<std::uint64_t>(y1 - y0 + 1);
 }
 
-// ---- QEMU virtual display ---------------------------------------------------
-// Espressif's QEMU (esp-develop, `-machine esp32s3`) has a virtual RGB display,
-// hw/display/esp_rgb.c, that shows up in QEMU's graphical window. When the
-// headless canvas runs under QEMU, the presented frame is mirrored to it, so a
-// headless board doubles as an emulator board (targets.json esp32-s3-qemu).
-// On silicon none of this runs: the detection register reads something else.
-//
-// The device, as QEMU and Espressif's esp_lcd_qemu_rgb component define it:
-//   0x21000000  registers (WIN_SIZE, UPDATE_FROM/TO, UPDATE_CONTENT, UPDATE_STATUS, BPP)
-//   0x20000000  VRAM the device copies from (it cannot read PSRAM, where the
-//               canvas lives, so the frame is copied here as native RGB565)
-//   APB_CTRL + 0x3F8 (SYSCON_DATE_REG - 4) holds 0x51454d55 under QEMU.
-//
-// A full-window update copies VRAM to the window on QEMU's next display
-// refresh and then clears UPDATE_STATUS. Nothing waits for that: with
-// `-display none` there is no refresh and a wait would hang the frame loop.
-// Re-arming a pending update is harmless, since it always covers the whole frame.
-#if CONFIG_IDF_TARGET_ESP32S3
-namespace qemu_rgb {
-
-constexpr std::uintptr_t kRegs = 0x21000000;
-constexpr std::uintptr_t kVram = 0x20000000;
-constexpr std::uintptr_t kOriginReg = 0x60026000 + 0x3F8;  // DR_REG_APB_CTRL_BASE + 0x3F8
-constexpr std::uint32_t kOrigin = 0x51454d55;
-constexpr int kMaxWidth = 800;  // ESP_RGB_MAX_WIDTH / HEIGHT
-constexpr int kMaxHeight = 600;
-
-volatile std::uint32_t &reg(std::uintptr_t offset) { return *reinterpret_cast<volatile std::uint32_t *>(kRegs + offset); }
-
-bool gActive = false;
-bool gDirty = false;
-
-void init()
-{
-	if (*reinterpret_cast<volatile std::uint32_t *>(kOriginReg) != kOrigin) return;
-	if (kWidth > kMaxWidth || kHeight > kMaxHeight) {
-		ESP_LOGW(kTag, "QEMU display is at most %dx%d; %dx%d canvas not mirrored", kMaxWidth, kMaxHeight, kWidth, kHeight);
-		return;
-	}
-	reg(0x04) = (static_cast<std::uint32_t>(kWidth) << 16) | static_cast<std::uint32_t>(kHeight);  // WIN_SIZE
-	reg(0x18) = 16;                                                                                 // BPP
-	gActive = true;
-	ESP_LOGI(kTag, "QEMU virtual display: mirroring the %dx%d canvas", kWidth, kHeight);
-}
-
-// Copy a presented region into VRAM, undoing the panel byte-swap of native_t.
-void copy(int x0, int y0, int x1, int y1)
-{
-	if (!gActive || !gPresented) return;
-	x0 = std::max(x0, 0);
-	y0 = std::max(y0, 0);
-	x1 = std::min(x1, kWidth - 1);
-	y1 = std::min(y1, kHeight - 1);
-	if (x0 > x1 || y0 > y1) return;
-	auto *vram = reinterpret_cast<std::uint16_t *>(kVram);
-	for (int y = y0; y <= y1; ++y) {
-		const std::size_t row = static_cast<std::size_t>(y) * static_cast<std::size_t>(kWidth);
-		for (int x = x0; x <= x1; ++x) vram[row + x] = gea::framework::graphics::pixel::toRgb565(gPresented[row + x]);
-	}
-	gDirty = true;
-}
-
-void present()
-{
-	if (!gActive || !gDirty) return;
-	gDirty = false;
-	reg(0x08) = 0;                                                                                  // UPDATE_FROM (0, 0)
-	reg(0x0c) = (static_cast<std::uint32_t>(kWidth) << 16) | static_cast<std::uint32_t>(kHeight);  // UPDATE_TO (exclusive)
-	reg(0x10) = static_cast<std::uint32_t>(kVram);                                                  // UPDATE_CONTENT
-	reg(0x14) = 1;                                                                                  // UPDATE_STATUS.ENA
-}
-
-}  // namespace qemu_rgb
-#define GEA_QEMU_RGB_INIT() qemu_rgb::init()
-#define GEA_QEMU_RGB_COPY(x0, y0, x1, y1) qemu_rgb::copy(x0, y0, x1, y1)
-#define GEA_QEMU_RGB_PRESENT() qemu_rgb::present()
-#else
-#define GEA_QEMU_RGB_INIT() ((void)0)
-#define GEA_QEMU_RGB_COPY(x0, y0, x1, y1) ((void)0)
-#define GEA_QEMU_RGB_PRESENT() ((void)0)
-#endif
-
-// promote() plus the QEMU mirror; every flush path presents through this.
-void promoteAndMirror(int x0, int y0, int x1, int y1)
-{
-	promote(x0, y0, x1, y1);
-	GEA_QEMU_RGB_COPY(x0, y0, x1, y1);
-}
-
 }  // namespace
 
 namespace gea::platform::display {
@@ -188,7 +99,6 @@ bool Display::init()
 	gCanvas.resetClip();
 	gCanvas.setGlobalAlpha(255);
 	ESP_LOGI(kTag, "headless display: %dx%d offscreen canvas, no panel attached", kWidth, kHeight);
-	GEA_QEMU_RGB_INIT();
 	return true;
 }
 
@@ -258,10 +168,9 @@ void Display::flush()
 	int x1 = -1;
 	int y1 = -1;
 	if (gCanvas.dirty(&x0, &y0, &x1, &y1) && x0 <= x1 && y0 <= y1) {
-		promoteAndMirror(x0, y0, x1, y1);
+		promote(x0, y0, x1, y1);
 		gCanvas.resetDirty();
 	}
-	GEA_QEMU_RGB_PRESENT();
 	gFlushTotalUs += esp_timer_get_time() - started;
 }
 
@@ -271,9 +180,8 @@ void Display::flushRects(const DisplayFlushRect *rects, int count, bool)
 	const std::int64_t started = esp_timer_get_time();
 	gFlushCalls++;
 	gOdometerCalls++;
-	for (int i = 0; i < count; ++i) promoteAndMirror(rects[i].x0, rects[i].y0, rects[i].x1, rects[i].y1);
+	for (int i = 0; i < count; ++i) promote(rects[i].x0, rects[i].y0, rects[i].x1, rects[i].y1);
 	gCanvas.resetDirty();
-	GEA_QEMU_RGB_PRESENT();
 	gFlushTotalUs += esp_timer_get_time() - started;
 }
 
@@ -312,8 +220,7 @@ bool Display::streamRect(int x, int y, int w, int h, DisplayStreamRasterFn raste
 	region.bindPixels(gPixels + static_cast<std::size_t>(y0) * static_cast<std::size_t>(kWidth) + static_cast<std::size_t>(x0),
 	                  width, height, kWidth);
 	raster(region.pixels(), width, height, x0, y0, user);
-	promoteAndMirror(x0, y0, x1, y1);
-	GEA_QEMU_RGB_PRESENT();
+	promote(x0, y0, x1, y1);
 	gFlushCalls++;
 	gOdometerCalls++;
 	gCanvas.resetDirty();
