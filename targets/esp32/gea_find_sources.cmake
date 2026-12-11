@@ -64,15 +64,20 @@ function(_gea_collect_app_sources OUT_VAR APP_DIR)
     set(${OUT_VAR} "${_src}" PARENT_SCOPE)
 endfunction()
 
-# App image assets (PNG/JPG/GIF). generate-gea-embedded-assets.mjs embeds these as
-# .rodata referenced by `<img src>`, so they MUST be on the geatsc_build DEPENDS
-# list: otherwise resizing/replacing an image never re-runs codegen and the stale
-# bytes ship (and an oversized PNG silently fails to decode on-device). Scoped to
-# the app dir (not the framework) so configure stays fast.
+# App assets that codegen bakes into the build: images (PNG/JPG/GIF), which
+# generate-gea-embedded-assets.mjs embeds as .rodata referenced by `<img src>`,
+# and JSON, which the Lottie Vite plugin compiles into the program `<Lottie src>`
+# plays. They MUST be on the geatsc_build DEPENDS list: otherwise replacing an
+# image or editing an animation never re-runs codegen and the stale bytes ship
+# (and an oversized PNG silently fails to decode on-device). The project's own
+# config JSON (package.json, tsconfig*.json, lockfiles) is already a source
+# dependency and is left out. Scoped to the app dir (not the framework) so
+# configure stays fast.
 function(_gea_collect_app_assets OUT_VAR APP_DIR)
     list(JOIN _GEA_FIND_DEFAULT_PRUNES "," _prune_arg)
     _gea_run_find_files(_assets "${APP_DIR}"
         --prune "${_prune_arg}"
-        --ext ".png,.jpg,.jpeg,.gif")
+        --ext ".png,.jpg,.jpeg,.gif,.json")
+    list(FILTER _assets EXCLUDE REGEX "/(package|package-lock|tsconfig[^/]*)\\.json$")
     set(${OUT_VAR} "${_assets}" PARENT_SCOPE)
 endfunction()
