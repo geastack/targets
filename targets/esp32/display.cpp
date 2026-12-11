@@ -5,6 +5,7 @@
 #include "canvas.h"
 #include "image.h"
 #include "chip_bindings/displays/qspi_panel.h"
+#include "chip_bindings/displays/ppa_scaled_blit.h"
 #include "display_present.h"
 #include "graphics/font.h"
 #include "memory_config.h"
@@ -3553,7 +3554,16 @@ namespace gea::platform::esp32::display
     void blitImage(const gea::framework::graphics::pixel::native_t *src, const std::uint8_t *alpha, int srcWidth, int srcHeight, int dx, int dy) { replayCanvas().drawImage(src, alpha, srcWidth, srcHeight, dx, dy); }
     void blitImageScaled(const gea::framework::graphics::pixel::native_t *src, const std::uint8_t *alpha, int srcWidth, int srcHeight, int dx, int dy, int dstWidth, int dstHeight)
     {
-      replayCanvas().drawImage(src, alpha, srcWidth, srcHeight, dx, dy, dstWidth, dstHeight);
+      auto &canvas = replayCanvas();
+#if SOC_PPA_SUPPORTED && !GEA_PIXEL_STORAGE_PACKED
+      // The PPA scales an opaque image into the full-frame canvas (not the
+      // worker's band); anything else is the CPU resampler.
+      if (!alpha && !onWorkerCore()) {
+        if (gea::platform::display::ppa::scaledBlit(canvas, platform_display::kWidth, platform_display::kHeight, src, srcWidth, srcHeight, dx, dy, dstWidth, dstHeight))
+          return;
+      }
+#endif
+      canvas.drawImage(src, alpha, srcWidth, srcHeight, dx, dy, dstWidth, dstHeight);
     }
 
   private:

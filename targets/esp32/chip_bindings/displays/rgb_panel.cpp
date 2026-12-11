@@ -155,6 +155,7 @@
 #include "soc/soc_caps.h"
 #if SOC_PPA_SUPPORTED
 #include "driver/ppa.h"
+#include "chip_bindings/displays/ppa_scaled_blit.h"
 #include "esp_cache.h"
 #endif
 
@@ -309,6 +310,10 @@ esp_lcd_panel_handle_t g_panel = nullptr;
 std::uint16_t *g_framebuffer = nullptr;
 std::uint16_t *g_drawFramebuffer = nullptr;
 std::uint16_t *g_stripBuffer = nullptr;
+// Cache-line aligned: a full-width strip row is 960 bytes, so every row of a
+// strip starts on a line too, and the PPA can write a staged window in place
+// (it takes only a line-aligned output buffer).
+constexpr std::size_t kStripAlign = 128;
 
 std::size_t stripBufferPixels() { return static_cast<std::size_t>(kWidth) * g_stripRows * g_stripHalves; }
 
@@ -335,7 +340,7 @@ void allocStripBuffer(std::size_t headroom)
 		if (heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < bytes ||
 		    heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < bytes + headroom + kTripleSlotReserve)
 			return false;
-		g_stripBuffer = static_cast<std::uint16_t *>(heap_caps_aligned_alloc(16, bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+		g_stripBuffer = static_cast<std::uint16_t *>(heap_caps_aligned_alloc(kStripAlign, bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 		if (!g_stripBuffer) return false;
 		g_stripRows = rows;
 		g_stripHalves = halves;
@@ -349,7 +354,7 @@ void allocStripBuffer(std::size_t headroom)
 			if (heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < bytes ||
 			    heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < bytes + headroom)
 				continue;
-			g_stripBuffer = static_cast<std::uint16_t *>(heap_caps_aligned_alloc(16, bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+			g_stripBuffer = static_cast<std::uint16_t *>(heap_caps_aligned_alloc(kStripAlign, bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 			if (g_stripBuffer) {
 				g_stripRows = rows;
 				g_stripHalves = halves;
@@ -4406,77 +4411,11 @@ void Display::strokeRoundedRect(int x, int y, int w, int h, int tl, int tr, int 
 void Display::blitImage(const gea::framework::graphics::pixel::native_t *src, const std::uint8_t *alpha, int srcWidth, int srcHeight, int dx, int dy) { replayCanvas().drawImage(src, alpha, srcWidth, srcHeight, dx, dy); }
 #if SOC_PPA_SUPPORTED
 namespace {
-ppa_client_handle_t g_ppaScaleClient = nullptr;
-bool g_ppaScaleUnavailable = false;
-
-// An opaque image scaled up by whole factors straight into the framebuffer by
-// the P4's PPA, the way the vendor firmware presents its 240x240 fractal at
-// 480x480: a CPU scale of that frame reads and writes ~690 KB of PSRAM per
-// present. Only the plain case: the full-frame canvas (not a strip or the
-// worker's band), no alpha, no rotation or scroll region, and the destination
-// wholly inside the clip. flipRows becomes the PPA's vertical mirror, placed at
-// the rows the flip maps the destination to. False means "draw it yourself".
+// The full-frame canvas only (not a strip or the worker's band); see
+// ppa_scaled_blit.h for what the PPA takes.
 bool ppaScaledBlit(gea::framework::graphics::Canvas &canvas, const std::uint16_t *src, int srcWidth, int srcHeight, int dx, int dy, int dstWidth, int dstHeight)
 {
-	if (g_ppaScaleUnavailable || !src || srcWidth <= 0 || srcHeight <= 0) return false;
-	if (dstWidth % srcWidth != 0 || dstHeight % srcHeight != 0 || dstWidth < 2 * srcWidth || dstHeight < 2 * srcHeight) return false;
-	auto *pixels = canvas.pixels();
-	if (!pixels || canvas.width() != kWidth || canvas.height() != kHeight || canvas.strideBytes() != kWidth * 2) return false;
-	if (canvas.globalAlpha() != 255 || canvas.scrollRegionH() != 0) return false;
-#if GEA_EMBEDDED_DISPLAY_ROTATE_LANDSCAPE
-	if (canvas.isLandscapeRotated()) return false;
-#endif
-	if (dx < 0 || dy < 0 || dx + dstWidth > kWidth || dy + dstHeight > kHeight) return false;
-	int clipX0 = 0, clipY0 = 0, clipX1 = 0, clipY1 = 0;
-	canvas.currentClip(&clipX0, &clipY0, &clipX1, &clipY1);
-	if (dx < clipX0 || dy < clipY0 || dx + dstWidth - 1 > clipX1 || dy + dstHeight - 1 > clipY1) return false;
-	if (!g_ppaScaleClient) {
-		ppa_client_config_t config{};
-		config.oper_type = PPA_OPERATION_SRM;
-		config.max_pending_trans_num = 1;
-		config.data_burst_length = PPA_DATA_BURST_LENGTH_128;
-		if (ppa_register_client(&config, &g_ppaScaleClient) != ESP_OK) {
-			g_ppaScaleUnavailable = true;
-			return false;
-		}
-	}
-	const bool flip = canvas.flipRows();
-	const int physicalY0 = flip ? kHeight - (dy + dstHeight) : dy;
-	// The PPA reads and writes memory, not the cache: the CPU-written source
-	// goes out first, and the destination rows are written back (so a dirty
-	// line can't later overwrite the PPA's pixels) and dropped afterwards (so
-	// the CPU reads them). The span is widened to whole 128-byte lines.
-	esp_cache_msync(const_cast<std::uint16_t *>(src), static_cast<std::size_t>(srcWidth) * srcHeight * sizeof(std::uint16_t),
-	                ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_TYPE_DATA | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
-	const auto rowsStart = reinterpret_cast<std::uintptr_t>(pixels + static_cast<std::size_t>(physicalY0) * kWidth);
-	const std::size_t rowsBytes = static_cast<std::size_t>(dstHeight) * kWidth * sizeof(std::uint16_t);
-	const std::uintptr_t spanStart = rowsStart & ~static_cast<std::uintptr_t>(127);
-	const std::uintptr_t spanEnd = (rowsStart + rowsBytes + 127) & ~static_cast<std::uintptr_t>(127);
-	void *span = reinterpret_cast<void *>(spanStart);
-	esp_cache_msync(span, spanEnd - spanStart, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_TYPE_DATA);
-	ppa_srm_oper_config_t config{};
-	config.in.buffer = const_cast<std::uint16_t *>(src);
-	config.in.pic_w = static_cast<std::uint32_t>(srcWidth);
-	config.in.pic_h = static_cast<std::uint32_t>(srcHeight);
-	config.in.block_w = static_cast<std::uint32_t>(srcWidth);
-	config.in.block_h = static_cast<std::uint32_t>(srcHeight);
-	config.in.srm_cm = PPA_SRM_COLOR_MODE_RGB565;
-	config.out.buffer = pixels;
-	config.out.buffer_size = static_cast<std::uint32_t>(kWidth * kHeight * sizeof(std::uint16_t));
-	config.out.pic_w = static_cast<std::uint32_t>(kWidth);
-	config.out.pic_h = static_cast<std::uint32_t>(kHeight);
-	config.out.block_offset_x = static_cast<std::uint32_t>(dx);
-	config.out.block_offset_y = static_cast<std::uint32_t>(physicalY0);
-	config.out.srm_cm = PPA_SRM_COLOR_MODE_RGB565;
-	config.rotation_angle = PPA_SRM_ROTATION_ANGLE_0;
-	config.scale_x = static_cast<float>(dstWidth / srcWidth);
-	config.scale_y = static_cast<float>(dstHeight / srcHeight);
-	config.mirror_y = flip;
-	config.mode = PPA_TRANS_MODE_BLOCKING;
-	const bool done = ppa_do_scale_rotate_mirror(g_ppaScaleClient, &config) == ESP_OK;
-	esp_cache_msync(span, spanEnd - spanStart, ESP_CACHE_MSYNC_FLAG_DIR_M2C | ESP_CACHE_MSYNC_FLAG_TYPE_DATA);
-	if (done) canvas.markDirty(dx, dy, dx + dstWidth - 1, dy + dstHeight - 1);
-	return done;
+	return gea::platform::display::ppa::scaledBlit(canvas, kWidth, kHeight, src, srcWidth, srcHeight, dx, dy, dstWidth, dstHeight);
 }
 }  // namespace
 #endif

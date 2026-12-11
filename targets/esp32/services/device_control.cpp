@@ -114,6 +114,7 @@ extern "C" bool gea_frame_capture_boundary_ready() __attribute__((weak));
 #endif
 #if GEA_DEVICE_CONTROL_USB_OTA
 #include "esp_ota_ops.h"  // GEADEV OTA
+#include "esp_task_wdt.h"  // GEADEV OTA: idle tasks off the watchdog
 #include <algorithm>
 #include <vector>
 #endif
@@ -1841,7 +1842,35 @@ static void handleOtaStreamed(const esp_partition_t *slot, long size, std::uint3
 	esp_restart();
 }
 
+// While an image is written the idle tasks are off the task watchdog. The
+// app keeps its core busy and flash writes stall both cores, so the idle task
+// can go the whole watchdog period without running: an 8 MB install reset
+// the board at 96%, with the running slot still the boot slot.
+struct IdleWatchdogPause {
+	TaskHandle_t idle[portNUM_PROCESSORS] = {};
+	IdleWatchdogPause()
+	{
+		for (int core = 0; core < portNUM_PROCESSORS; core++) {
+			TaskHandle_t task = xTaskGetIdleTaskHandleForCore(core);
+			if (task && esp_task_wdt_status(task) == ESP_OK && esp_task_wdt_delete(task) == ESP_OK) idle[core] = task;
+		}
+	}
+	~IdleWatchdogPause()
+	{
+		for (TaskHandle_t task : idle)
+			if (task) esp_task_wdt_add(task);
+	}
+};
+
+static void installOta(char *args);
+
 void handleOta(char *args)
+{
+	IdleWatchdogPause paused;
+	installOta(args);
+}
+
+static void installOta(char *args)
 {
 	char *sizeTok = nextToken(args);
 	char *crcTok = nextToken(args);
@@ -2198,6 +2227,79 @@ void printTaskDiagnostics(bool networkOnly)
 #else
 	std::printf("GEADEV:NETDIAG task-stats-unavailable\n");
 #endif
+}
+
+// Where internal RAM goes: each region's totals, every task's stack with the
+// region it lives in, and the largest used internal heap blocks. A stack's
+// size is the used heap block that starts at its base (0 for a static stack):
+// asking the heap about any other pointer is not safe.
+void printTaskMemory()
+{
+	const auto region = [](const char *name, uint32_t caps) {
+		multi_heap_info_t info{};
+		heap_caps_get_info(&info, caps);
+		std::printf("GEADEV:TASKMEM heap=%s free=%u allocated=%u largest=%u min_free=%u blocks=%u\n", name,
+		    unsigned(info.total_free_bytes), unsigned(info.total_allocated_bytes),
+		    unsigned(info.largest_free_block), unsigned(info.minimum_free_bytes),
+		    unsigned(info.allocated_blocks));
+	};
+	region("internal", MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+	region("internal-dma", MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+	region("psram", MALLOC_CAP_SPIRAM);
+
+	struct Block { void *ptr; size_t size; };
+	struct Walk { Block *blocks; unsigned capacity, count; unsigned histogram[6]; };
+	constexpr unsigned kCapacity = 1024;
+	// Gathered before printing, into PSRAM allocated before the walk: the
+	// heap stays locked while it runs.
+	Walk walk{static_cast<Block *>(heap_caps_malloc(kCapacity * sizeof(Block), MALLOC_CAP_SPIRAM)), kCapacity, 0, {}};
+	if (!walk.blocks) { std::puts("GEADEV:TASKMEM ERR no-memory"); return; }
+	heap_caps_walk(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT, [](walker_heap_into_t, walker_block_info_t block, void *user) {
+		auto &walk = *static_cast<Walk *>(user);
+		if (!block.used) return true;
+		const size_t size = block.size;
+		walk.histogram[size < 256 ? 0 : size < 1024 ? 1 : size < 4096 ? 2 : size < 16384 ? 3 : size < 65536 ? 4 : 5] += unsigned(size);
+		if (walk.count < walk.capacity) walk.blocks[walk.count++] = {block.ptr, size};
+		return true;
+	}, &walk);
+	std::printf("GEADEV:TASKMEM used_by_size lt256=%u lt1k=%u lt4k=%u lt16k=%u lt64k=%u larger=%u walked=%u\n",
+	    walk.histogram[0], walk.histogram[1], walk.histogram[2], walk.histogram[3], walk.histogram[4],
+	    walk.histogram[5], walk.count);
+	const auto blockAt = [&walk](const void *ptr) -> size_t {
+		for (unsigned i = 0; i < walk.count; ++i) if (walk.blocks[i].ptr == ptr) return walk.blocks[i].size;
+		return 0;
+	};
+#if configUSE_TRACE_FACILITY
+	const UBaseType_t capacity = uxTaskGetNumberOfTasks() + 4;
+	auto *tasks = static_cast<TaskStatus_t *>(heap_caps_malloc(capacity * sizeof(TaskStatus_t), MALLOC_CAP_SPIRAM));
+	if (tasks) {
+		const UBaseType_t count = uxTaskGetSystemState(tasks, capacity, nullptr);
+		unsigned internalStacks = 0;
+		for (UBaseType_t i = 0; i < count; ++i) {
+			const auto &task = tasks[i];
+			const bool internal = esp_ptr_internal(task.pxStackBase);
+			const size_t size = internal ? blockAt(task.pxStackBase) : 0;
+			internalStacks += unsigned(size);
+			std::printf("GEADEV:TASKMEM task=%s stack=%u region=%s unused=%u priority=%u\n", task.pcTaskName,
+			    unsigned(size), internal ? "internal" : "psram",
+			    unsigned(task.usStackHighWaterMark), unsigned(task.uxBasePriority));
+		}
+		std::printf("GEADEV:TASKMEM internal_stacks=%u tasks=%u\n", internalStacks, unsigned(count));
+		heap_caps_free(tasks);
+	}
+#else
+	std::puts("GEADEV:TASKMEM tasks-unavailable");
+#endif
+	// The largest used blocks, largest first.
+	for (unsigned printed = 0; printed < 30; ++printed) {
+		unsigned best = walk.count;
+		for (unsigned i = 0; i < walk.count; ++i)
+			if (walk.blocks[i].size && (best == walk.count || walk.blocks[i].size > walk.blocks[best].size)) best = i;
+		if (best == walk.count) break;
+		std::printf("GEADEV:TASKMEM block=%p size=%u\n", walk.blocks[best].ptr, unsigned(walk.blocks[best].size));
+		walk.blocks[best].size = 0;
+	}
+	heap_caps_free(walk.blocks);
 }
 
 void printNetworkDiagnostics()
@@ -2702,6 +2804,10 @@ void handleCommand(char *line, CommandSource source)
 	} else if (tokenEquals(command, "APP")) {
 		const char *appId = runningAppId();
 		std::printf("GEADEV:APP id=%s\n", appId ? appId : "");
+	} else if (tokenEquals(command, "TASKMEM")) {
+		std::puts("GEADEV:TASKMEM BEGIN");
+		printTaskMemory();
+		std::puts("GEADEV:TASKMEM END");
 	} else if (tokenEquals(command, "TASKSTATS")) {
 		std::puts("GEADEV:TASKSTATS BEGIN");
 		printTaskDiagnostics(false);
@@ -3793,3 +3899,4 @@ extern "C" __attribute__((weak)) bool geaHandleExtraDevCommand(const char *comma
 	(void)args;
 	return false;
 }
+
