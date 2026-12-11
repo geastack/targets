@@ -37,6 +37,8 @@ disabled, and a software reset into the downloader leaves the ROM silent on
 that port until a power cycle. So `gea flash` installs the app through the app
 already running (`usbAppUpdate: "geadev-ota"`): the image goes over the USB
 console into the next OTA slot and the board restarts into it. No buttons.
+That slot is ota_1, 5.6 MB; ota_0 is 10 MB, and an app larger than ota_1 goes
+in over the ROM downloader below.
 
 The ROM downloader is still needed for the first flash, or when no gea app is
 running: **hold BOOT while powering the board on** (POWER until dark, hold
