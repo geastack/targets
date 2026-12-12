@@ -1479,6 +1479,16 @@ void countConsoleUartDrops()
 }
 #endif
 
+std::atomic<std::int64_t> &consoleBeat();
+
+// A transfer that is still receiving bytes is not a stalled console: the
+// console watchdog allows one command ten minutes, and a 6.7 MB image takes
+// twelve at this link's 9 KB/s, so the board restarted at 93% of every install.
+void transferProgressBeat()
+{
+	consoleBeat().store(esp_timer_get_time(), std::memory_order_relaxed);
+}
+
 std::size_t readConsolePayload(std::uint8_t *dst, std::size_t want)
 {
 #if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
@@ -1692,6 +1702,7 @@ void handlePush(char *args)
 			continue;
 		}
 		lastByteAt = esp_timer_get_time();
+		transferProgressBeat();
 		got += static_cast<long>(n);
 		if (got - acked >= kPushAckBytes && got < size) {
 			acked = got;
@@ -1808,6 +1819,7 @@ static void handleOtaStreamed(const esp_partition_t *slot, long size, std::uint3
 				continue;
 			}
 			lastByteAt = esp_timer_get_time();
+			transferProgressBeat();
 			filled += n;
 		}
 		if (filled < want) break;
@@ -1927,6 +1939,7 @@ static void installOta(char *args)
 			continue;
 		}
 		lastByteAt = esp_timer_get_time();
+		transferProgressBeat();
 		got += static_cast<long>(n);
 	}
 	if (got != size) {
