@@ -367,8 +367,22 @@ if(GEA_EMBEDDED_APP)
             -O2
     )
 
+    # Keep the stamp dependency for incremental builds, and order the two
+    # targets so parallel Make cannot start two writers for the same app.
+    add_dependencies(gea_rp2350_tufty_2350_geatsc_archive gea_rp2350_tufty_2350_codegen)
+
     # SDK memmap plus the TLS thread pointer gea_tls.c returns.
     pico_set_linker_script(gea_rp2350_tufty_2350_app "${GEA_RP2350_LAYER}/memmap_gea.ld")
+    # SDK 2.3 provides its own thread pointer by default. Gea switches the
+    # pointer itself when a cooperative thread yields (see gea_tls.c).
+    if(COMMAND pico_set_thread_local_implementation)
+        pico_set_thread_local_implementation(gea_rp2350_tufty_2350_app none)
+    endif()
+    # Supply the directory of our custom map. With an empty override path
+    # CMake 3.x can pass the SDK's next LINKER:-L option literally to ld.
+    if(COMMAND pico_add_linker_script_override_path)
+        pico_add_linker_script_override_path(gea_rp2350_tufty_2350_app "${GEA_RP2350_LAYER}")
+    endif()
     target_link_libraries(gea_rp2350_tufty_2350_app PRIVATE
         pico_stdlib
         hardware_adc

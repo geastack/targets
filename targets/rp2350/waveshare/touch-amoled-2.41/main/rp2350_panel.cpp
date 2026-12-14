@@ -45,6 +45,9 @@ struct QspiState {
 // autopull threshold, and CS stays asserted; panelSpanFlushComplete() settles
 // all of it before any other panel traffic. `spanBWords` is consumed by the
 // IRQ handler; `spanActive` covers the whole kick-to-settle window.
+// A streamed tail instead uses a static DMA buffer and byte autopull.
+// Both forms must drain before any buffer reuse or new panel command.
+bool gStreamTailActive = false;
 volatile bool gSpanActive = false;
 volatile std::uint32_t gSpanBWords = 0;
 const std::uint8_t *volatile gSpanBSrc = nullptr;
@@ -300,7 +303,11 @@ void streamPreparedRect(int x0, int y0, int x1, int y1, PanelStreamRasterFn rast
 	const int width = x1 - x0 + 1;
 	int y = y0;
 	int active = 0;
-	int rows = std::min(gQspi.flushRows, y1 - y + 1);
+	const int height = y1 - y + 1;
+	// Put the short chunk first so the final full chunk can overlap the
+	// next frame. The total row count and number of DMA submissions stay fixed.
+	int rows = gQspi.flushDepth > 1 ? 1 + (height - 1) % gQspi.flushRows
+	                                : std::min(gQspi.flushRows, height);
 	raster(gDmaChunk[active], width, rows, x0, y, user);
 	y += rows;
 	const std::uint64_t windowStartUs = time_us_64();
@@ -329,7 +336,9 @@ void streamPreparedRect(int x0, int y0, int x1, int y1, PanelStreamRasterFn rast
 			active = next;
 			y += nextRows;
 		}
-		waitDma();
+		// All raster calls are complete. DMA reads only gDmaChunk[active].
+		gStreamTailActive = true;
+		return;
 	}
 	deselect();
 }
@@ -516,7 +525,7 @@ void spanDmaIrqHandler()
 // hiccup costs one glitched frame instead of a wedge.
 void panelSpanFlushComplete()
 {
-	if (!gSpanActive) return;
+	if (!gSpanActive && !gStreamTailActive) return;
 	const std::uint64_t startUs = time_us_64();
 	bool dumped = false;
 	while (gSpanBWords > 0 || dma_channel_is_busy(gQspi.dma)) {
@@ -545,7 +554,8 @@ void panelSpanFlushComplete()
 	gFlushStats.txWaitUs += static_cast<std::int64_t>(time_us_64() - startUs);
 	// Drain the word burst, then restore the byte threshold for commands.
 	waitQspiIdle();
-	setPullThreshold(8);
+	if (gSpanActive) setPullThreshold(8);
+	gStreamTailActive = false;
 	gpio_put(kPinCs, 1);
 	gSpanActive = false;
 	gFlushStats.totalUs += static_cast<std::int64_t>(time_us_64() - startUs);

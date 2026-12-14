@@ -70,7 +70,10 @@ SECTIONS
          * FLASH ... we will include any thing excluded here in .data below by default */
         *(.init)
         *libgcc.a:cmse_nonsecure_call.o
-        *(EXCLUDE_FILE(*libgcc.a: *libc.a:*lib_a-mem*.o *libm.a:) .text*)
+        /* Only the Waveshare app streams the large AMOLED through this
+         * canvas. Run its pixel loops from SRAM to avoid contention with
+         * PSRAM data in XIP. Keep the much larger UI replayer in flash. */
+        *(EXCLUDE_FILE(*touch_amoled_241_app.dir/*/canvas.cpp.o *libgcc.a: *libc.a:*lib_a-mem*.o *libm.a:) .text*)
         *(.fini)
         /* Pull all c'tors into .text */
         *crtbegin.o(.ctors)
