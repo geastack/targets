@@ -6,6 +6,7 @@
 #endif
 
 #include "app.h"
+#include "events.h"
 #include "display.h"
 #include "host/timers.h"
 #include "host/worker.h"
@@ -291,7 +292,7 @@ public:
 			return;
 		gea::framework::events::Event event{};
 		event.type = gea::framework::events::EventType::Frame;
-		eventPending_.store(true, std::memory_order_release);
+		if (eventPending_.exchange(true, std::memory_order_acq_rel)) return;
 		BaseType_t needYield = pdFALSE;
 		if (xQueueSendFromISR(eventQueue_, &event, &needYield) != pdTRUE)
 			eventPending_.store(false, std::memory_order_release);
@@ -368,6 +369,21 @@ public:
 #endif
 	}
 
+	// A touch marker may have arrived just behind the TE event. Consume a
+	// bounded snapshot in FIFO order, without taking a frame or posting one.
+	void dispatchFrameTouches()
+	{
+		if (!eventQueue_ || !vsyncDriven_.load(std::memory_order_acquire)) return;
+		const auto pending = uxQueueMessagesWaiting(eventQueue_);
+		for (UBaseType_t i = 0; i < pending; ++i) {
+			gea::framework::events::Event event{};
+			if (xQueuePeek(eventQueue_, &event, 0) != pdPASS ||
+				event.type != gea::framework::events::EventType::Touch) break;
+			if (xQueueReceive(eventQueue_, &event, 0) != pdPASS) break;
+			gea::framework::events::TouchRuntime::dispatchEvent(event);
+		}
+	}
+
 	void runFrame(const FrameScheduler::FrameCallbacks &callbacks)
 	{
 		// frameStartUs is FUNCTIONAL (drives lastFrameStartUs_, frameStartedMs_, and
@@ -434,6 +450,9 @@ public:
 #endif
 #if GEA_EMBEDDED_FRAME_SCHEDULER_PERF_LOG
 		const int64_t appStartUs = esp_timer_get_time();
+#endif
+#if !defined(GEA_EMBEDDED_DIRECT_CANVAS_CONTEXT) || !GEA_EMBEDDED_DIRECT_CANVAS_CONTEXT
+		if (callbacks.frame) dispatchFrameTouches();
 #endif
 		if (callbacks.frame) callbacks.frame(FrameScheduler::nowMs(), callbacks.context);
 		if (vsyncDriven_.load(std::memory_order_acquire)) {
@@ -655,6 +674,20 @@ public:
 		frameInProgress_.store(false, std::memory_order_release);
 		setFrameStage(FrameStage::Idle);
 		const int64_t frameDoneUs = esp_timer_get_time();
+#if GEA_EMBEDDED_DISPLAY_CO5300_PRESENT_CS_HELD_STREAM && !GEA_NATIVE_DEBUGGER
+		// An edge during the synchronous DMA drain is still usable within
+		// the extra scanline lead. Only admit an edge newer than this frame.
+		if (vsyncDriven_.load(std::memory_order_acquire)) {
+			const auto edge = lastVsyncPostUs_.load(std::memory_order_acquire);
+			const auto age = static_cast<uint32_t>(frameDoneUs) - edge;
+			if (age <= 3200u && age < frameDoneUs - frameStartUs &&
+				!eventPending_.exchange(true, std::memory_order_acq_rel)) {
+				gea::framework::events::Event event{};
+				event.type = gea::framework::events::EventType::Frame;
+				if (!sendEvent(event, 0)) eventPending_.store(false, std::memory_order_release);
+			}
+		}
+#endif
 #if GEA_EMBEDDED_COMPARISON_BENCHMARK
 		if (comparisonToken.active) {
 			std::uint32_t calls = 0;
@@ -869,7 +902,7 @@ public:
 		// TE-vsync single-clock: when the display drives off TE, the panel's TE edge is
 		// the sole frame producer (teEdgeIsr → notifyVsyncFromISR posts each frame; the
 		// timer below stops producing). So there is NO graceful-overrun catch-up in that
-		// mode — one TE edge = one frame, and an overrun simply drops the next edge
+		// mode — one TE edge = one frame, and an overrun outside the scanline lead drops the edge
 		// (coalesced) rather than spinning a back-to-back loop on a second clock.
 		const bool vsyncDriven = vsyncDriven_.load(std::memory_order_acquire);
 		const bool catchUpRequested =
@@ -881,7 +914,9 @@ public:
 		catchUpRequest_.store(catchUpRequested, std::memory_order_release);
 		bool forceIdleYield = false;
 	#if GEA_EMBEDDED_FRAME_SCHEDULER_MAX_CATCHUP_FRAMES_BEFORE_YIELD > 0
-		if (catchUpRequested) {
+		// A queued panel event is a busy frame too. Bound the burst, but
+		// otherwise let the task block on its queue instead of delaying each edge.
+		if (catchUpRequested || (vsyncDriven && eventPending_.load(std::memory_order_acquire))) {
 			catchUpBurstFrames_++;
 			if (catchUpBurstFrames_ >= GEA_EMBEDDED_FRAME_SCHEDULER_MAX_CATCHUP_FRAMES_BEFORE_YIELD) {
 				catchUpBurstFrames_ = 0;
@@ -895,7 +930,7 @@ public:
 			// One tick can expire immediately at a tick boundary. Two guarantee
 			// a full tick for idle housekeeping under sustained catch-up.
 			vTaskDelay(2);
-		} else if (!catchUpRequested && GEA_EMBEDDED_FRAME_SCHEDULER_IDLE_YIELD_TICKS > 0) {
+		} else if (!catchUpRequested && !vsyncDriven && GEA_EMBEDDED_FRAME_SCHEDULER_IDLE_YIELD_TICKS > 0) {
 			vTaskDelay(GEA_EMBEDDED_FRAME_SCHEDULER_IDLE_YIELD_TICKS);
 		}
 #endif
