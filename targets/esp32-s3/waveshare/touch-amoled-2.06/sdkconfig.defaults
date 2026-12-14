@@ -5,7 +5,7 @@ CONFIG_IDF_TARGET="esp32s3"
 CONFIG_ESPTOOLPY_FLASHSIZE_32MB=y
 
 # Allow bootloader cache-mapped reads from 32-bit SPI flash addresses. This is
-# required for bootable app partitions above 16 MB on the board's DIO flash.
+# required for bootable app partitions above 16 MB on the board's 32 MB flash.
 CONFIG_IDF_EXPERIMENTAL_FEATURES=y
 CONFIG_BOOTLOADER_CACHE_32BIT_ADDR_QUAD_FLASH=y
 

@@ -6,6 +6,9 @@ const read = file => JSON.parse(readFileSync(new URL(file, root), 'utf8'))
 const id = 'esp32-s3-touch-amoled-2.06-sh8601'
 const catalog = read('targets.json')
 const base = catalog['esp32-s3-touch-amoled-2.06']
+// The native 2.06 module uses quad flash. Omitting the choice lets ESP-IDF
+// default to DIO, costing about 5 FPS in the 64-ball JSX scene.
+assert.equal(base.flashMode, 'qio')
 const variant = catalog[id]
 assert.equal(variant.variantOf, 'esp32-s3-touch-amoled-2.06')
 // A composed variant builds from the S3 chip base its definition extends.
