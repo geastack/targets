@@ -4,7 +4,7 @@
   "adapter": "esp32-idf",
   "mcu": "esp32s3",
   "flashSize": "16MB",
-  "flashMode": "dio",
+  "flashMode": "qio",
   "console": {
     "transport": "uart",
     "uart": 0,
