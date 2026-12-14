@@ -68,6 +68,7 @@ struct Scheduler {
 
   std::atomic<bool> catchUpFrameDue_{false}, catchUpRequest_{false}, vsyncDriven_{false};
   int catchUpBurstFrames_ = 0;
+  int64_t catchUpBurstStartUs_ = 0;
   int64_t frameIntervalUs() { return 8333; }
   void finish(int64_t frameStartUs, int64_t frameDoneUs) { ${catchup}
   }
@@ -170,6 +171,13 @@ int main() {
     assert(delays.size() == unsigned(i / burst));
     if (i % burst == 0) assert(delays.back() >= 2); // 1 can expire at a tick boundary.
   }
+  // Slow frames must yield within one second even before the frame limit.
+  Scheduler slowFrames;
+  delays.clear();
+  for (int i = 0; i < 10; ++i) slowFrames.finish(i * 100000LL, (i + 1) * 100000LL);
+  assert(slowFrames.catchUpRequest_ && slowFrames.catchUpBurstFrames_ == 0);
+  assert(delays.size() == 1 && delays.back() >= 2);
+  delays.clear();
   // A frame that catches up resets the burst, not merely its next deadline.
   for (int i = 0; i < burst - 1; ++i) s.finish(0, 17000);
   s.finish(0, 1000);
@@ -271,6 +279,7 @@ struct DebugScheduler {
  std::atomic<uint32_t> nextDebuggerFrameUs_{0},lastVsyncPostUs_{0};
  std::atomic<bool> eventPending_{false},catchUpRequest_{false},catchUpFrameDue_{false},vsyncDriven_{false};
  int catchUpBurstFrames_=0,frames=0,timerPosts=0,tePosts=0;void *eventQueue_=this;
+ int64_t catchUpBurstStartUs_=0;
  ${debugMethods}
  ${interval}
  void run() { ${admission}

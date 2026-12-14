@@ -917,8 +917,12 @@ public:
 		// A queued panel event is a busy frame too. Bound the burst, but
 		// otherwise let the task block on its queue instead of delaying each edge.
 		if (catchUpRequested || (vsyncDriven && eventPending_.load(std::memory_order_acquire))) {
+			// A frame-count limit alone can keep idle off the CPU for seconds
+			// on slow frames. Bound elapsed time as well, including dispatch.
+			if (catchUpBurstFrames_ == 0) catchUpBurstStartUs_ = frameStartUs;
 			catchUpBurstFrames_++;
-			if (catchUpBurstFrames_ >= GEA_EMBEDDED_FRAME_SCHEDULER_MAX_CATCHUP_FRAMES_BEFORE_YIELD) {
+			if (catchUpBurstFrames_ >= GEA_EMBEDDED_FRAME_SCHEDULER_MAX_CATCHUP_FRAMES_BEFORE_YIELD ||
+			    frameDoneUs - catchUpBurstStartUs_ >= 1000000) {
 				catchUpBurstFrames_ = 0;
 				forceIdleYield = true;
 			}
@@ -1762,6 +1766,7 @@ private:
 	int64_t lastActiveFrameStartUs_ = 0;
 	int64_t lastActiveFrameDoneUs_ = 0;
 	int catchUpBurstFrames_ = 0;
+	int64_t catchUpBurstStartUs_ = 0;
 	int watchdogLastMs_ = 0;
 	std::atomic<std::uint32_t> frameSequence_{0};
 	std::atomic<int> frameStage_{static_cast<int>(FrameStage::Idle)};
