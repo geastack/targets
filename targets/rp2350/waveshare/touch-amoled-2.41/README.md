@@ -17,6 +17,8 @@ It is set to the full 8 MB that the chip's EID density decode reports. A
 smaller value caps the heap, and memory-heavy apps such as typography then
 panic with `Out of memory` at boot (black screen).
 
+See the [S3 rendering comparison](renderer-comparison.md) for the allocation paths, compiled layouts and renderer settings.
+
 ## Pin Map
 
 | Function | Pin |

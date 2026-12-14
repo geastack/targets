@@ -654,12 +654,12 @@ void handleDevCommand(char *line)
 		std::printf("GEADEV:TREE count=%d root=%d\n", tree.nodeCount(), tree.mountedRoot());
 		for (int i = 0; i < tree.nodeCount(); i++) {
 			const auto &n = tree.node(i);
-			if (n.style.display == 1) continue;
+			if (n.computedStyle().display == 1) continue;
 			if (n.layout.width <= 0 || n.layout.height <= 0) continue;
 			std::printf("GEADEV:DATA id=%d p=%d t=%d x=%d y=%d w=%d h=%d sy=%d ov=%d\n",
 			            i, n.parent, static_cast<int>(n.type),
 			            n.layout.x, n.layout.y, n.layout.width, n.layout.height,
-			            n.layout.scroll_y, n.style.overflow_y);
+			            n.layout.scroll_y, n.computedStyle().overflow_y);
 		}
 		std::printf("GEADEV:TREE END\n");
 		std::fflush(stdout);
