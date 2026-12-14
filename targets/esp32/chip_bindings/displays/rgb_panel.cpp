@@ -9,6 +9,8 @@
 // pin. The raster/present pipeline below is shared with the Elecrow rotary's
 // ST7701 target, which is where it was measured and tuned.
 #include "gea_perf_config.h"
+#include "render_worker_join.h"
+#include "memory_config.h"
 #include "esp_cpu.h"
 #include "display.h"
 
@@ -2400,6 +2402,7 @@ bool clipRect(int *x0, int *y0, int *x1, int *y1)
 }
 
 struct RenderRowWorker {
+	UBaseType_t priority = 0;
 	TaskHandle_t task = nullptr;
 	void (*volatile fn)(void *, int, int) = nullptr;
 	void *volatile ctx = nullptr;
@@ -2572,7 +2575,12 @@ bool submitRenderWorkerJob(void (*fn)(void *, int, int), void *ctx, int y0, int 
 		g_renderRowWorker.attempted = true;
 		const BaseType_t renderCore = xPortGetCoreID();
 		const BaseType_t workerCore = renderCore == 0 ? 1 : 0;
+#if CONFIG_IDF_TARGET_ESP32P4 && !defined(GEA_EMBEDDED_RUNTIME_TASK_PRIORITY)
+		const UBaseType_t priority = GEA_P4_DEFAULT_RUNTIME_PRIORITY;
+#else
 		const UBaseType_t priority = uxTaskPriorityGet(nullptr);
+#endif
+		g_renderRowWorker.priority = priority;
 #if GEA_EMBEDDED_RENDER_WORKER_STACK_EXTERNAL
 		// This persistent task only replays render commands and copies pixels;
 		// neither its stack nor its local variables are DMA buffers. Match the
@@ -3413,17 +3421,32 @@ extern "C" int gea_current_render_core()
 	return static_cast<int>(xPortGetCoreID());
 }
 
+static void joinSubmittedRows()
+{
+	// A dedicated Web Worker runs at priority 8 on this same core. Only
+	// preempt it for work the UI is already waiting for. Never abandon
+	// the borrowed render context on a slow-job warning.
+#if CONFIG_IDF_TARGET_ESP32P4 && !defined(GEA_EMBEDDED_RUNTIME_TASK_PRIORITY) && !GEA_EMBEDDED_APP_USES_AUDIO
+	constexpr UBaseType_t joinPriority = 9;
+	static_assert(joinPriority < configMAX_PRIORITIES);
+#else
+	// Preserve the deliberate ordering of media tasks and custom runtimes.
+	const UBaseType_t joinPriority = g_renderRowWorker.priority;
+#endif
+	gea::platform::esp32::display::detail::joinRowWorker(
+	    g_renderRowWorker.done, g_renderRowWorker.priority, joinPriority,
+	    [](UBaseType_t priority) { vTaskPrioritySet(g_renderRowWorker.task, priority); },
+	    [] { return esp_timer_get_time(); },
+	    [](std::int64_t elapsed, bool stuck) {
+		    ESP_LOGW(kTag, "row worker %s after %lld us", stuck ? "stuck" : "slow", static_cast<long long>(elapsed));
+	    });
+}
+
 extern "C" void gea_render_parallel_wait()
 {
 	if (!g_renderRowWorker.task) return;
 	const std::int64_t w0 = esp_timer_get_time();
-	const std::int64_t deadline = w0 + 100000;
-	while (!g_renderRowWorker.done.load(std::memory_order_acquire)) {
-		if (esp_timer_get_time() > deadline) {
-			ESP_LOGW(kTag, "row worker wait timeout");
-			break;
-		}
-	}
+	joinSubmittedRows();
 	if (g_lastSubmitWasDrawBand) {
 		g_drawBandWaitUs += esp_timer_get_time() - w0;
 		if (++g_drawBandJobs >= 300) {
@@ -3804,9 +3827,7 @@ void waitRectCopy()
 {
 	if (!g_scrollCopyInFlight) return;
 	const std::int64_t w0 = esp_timer_get_time();
-	while (!g_renderRowWorker.done.load(std::memory_order_acquire)) {
-		if (esp_timer_get_time() - w0 > 100000) break;  // a stuck worker must not hang the frame
-	}
+	joinSubmittedRows();
 	g_scrollCopyInFlight = false;
 	g_swapDiag.copyUs += esp_timer_get_time() - w0;
 }
