@@ -12,6 +12,7 @@ test('catalog resolves the 32 MB S3 target and its build policy', () => {
   const entry = JSON.parse(readFileSync(path.join(root, 'targets.json')))['esp32-s3-touch-amoled-1.75c']
   assert.equal(entry.idfTarget, 'esp32s3')
   assert.equal(entry.flashSize, '32MB')
+  assert.equal(entry.flashMode, 'qio')
   assert.equal(path.join(root, entry.targetPath), target)
   assert.ok(JSON.parse(readFileSync(path.join(root, 'build-config.json'))).boards['esp32-s3-touch-amoled-1.75c'])
 })
