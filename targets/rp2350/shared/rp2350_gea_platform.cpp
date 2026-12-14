@@ -2082,7 +2082,7 @@ bool Display::present(const DisplayPresentCommand *commands, int commandCount)
 			gDisplayCanvas.drawImage(command.drawImageScaled.pixels, command.drawImageScaled.alphaPixels,
 			                         command.drawImageScaled.srcWidth, command.drawImageScaled.srcHeight,
 			                         command.drawImageScaled.x, command.drawImageScaled.y,
-			                         command.drawImageScaled.w, command.drawImageScaled.h);
+			                         command.drawImageScaled.w, command.drawImageScaled.h, command.drawImageScaled.pixelDouble);
 			break;
 		case DisplayPresentCommandType::DrawImageRotated90CW:
 			gDisplayCanvas.setGlobalAlpha(command.drawImageRotated90CW.alpha);
