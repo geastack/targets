@@ -12,6 +12,9 @@
 #include "driver/i2c_master.h"
 #include "esp_attr.h"
 #include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 namespace {
 
@@ -27,15 +30,19 @@ int cachedY = 0;
 int latestX = 0;
 int latestY = 0;
 bool moveQueued = false;
-std::uint32_t lastPoll = 0;
-std::uint32_t lastReport = 0;
+TaskHandle_t touchTask = nullptr;
 std::atomic<bool> reportPending{false};
+std::uint32_t lastReport = 0;
+
 std::atomic<bool> injectedGestureActive{false};
 std::mutex streamMutex;
 std::mutex cacheMutex;
 
 void IRAM_ATTR touchInterrupt(void*) {
-  reportPending.store(true, std::memory_order_relaxed);
+  reportPending.store(true, std::memory_order_release);
+  BaseType_t woken = pdFALSE;
+  vTaskNotifyGiveFromISR(touchTask, &woken);
+  portYIELD_FROM_ISR(woken);
 }
 
 void notify(Phase phase, bool touching, int x, int y) {
@@ -86,6 +93,8 @@ void Touchscreen::setPointerObserver(PointerObserver next) {
   pointerObserver = next;
 }
 
+static void readReport();
+
 bool Touchscreen::init() {
   board::startButtons();
   if (device) {
@@ -119,13 +128,29 @@ bool Touchscreen::init() {
   if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
     ESP_ERROR_CHECK(err);
   }
+  // The controller overwrites unread samples during long display transfers.
+  // Read on INT, with a watchdog for a lost lift while a contact is active.
+  auto sample = [](void*) {
+    for (;;) {
+      int x, y;
+      const bool held = Touchscreen::readCached(&x, &y) != 0;
+      ulTaskNotifyTake(pdTRUE, held ? pdMS_TO_TICKS(20) : portMAX_DELAY);
+      readReport();
+    }
+  };
+  if (xTaskCreatePinnedToCore(sample, "cst820-touch", 4096, nullptr,
+                              configMAX_PRIORITIES - 1, &touchTask, 1) != pdPASS) {
+    i2c_master_bus_rm_device(device);
+    device = nullptr;
+    return false;
+  }
   ESP_ERROR_CHECK(gpio_isr_handler_add(board::touch.interrupt, touchInterrupt, nullptr));
-  reportPending.store(true, std::memory_order_relaxed);
+  xTaskNotifyGive(touchTask);
   ESP_LOGI(kTag, "touch ready (address=0x15, INT=GPIO%d)", board::touch.interrupt);
   return true;
 }
 
-void Touchscreen::poll(int nowMs) {
+static void readReport() {
   if (injectedGestureActive.load(std::memory_order_acquire) || !device) {
     return;
   }
@@ -135,17 +160,8 @@ void Touchscreen::poll(int nowMs) {
   if (injectedGestureActive.load(std::memory_order_acquire)) {
     return;
   }
-  const auto now = static_cast<std::uint32_t>(nowMs);
-  if (now - lastPoll < 10) {
-    return;
-  }
-  // Avoid waking the controller or blocking animation when it has no report.
-  // While held, poll too so a lost release interrupt cannot stick the pointer.
-  const bool pending = reportPending.exchange(false, std::memory_order_relaxed);
-  if (!pressed && !pending && gpio_get_level(board::touch.interrupt) != 0) {
-    return;
-  }
-  lastPoll = now;
+  reportPending.exchange(false, std::memory_order_acq_rel);
+  const auto now = static_cast<std::uint32_t>(esp_timer_get_time() / 1000);
   const std::uint8_t reg = 0x00;
   std::uint8_t report[7] = {};
   if (i2c_master_transmit_receive(device, &reg, 1, report, sizeof(report), 10) != ESP_OK) {
@@ -211,6 +227,7 @@ void Touchscreen::injectEvent(Phase phase, bool touching, int x, int y) {
   if (phase == Phase::Up) {
     // Publish the Up before letting hardware reports resume the stream.
     injectedGestureActive.store(false, std::memory_order_release);
+    if (touchTask && reportPending.load(std::memory_order_acquire)) xTaskNotifyGive(touchTask);
   }
 }
 

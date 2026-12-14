@@ -731,7 +731,7 @@
       "defaults": {
         "compiler": {
           "generatedCodeOptimization": "O2",
-          "numberPrecision": "float64"
+          "numberPrecision": "float32"
         },
         "renderer": {
           "fuseReplayFlush": false,
@@ -742,7 +742,7 @@
         },
         "display": {
           "framebufferStream": "continuous",
-          "presentStream": "independent"
+          "presentStream": "continuous"
         },
         "diagnostics": {
           "performanceCounters": false,

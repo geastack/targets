@@ -9,6 +9,8 @@ import test from 'node:test'
 const root = fileURLToPath(new URL('..', import.meta.url))
 const scheduler = readFileSync(`${root}/services/frame_scheduler.cpp`, 'utf8').replace(/\r\n/g, '\n')
 const display = readFileSync(`${root}/display.cpp`, 'utf8').replace(/\r\n/g, '\n')
+const rgb = readFileSync(`${root}/chip_bindings/displays/rgb_panel.cpp`, 'utf8').replace(/\r\n/g, '\n')
+const scanDeadline = between(rgb.slice(rgb.indexOf('void commitSwap(int back)')), 'constexpr std::int64_t prefetchUs', '#if GEA_RGB_LINK_SWITCH_COMPLETE')
 // Windows cannot start an executable without its suffix.
 const exe = process.platform === 'win32' ? '.exe' : ''
 function between(source, begin, end) {
@@ -72,7 +74,24 @@ struct BlockingFlush {
   int flushQueueDepth_ = 2;
   ${blockingWait}
 };
+bool canReuseAfterNextSync(bool dsi, int frontPorch, int elapsed, unsigned g_frameSeq = 1) {
+  const bool GEA_EMBEDDED_DISPLAY_DSI = dsi;
+  const int kWidth = 480, kHeight = 480, kPixelClockHz = 24000000;
+  const struct { int hsyncPulseWidth, hsyncBackPorch, hsyncFrontPorch,
+                     vsyncPulseWidth, vsyncBackPorch, vsyncFrontPorch; } d{2,40,40,4,8,frontPorch};
+  const unsigned seqBefore = 1;
+  const std::int64_t lastFrameEndUs = 100000, relinkedUs = lastFrameEndUs + elapsed;
+  ${scanDeadline}
+  return relinkedEarly;
+}
 int main() {
+  // Same VSYNC interval, different buffer latch points. A submission
+  // in the vertical front porch can miss DSI DMA's next buffer selection.
+  assert(canReuseAfterNextSync(true, 200, 9000));
+  assert(!canReuseAfterNextSync(true, 200, 12000));
+  assert(canReuseAfterNextSync(false, 200, 12000));
+  assert(!canReuseAfterNextSync(true, 200, 2000, 2));
+  assert(!canReuseAfterNextSync(true, 8, 11000));
   Slots complete{2}; BlockingFlush all{&complete};
   assert(all.waitForFlushComplete() && complete.count == 2);
   Slots oneReserved{1}; BlockingFlush previous{&oneReserved};
@@ -151,6 +170,7 @@ for (const [name, flags] of [
 
 // Prove the harness detects the actual prior regressions, not just valid output.
 for (const [name, mutant] of [
+  ['reuse during DSI front porch', fixture.replace('frameUs - porchUs - prefetchUs', 'frameUs - prefetchUs')],
   ['one-tick idle yield', fixture.replace('vTaskDelay(2);', 'vTaskDelay(1);')],
   ['short DMA tail spin', fixture.replace('waitForFlushCompleteSpin(4000);', 'waitForFlushCompleteSpin(2000);')],
 ]) test(`reject prior regression: ${name}`, () => {
