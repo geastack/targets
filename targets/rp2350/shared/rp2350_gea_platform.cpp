@@ -42,6 +42,7 @@
 #include "hardware/sync.h"
 #include "pico/bootrom.h"
 #include "pico/multicore.h"
+#include "pico/mutex.h"
 #include "pico/stdlib.h"
 
 #include <algorithm>
@@ -162,6 +163,24 @@ struct AllocHeader {
 
 bool gUseRpAllocator = false;
 
+#if GEA_RP2350_LIBC_PSRAM
+extern "C" {
+void *gea_sram_malloc(std::size_t);
+void *gea_sram_calloc(std::size_t, std::size_t);
+void *gea_sram_realloc(void *, std::size_t);
+void gea_sram_free(void *);
+}
+#endif
+
+// Core 1 can grow a sprite while core 0 allocates JS or display data.
+// Serialize the shared TLSF pool and its counters, never pixel copies.
+auto_init_mutex(poolMutex);
+struct PoolGuard {
+	const bool active = gUseRpAllocator;
+	PoolGuard() { if (active) mutex_enter_blocking(&poolMutex); }
+	~PoolGuard() { if (active) mutex_exit(&poolMutex); }
+};
+
 struct PoolAllocationStats {
 	std::uint32_t allocCount = 0;
 	std::uint32_t freeCount = 0;
@@ -197,7 +216,7 @@ struct RawAllocation {
 	bool rp = false;
 };
 
-RawAllocation rawAlloc(std::size_t size)
+RawAllocation rawAlloc(std::size_t size, bool externalOnly)
 {
 	if (gUseRpAllocator) {
 		if (void *ptr = rp_mem_malloc(size)) return {ptr, true};
@@ -205,7 +224,12 @@ RawAllocation rawAlloc(std::size_t size)
 #if GEA_RP2350_EARLY_PSRAM_ALLOC
 	if (void *ptr = rp_mem_malloc(size)) return {ptr, true};
 #endif
+	if (externalOnly) return {};
+#if GEA_RP2350_LIBC_PSRAM
+	return {gea_sram_malloc(size), false};
+#else
 	return {std::malloc(size), false};
+#endif
 }
 
 void rawFree(void *ptr, bool rp)
@@ -215,13 +239,19 @@ void rawFree(void *ptr, bool rp)
 	else std::free(ptr);
 }
 
-void *allocBlock(std::size_t size, std::size_t alignment)
+void *allocBlock(std::size_t size, std::size_t alignment, bool externalOnly = false)
 {
 	if (size == 0) size = 1;
 	if (alignment < alignof(void *)) alignment = alignof(void *);
+	if (size > SIZE_MAX - (alignment - 1) - sizeof(AllocHeader)) {
+		if (externalOnly) return nullptr;
+		std::abort();
+	}
+	PoolGuard guard;
 	const std::size_t total = size + alignment - 1 + sizeof(AllocHeader);
-	RawAllocation raw = rawAlloc(total);
+	RawAllocation raw = rawAlloc(total, externalOnly);
 	if (!raw.ptr) {
+		if (externalOnly) return nullptr;
 		reset_usb_boot(0, 0);
 		std::abort();
 	}
@@ -256,6 +286,7 @@ void freeBlock(void *ptr) noexcept
 	const bool rp = (header->flags & 1u) != 0;
 	const std::size_t size = header->size;
 	header->magic = 0;
+	PoolGuard guard;
 	noteFree(rp, size);
 	rawFree(raw, rp);
 }
@@ -1345,6 +1376,60 @@ extern "C" void __not_in_flash_func(gea_rgb565_lut_blend_span)(std::uint16_t *ds
 #endif
 }
 
+#if GEA_RP2350_LIBC_PSRAM
+// On this board the second QMI chip select maps the external pool at
+// 0x11000000. Never read a Gea allocation header before an SRAM pointer.
+static bool externalPointer(const void *p)
+{
+	return reinterpret_cast<std::uintptr_t>(p) - 0x11000000u < GEA_RP2350_PSRAM_SIZE_BYTES;
+}
+
+extern "C" void *__wrap_malloc(std::size_t bytes)
+{
+	if (!gUseRpAllocator) return gea_sram_malloc(bytes);
+	return allocBlock(bytes, alignof(std::max_align_t), true);
+}
+
+extern "C" void *__wrap_calloc(std::size_t count, std::size_t bytes)
+{
+	if (!gUseRpAllocator) return gea_sram_calloc(count, bytes);
+	if (count && bytes > SIZE_MAX / count) return nullptr;
+	void *p = allocBlock(count * bytes, alignof(std::max_align_t), true);
+	if (p) std::memset(p, 0, count * bytes);
+	return p;
+}
+
+extern "C" void __wrap_free(void *p)
+{
+	if (!p) return;
+	if (externalPointer(p)) {
+		if (!headerFor(p)) std::abort();
+		freeBlock(p);
+	}
+	else gea_sram_free(p);
+}
+
+extern "C" void *__wrap_realloc(void *p, std::size_t bytes)
+{
+	if (p && !externalPointer(p)) return gea_sram_realloc(p, bytes);
+	if (!gUseRpAllocator) return gea_sram_realloc(p, bytes);
+	if (!bytes) {
+		__wrap_free(p);
+		return nullptr;
+	}
+	void *next = allocBlock(bytes, alignof(std::max_align_t), true);
+	if (!next) return nullptr;
+	if (p) {
+		std::memcpy(next, p, std::min(bytes, headerFor(p)->size));
+		freeBlock(p);
+	}
+#if PICO_DEBUG_MALLOC
+	if (bytes >= 32768) std::printf("gea.rp2350.realloc bytes=%u addr=%p\n", static_cast<unsigned>(bytes), next);
+#endif
+	return next;
+}
+#endif
+
 void *operator new(std::size_t size)
 {
 	return allocBlock(size, alignof(std::max_align_t));
@@ -1583,7 +1668,7 @@ void Allocator::free(void *ptr) noexcept
 double MemoryBackend::internalFree() { return 0.0; }
 double MemoryBackend::internalLargestFreeBlock() { return 0.0; }
 double MemoryBackend::internalMinimumFree() { return 0.0; }
-double MemoryBackend::psramFree() { return static_cast<double>(rp_mem_max_free_size()); }
+double MemoryBackend::psramFree() { PoolGuard guard; return static_cast<double>(rp_mem_max_free_size()); }
 double MemoryBackend::currentTaskStackHighWaterMark() { return 0.0; }
 double MemoryBackend::geaMainStackBytes() { return 0.0; }
 double MemoryBackend::geaInitStackBytes() { return 0.0; }
@@ -1595,12 +1680,12 @@ double MemoryBackend::displayFlushBufferMaxBytes() { return static_cast<double>(
 double MemoryBackend::displayFlushRows() { return static_cast<double>(gFlushRows); }
 double MemoryBackend::displayFlushDepth() { return static_cast<double>(gFlushDepth); }
 double MemoryBackend::displayFlushBufferBytes() { return static_cast<double>(gea::rp2350::kPanelWidth * gFlushRows * 2 * gFlushDepth); }
-double MemoryBackend::allocationSramCount() { return static_cast<double>(gSramAllocStats.allocCount); }
-double MemoryBackend::allocationPsramCount() { return static_cast<double>(gPsramAllocStats.allocCount); }
-double MemoryBackend::allocationSramBytes() { return static_cast<double>(gSramAllocStats.liveBytes); }
-double MemoryBackend::allocationPsramBytes() { return static_cast<double>(gPsramAllocStats.liveBytes); }
-double MemoryBackend::allocationSramPeakBytes() { return static_cast<double>(gSramAllocStats.peakBytes); }
-double MemoryBackend::allocationPsramPeakBytes() { return static_cast<double>(gPsramAllocStats.peakBytes); }
+double MemoryBackend::allocationSramCount() { PoolGuard guard; return static_cast<double>(gSramAllocStats.allocCount); }
+double MemoryBackend::allocationPsramCount() { PoolGuard guard; return static_cast<double>(gPsramAllocStats.allocCount); }
+double MemoryBackend::allocationSramBytes() { PoolGuard guard; return static_cast<double>(gSramAllocStats.liveBytes); }
+double MemoryBackend::allocationPsramBytes() { PoolGuard guard; return static_cast<double>(gPsramAllocStats.liveBytes); }
+double MemoryBackend::allocationSramPeakBytes() { PoolGuard guard; return static_cast<double>(gSramAllocStats.peakBytes); }
+double MemoryBackend::allocationPsramPeakBytes() { PoolGuard guard; return static_cast<double>(gPsramAllocStats.peakBytes); }
 
 }  // namespace gea::framework::memory
 

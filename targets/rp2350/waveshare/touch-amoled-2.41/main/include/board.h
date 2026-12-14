@@ -134,7 +134,7 @@ public:
 
 	static constexpr StorageConfig storage{
 	    .flashBytes = 16U * 1024U * 1024U,
-	    .psramBytes = 2U * 1024U * 1024U,
+	    .psramBytes = 8U * 1024U * 1024U,
 	};
 
 	// PWR, sensed on the power key line (BOOT is the flash chip select, not a

@@ -251,6 +251,21 @@ if(GEA_EMBEDDED_APP)
         ${GEA_ENGINE_UI_SOURCES}
     )
 
+    # Even in PSRAM, four distinct 117 px
+    # labels can retain 180 KiB before the next growth needs a contiguous
+    # replacement. Keep only the current label in each active render bank.
+    set_property(SOURCE "${GEA_ENGINE}/canvas.cpp" APPEND PROPERTY
+        COMPILE_DEFINITIONS GEA_EMBEDDED_TEXT_SPRITE_SLOTS=1)
+
+    # Keep Pico's checked, mutex-protected newlib wrappers for early SRAM
+    # allocations. The app supplies the public wrappers once PSRAM is ready.
+    set_property(SOURCE "${PICO_SDK_PATH}/src/rp2_common/pico_malloc/malloc.c"
+        APPEND PROPERTY COMPILE_DEFINITIONS
+        __wrap_malloc=gea_sram_malloc __wrap_calloc=gea_sram_calloc
+        __wrap_realloc=gea_sram_realloc __wrap_free=gea_sram_free)
+    set_property(SOURCE "${GEA_RP2350_LAYER}/rp2350_gea_platform.cpp"
+        APPEND PROPERTY COMPILE_DEFINITIONS GEA_RP2350_LIBC_PSRAM=1)
+
     add_executable(gea_rp2350_touch_amoled_241_app
         ${GEA_RP2350_LAYER}/app.cpp
         ${GEA_RP2350_LAYER}/rp2350_gea_platform.cpp
@@ -315,6 +330,7 @@ if(GEA_EMBEDDED_APP)
         GEA_EMBEDDED_DISPLAY_FUSE_INTERLEAVED_REPLAY_FLUSH=1
         GEA_EMBEDDED_DISPLAY_FUSE_REPLAY_CLEAR_RGB565=-1
         GEA_EMBEDDED_FLUSH_ANCHOR_LEFT_PARTIAL_RECTS=1
+        GEA_EMBEDDED_DIRTY_COALESCE_GAP_SHIFT=3
         GEA_EMBEDDED_GRADIENT_LUT_SLOTS=6
         GEA_EMBEDDED_PERF=0
         GEA_EMBEDDED_RAF_PERF=0
@@ -322,6 +338,13 @@ if(GEA_EMBEDDED_APP)
         GEA_PICO_SDK=1
         GEA_RP2350_PSRAM_SIZE_BYTES=8388608
         PICO_PANIC_FUNCTION=gea_panic
+        # Small, repeatedly scanned replay data stays in SRAM. The engine
+        # grows the command list into PSRAM whenever this buffer fills.
+        GEA_RP2350_DEFAULT_DISPLAY_COMMAND_BUFFER_COMMANDS=192
+        GEA_EMBEDDED_DISPLAY_NODE_SCRATCH_IN_SRAM=1
+        GEA_EMBEDDED_DISPLAY_REPLAY_CLIP_STACK_IN_SRAM=1
+        GEA_EMBEDDED_DISPLAY_RECORD_CHILDREN_IN_SRAM=1
+        GEA_EMBEDDED_RENDER_HOT_SRAM=1
         GEA_RP2350_RENDER_CORE1=1
         GEA_RP2350_RENDER_CORE1_STACK_BYTES=12288
         GEA_RP2350_RENDER_CORE1_WAIT_TIMEOUT_US=100000
@@ -370,8 +393,22 @@ if(GEA_EMBEDDED_APP)
             -O2
     )
 
+    # Keep the stamp dependency for incremental builds, and order the two
+    # targets so parallel Make cannot start two writers for the same app.
+    add_dependencies(gea_rp2350_touch_amoled_241_geatsc_archive gea_rp2350_touch_amoled_241_codegen)
+
     # SDK memmap plus the TLS thread pointer gea_tls.c returns.
     pico_set_linker_script(gea_rp2350_touch_amoled_241_app "${GEA_RP2350_LAYER}/memmap_gea.ld")
+    # SDK 2.3 provides its own thread pointer by default. Gea switches the
+    # pointer itself when a cooperative thread yields (see gea_tls.c).
+    if(COMMAND pico_set_thread_local_implementation)
+        pico_set_thread_local_implementation(gea_rp2350_touch_amoled_241_app none)
+    endif()
+    # Supply the directory of our custom map. With an empty override path
+    # CMake 3.x can pass the SDK's next LINKER:-L option literally to ld.
+    if(COMMAND pico_add_linker_script_override_path)
+        pico_add_linker_script_override_path(gea_rp2350_touch_amoled_241_app "${GEA_RP2350_LAYER}")
+    endif()
     target_link_libraries(gea_rp2350_touch_amoled_241_app PRIVATE
         pico_stdlib
         hardware_adc
