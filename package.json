@@ -38,7 +38,7 @@
   },
   "dependencies": {
     "@geastack/chips": "^0.1.10",
-    "@geastack/compiler": "^1.0.96",
+    "@geastack/compiler": "^1.0.98",
     "@geastack/core": "^0.1.96",
     "@geastack/elements": "^0.1.10",
     "@geastack/engine": "^0.1.64",
