@@ -6,6 +6,7 @@
   "_source": "https://raw.githubusercontent.com/waveshareteam/Waveshare-ESP32-components/master/bsp/esp32_s3_touch_lcd_4b/esp32_s3_touch_lcd_4b.c",
   "_comment": "Waveshare ESP32-S3-Touch-LCD-4B. ST7701 RGB panel with 9-bit control SPI on TCA9554, GT911 touch, ES8311 DAC and ES7210 microphone ADC. Vendor panel initialization values and timings; hardware verification pending.",
   "flashSize": "16MB",
+  "flashMode": "qio",
   "console": {
     "transport": "uart",
     "uart": 0,

@@ -58,6 +58,7 @@ assert.deepEqual(targets['esp32-s3-touch-amoled-1.8'], {
   adapter: 'esp32-idf',
   targetPath: 'targets/esp32-s3/waveshare/touch-amoled-1.8',
   flashSize: '16MB',
+  flashMode: 'qio',
   appPlatform: 'esp32',
   idfTarget: 'esp32s3',
   esptoolChip: 'esp32s3',
