@@ -45,6 +45,10 @@ void gea::platform::touch::Touchscreen::consumeLatestMove(int *x, int *y) {
   touchController().consumeLatestMove(x, y);
 }
 
+int gea::platform::touch::Touchscreen::consumeTimedMove(int *x, int *y, int queuedMs) {
+  return touchController().consumeLatestMove(x, y, queuedMs);
+}
+
 void gea::platform::touch::Touchscreen::injectEvent(Phase phase, bool touching, int x, int y) {
   touchController().injectEvent(phase, touching, x, y);
 }
