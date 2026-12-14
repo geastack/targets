@@ -737,11 +737,11 @@
           "fuseReplayFlush": false,
           "subtreeRevealChecks": true,
           "recordInlinePositions": true,
-          "adaptiveCoalescing": false,
-          "broadDirtyBounds": false
+          "adaptiveCoalescing": true,
+          "broadDirtyBounds": true
         },
         "display": {
-          "framebufferStream": "independent",
+          "framebufferStream": "continuous",
           "presentStream": "independent"
         },
         "diagnostics": {
