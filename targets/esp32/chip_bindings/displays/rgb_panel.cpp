@@ -867,11 +867,8 @@ IRAM_ATTR bool onPanelFrameComplete(esp_lcd_panel_handle_t, const esp_lcd_rgb_pa
 }
 
 #if GEA_EMBEDDED_DISPLAY_DSI
-// The DSI bridge's VSYNC, once per refresh. It is both the frame boundary the
-// swap bookkeeping counts and the frame end that releases the old front: the
-// DPI DMA picks up a relinked buffer when it finishes fetching a frame, which
-// happens in the vertical blanking just before this event (commitSwap allows
-// a second one when the relink came close to it).
+// Bridge VSYNC counts refreshes. The DMA chooses the next buffer at the
+// end of active scanout, before the front porch; see commitSwap.
 IRAM_ATTR bool onDsiRefreshDone(esp_lcd_panel_handle_t panel, esp_lcd_dpi_panel_event_data_t *, void *)
 {
 	onPanelVsync(panel, nullptr, nullptr);
@@ -1155,10 +1152,16 @@ void commitSwap(int back)
 	g_lastSwapUs = relinkedUs;
 	g_swapCount = g_swapCount + 1;
 	const auto &d = gea::platform::board::display;
-	constexpr std::int64_t kRelinkMarginUs = 1500;
+	// On DSI, DMA can already have latched the previous buffer for
+	// another scan during the front porch (200 lines = 4.68 ms on P4X).
+	// Keep the prefetch allowance ahead of that deadline, not VSYNC.
+	constexpr std::int64_t prefetchUs = 1500;
+	const std::int64_t linePixels = kWidth + d.hsyncPulseWidth + d.hsyncBackPorch + d.hsyncFrontPorch;
+	const std::int64_t porchUs = GEA_EMBEDDED_DISPLAY_DSI
+	    ? (linePixels * d.vsyncFrontPorch * 1000000 + kPixelClockHz - 1) / kPixelClockHz : 0;
 	const std::int64_t frameUs = static_cast<std::int64_t>(kWidth + d.hsyncPulseWidth + d.hsyncBackPorch + d.hsyncFrontPorch) *
 	                             (kHeight + d.vsyncPulseWidth + d.vsyncBackPorch + d.vsyncFrontPorch) * 1000000 / kPixelClockHz;
-	const bool relinkedEarly = g_frameSeq == seqBefore && lastFrameEndUs != 0 && relinkedUs < lastFrameEndUs + frameUs - kRelinkMarginUs;
+	const bool relinkedEarly = g_frameSeq == seqBefore && lastFrameEndUs != 0 && relinkedUs < lastFrameEndUs + frameUs - porchUs - prefetchUs;
 #if GEA_RGB_LINK_SWITCH_COMPLETE
 	// The frame-complete callback is the GDMA link-switch event: one per
 	// relink, raised when the panel starts on the new buffer -- exactly when the

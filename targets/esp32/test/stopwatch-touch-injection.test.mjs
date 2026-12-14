@@ -31,7 +31,7 @@ const stateBegin = source.indexOf('namespace {')
 const stateEnd = source.indexOf('} // namespace', stateBegin) + '} // namespace'.length
 assert.ok(stateBegin >= 0 && stateEnd > stateBegin)
 
-// Execute the production cache, poll and injection methods with a fake CST820.
+// Execute the production cache, interrupt sampling and injection methods with a fake CST820.
 // The hardware callback can pause a read to reproduce two-task interleavings.
 const program = `
 #include <algorithm>
@@ -45,6 +45,15 @@ const program = `
 #include <thread>
 #include <vector>
 #define IRAM_ATTR
+using TaskHandle_t = void*;
+using BaseType_t = int;
+constexpr int pdFALSE = 0;
+std::atomic<int> wakes{0};
+void vTaskNotifyGiveFromISR(TaskHandle_t, BaseType_t*) { ++wakes; }
+void xTaskNotifyGive(TaskHandle_t) { ++wakes; }
+void portYIELD_FROM_ISR(int) {}
+int fakeNow = 0;
+int esp_timer_get_time() { return fakeNow * 1000; }
 using i2c_master_dev_handle_t = void *;
 constexpr int ESP_OK = 0;
 namespace board { struct { int interrupt = 7; } touch; }
@@ -57,7 +66,6 @@ public:
   using PointerObserver = void (*)(Phase, bool, int, int, int);
   static void setObserver(Observer);
   static void setPointerObserver(PointerObserver);
-  static void poll(int);
   static int read(int *, int *);
   static int readCached(int *, int *);
   static void consumeLatestMove(int *, int *);
@@ -88,7 +96,7 @@ ${source.slice(stateBegin, stateEnd)}
 namespace gea::platform::touch {
 ${method('void Touchscreen::setObserver(Observer next)')}
 ${method('void Touchscreen::setPointerObserver(PointerObserver next)')}
-${method('void Touchscreen::poll(int nowMs)')}
+${method('static void readReport() {')}
 ${method('int Touchscreen::read(int* x, int* y)')}
 ${method('int Touchscreen::readCached(int* x, int* y)')}
 ${method('void Touchscreen::consumeLatestMove(int* x, int* y)')}
@@ -122,13 +130,18 @@ void sample(bool touching, int x, int y) {
     static_cast<std::uint8_t>((x >> 8) & 15), static_cast<std::uint8_t>(x),
     static_cast<std::uint8_t>((y >> 8) & 15), static_cast<std::uint8_t>(y)};
 }
+void sampleAt(int ms) {
+  fakeNow = ms;
+  gea::platform::touch::readReport();
+}
 int main() {
+  touchTask = reinterpret_cast<void *>(1);
   device = reinterpret_cast<void *>(1);
   Touchscreen::setPointerObserver(record);
   sample(false, 0, 0);
   Touchscreen::injectEvent(Phase::Down, true, 40, 230);
   touchInterrupt(nullptr);
-  for (int now : {10, 20, 100}) Touchscreen::poll(now);
+  for (int now : {10, 20, 100}) sampleAt(now);
   assert(hardwareReads.load() == 0);
   assert(reportPending.load());
   assert(events.size() == 1 && events[0].phase == Phase::Down);
@@ -151,7 +164,7 @@ int main() {
     std::unique_lock<std::mutex> guard(upMutex);
     upCondition.wait(guard, [] { return upEntered.load(); });
   }
-  Touchscreen::poll(110);
+  sampleAt(110);
   assert(hardwareReads.load() == 0 && reportPending.load());
   {
     std::lock_guard<std::mutex> guard(upMutex);
@@ -159,22 +172,23 @@ int main() {
   }
   upCondition.notify_all();
   up.join();
+  assert(wakes == 2);
   blockUp.store(false);
   assert(!injectedGestureActive.load());
   assert(Touchscreen::readCached(&x, &y) == 0);
 
   // An interrupt latched during injection is consumed by the resumed poll.
   sample(true, 100, 200);
-  Touchscreen::poll(120);
+  sampleAt(120);
   assert(hardwareReads.load() == 1 && !reportPending.load());
   assert(events.back().phase == Phase::Down && events.back().x == 100);
   sample(true, 120, 190);
-  Touchscreen::poll(130);
+  sampleAt(123); // next hardware sample before the next 60 Hz frame
   assert(events.back().phase == Phase::Move && events.back().x == 120);
   Touchscreen::consumeLatestMove(&x, &y);
   assert(x == 120 && y == 190);
   sample(false, 0, 0);
-  Touchscreen::poll(140);
+  sampleAt(140);
   assert(events.back().phase == Phase::Up);
 
   // An already-running read finishes before the injected Down takes ownership.
@@ -185,7 +199,7 @@ int main() {
     releaseRead = false;
   }
   hardwareLevel = 0;
-  std::thread poll([] { Touchscreen::poll(150); });
+  std::thread poll([] { sampleAt(150); });
   {
     std::unique_lock<std::mutex> guard(readMutex);
     readCondition.wait(guard, [] { return readEntered; });
@@ -209,7 +223,7 @@ int main() {
   assert(Touchscreen::readCached(&x, &y) == 1 && x == 200 && y == 300);
   const int readsBefore = hardwareReads.load();
   touchInterrupt(nullptr);
-  Touchscreen::poll(160);
+  sampleAt(160);
   assert(hardwareReads.load() == readsBefore && reportPending.load());
   Touchscreen::injectEvent(Phase::Up, false, 200, 300);
 }

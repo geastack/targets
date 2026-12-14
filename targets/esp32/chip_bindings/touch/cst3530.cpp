@@ -58,7 +58,8 @@ constexpr int kHeight = gea::platform::display::kHeight;
 constexpr int kMaxFingers = 2;
 constexpr int kPollIntervalMs = 10;
 #ifndef GEA_EMBEDDED_TOUCH_TASK_PRIORITY
-#define GEA_EMBEDDED_TOUCH_TASK_PRIORITY 4
+// Sample the controller before the render worker can occupy its core for a frame.
+#define GEA_EMBEDDED_TOUCH_TASK_PRIORITY (configMAX_PRIORITIES - 1)
 #endif
 
 struct Sample {
@@ -191,14 +192,15 @@ private:
 	// Fills up to kMaxFingers samples in display coordinates; returns how many.
 	int readReport(Sample *out) {
 		std::uint8_t data[9 + 4 * 5]{};
-		if (!readRegister(0xD0070000, data, 9)) return 0;
+		if (!readRegister(0xD0070000, data, 9)) return -1;
 		const int fingers = data[3] & 0x0f;
 		const int keys = data[3] >> 4;
 		const int records = std::min(fingers + keys, 5);
 		bool ok = true;
 		if (records > 1) ok = i2c_master_receive(device_, &data[9], static_cast<std::size_t>(records - 1) * 5, kTimeoutMs) == ESP_OK;
 		writeRegister(0xD00002AB);
-		if (!ok || fingers == 0 || (data[8] >> 4) == 0) return 0;
+		if (!ok) return -1;
+		if (fingers == 0 || (data[8] >> 4) == 0) return 0;
 		const int points = std::min({fingers, records - keys, kMaxFingers});
 		for (int i = 0; i < points; ++i) {
 			const int at = (keys + i) * 5;
@@ -228,11 +230,18 @@ private:
 		int lastX[kMaxFingers] = {};
 		int lastY[kMaxFingers] = {};
 		bool anyActive = false;
+		int readFailures = 0;
 		while (true) {
 			constexpr bool kInterruptDriven = kInterruptPin >= 0;
-			ulTaskNotifyTake(pdTRUE, (anyActive || !kInterruptDriven) ? pdMS_TO_TICKS(kPollIntervalMs) : portMAX_DELAY);
+			// An acknowledged report is not a new sample. Wait for INT during
+			// motion too, retaining a watchdog read for a missed release.
+			ulTaskNotifyTake(pdTRUE, !kInterruptDriven ? pdMS_TO_TICKS(kPollIntervalMs)
+			    : anyActive ? pdMS_TO_TICKS(50) : portMAX_DELAY);
 			Sample samples[kMaxFingers];
-			const int count = readReport(samples);
+			int count = readReport(samples);
+			if (count < 0 && ++readFailures < 3) continue;
+			readFailures = 0;
+			if (count < 0) count = 0;
 			current_ = count > 0 ? samples[0] : Sample{false, current_.x, current_.y};
 			for (int slot = 0; slot < kMaxFingers; ++slot) {
 				const bool now = slot < count;
