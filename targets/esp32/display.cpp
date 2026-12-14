@@ -162,8 +162,7 @@ namespace gea::platform::esp32::display
 #define GEA_EMBEDDED_DISPLAY_CO5300_FRAMEBUFFER_CS_HELD_STREAM 0
 #endif
 #ifndef GEA_EMBEDDED_DISPLAY_PRESENT_SPLIT_LOG
-// TEMP MEASUREMENT (gea3d present-path work): revert to 0 after profiling.
-#define GEA_EMBEDDED_DISPLAY_PRESENT_SPLIT_LOG 1
+#define GEA_EMBEDDED_DISPLAY_PRESENT_SPLIT_LOG 0
 #endif
 #ifndef GEA_EMBEDDED_DISPLAY_CO5300_STREAM_PACE_CHUNKS
 #define GEA_EMBEDDED_DISPLAY_CO5300_STREAM_PACE_CHUNKS 0
@@ -2480,6 +2479,7 @@ namespace gea::platform::esp32::display
         return false;
 
       present::Frame current;
+      current.commands.swap(spareCommands_);
 #if GEA_EMBEDDED_DISPLAY_PRESENT_SPLIT_LOG
       const int64_t splitExStart = esp_timer_get_time();
 #endif
@@ -2507,7 +2507,12 @@ namespace gea::platform::esp32::display
       // compute (~1.4ms) after the TE — inside the tear-scanline lead window — and races
       // ahead of scanout tear-free WITHOUT blocking here. Blocking for the NEXT TE would
       // double the period (→30fps); the TE trigger IS the alignment.
-      return flushFrame(current, /*doVsyncWait=*/false);
+      const bool ok = flushFrame(current, /*doVsyncWait=*/false);
+      // Reuse only empty storage from small command lists. Drop all pins
+      // before returning, including when a display operation failed.
+      current.clear();
+      if (current.commands.capacity() <= 64) current.commands.swap(spareCommands_);
+      return ok;
     }
 
     // Flush one fully-extracted frame to the panel: drain the prior DMA tail, optionally
@@ -2690,7 +2695,7 @@ namespace gea::platform::esp32::display
       }
       if (regionCount <= 0)
       {
-        previousPresentFrame_ = std::move(current);
+        std::swap(previousPresentFrame_, current);
         previousPresentValid_ = true;
         lastPanelUpdateWasPresent_ = true;
         externalPresentDamageCount_ = 0;
@@ -2726,7 +2731,7 @@ namespace gea::platform::esp32::display
         }
         else
         {
-          previousPresentFrame_ = std::move(current);
+          std::swap(previousPresentFrame_, current);
           previousPresentValid_ = true;
         }
         // Set AFTER presentRegion's transmits: they route through
@@ -3697,7 +3702,8 @@ namespace gea::platform::esp32::display
       // longer flushes AT the TE edge — the TE triggers the frame, then ~1.4ms of compute
       // runs before the GRAM write begins. The wider lead keeps that write comfortably
       // ahead of scanout (tear-free) despite the compute delay + frame-to-frame jitter.
-      constexpr int kVsyncLeadLines = 120;
+      // Allow for a late DMA completion (up to 3.2 ms at 60 Hz).
+      constexpr int kVsyncLeadLines = 120 + (GEA_EMBEDDED_DISPLAY_CO5300_PRESENT_CS_HELD_STREAM ? platform_display::kHeight / 5 : 0);
       const int tearLine = platform_display::kHeight - kVsyncLeadLines;
       if (panel().setTearScanline(tearLine) != ESP_OK)
         ESP_LOGW(kTag, "TE vsync: set tear scanline %d failed", tearLine);
@@ -4947,9 +4953,15 @@ namespace gea::platform::esp32::display
         }
       }
       else
-      for (int row = region.y0; row <= region.y1; row += flushChunkRows_)
+      for (int row = region.y0, chunkRows = 0; row <= region.y1; row += chunkRows)
       {
-        int chunkRows = flushChunkRows_;
+        chunkRows = flushChunkRows_;
+#if GEA_EMBEDDED_DISPLAY_CO5300_PRESENT_CS_HELD_STREAM
+        // Prime DMA with a short band. Rasterising the first full band
+        // delays every transfer, since there is no previous DMA to overlap.
+        if (csHeldStream && row == region.y0 && totalRows > 2 * flushChunkRows_ && chunkRows > 16)
+          chunkRows = 16;
+#endif
         if (row + chunkRows > region.y1 + 1)
           chunkRows = region.y1 - row + 1;
         if (chunkRows <= 0)
@@ -5123,8 +5135,8 @@ namespace gea::platform::esp32::display
       // Region tail: spin for the last queued chunks' DMA (same cross-core
       // rationale as the per-chunk drain above). For a full-width pipelined
       // present the spin busy-polls until the real tail DMA completes (within
-      // the 2ms budget); for narrow regions it returns almost immediately.
-      if (!waitForFlushCompleteSpin())
+      // the 4ms budget); for narrow regions it returns almost immediately.
+      if (!waitForFlushCompleteSpin(4000))
       {
         closePresentCsStream();
         setFlushStage(FlushStage::Idle, 0);
@@ -6431,6 +6443,7 @@ namespace gea::platform::esp32::display
     bool bitmapShadowValid_ = false;
 #endif
     present::Frame previousPresentFrame_{};
+    std::vector<present::Command> spareCommands_;
     present::Rect externalPresentDamage_[kMaxPresentRects] = {};
     int externalPresentDamageCount_ = 0;
     std::atomic<FlushStage> flushStage_{FlushStage::Idle};

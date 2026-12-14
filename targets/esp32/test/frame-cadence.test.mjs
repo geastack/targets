@@ -9,6 +9,8 @@ import test from 'node:test'
 const root = fileURLToPath(new URL('..', import.meta.url))
 const scheduler = readFileSync(`${root}/services/frame_scheduler.cpp`, 'utf8').replace(/\r\n/g, '\n')
 const display = readFileSync(`${root}/display.cpp`, 'utf8').replace(/\r\n/g, '\n')
+const rgb = readFileSync(`${root}/chip_bindings/displays/rgb_panel.cpp`, 'utf8').replace(/\r\n/g, '\n')
+const scanDeadline = between(rgb.slice(rgb.indexOf('void commitSwap(int back)')), 'constexpr std::int64_t prefetchUs', '#if GEA_RGB_LINK_SWITCH_COMPLETE')
 // Windows cannot start an executable without its suffix.
 const exe = process.platform === 'win32' ? '.exe' : ''
 function between(source, begin, end) {
@@ -25,6 +27,8 @@ const wait = between(display, '    bool waitForFlushCompleteSpin(', '\n    esp_e
 const tailStart = display.indexOf('// Region tail: spin for the last queued chunks')
 assert.ok(tailStart >= 0)
 const tail = between(display.slice(tailStart), '        const bool ok =', '\n      }')
+const lateEdge = between(scheduler, '\t\t// An edge during the synchronous DMA drain', '\n#endif')
+const touchDrain = between(scheduler, '\tvoid dispatchFrameTouches()', '\n\tvoid runFrame(')
 const fixture = `
 #include <atomic>
 #include <cassert>
@@ -33,7 +37,35 @@ const fixture = `
 ${defaults}
 std::vector<int> delays;
 void vTaskDelay(int ticks) { delays.push_back(ticks); }
+namespace gea::framework::events {
+  enum class EventType { Frame, Touch };
+  struct Event { EventType type; int id = 0; };
+  std::vector<Event> queued;
+  std::vector<int> delivered;
+  struct TouchRuntime {
+    static bool dispatchEvent(Event event) {
+      delivered.push_back(event.id);
+      if (event.id == 4) queued.push_back({EventType::Touch, 5});
+      return true;
+    }
+  };
+}
+using namespace gea::framework::events;
+using UBaseType_t = unsigned;
+constexpr int pdPASS = 1;
+unsigned uxQueueMessagesWaiting(void*) { return queued.size(); }
+int xQueuePeek(void*, Event* e, int) { if (queued.empty()) return 0; *e = queued.front(); return pdPASS; }
+int xQueueReceive(void*, Event* e, int) { *e = queued.front(); queued.erase(queued.begin()); return pdPASS; }
 struct Scheduler {
+  void* eventQueue_ = this;
+  ${touchDrain}
+  std::atomic<bool> eventPending_{false};
+  std::atomic<uint32_t> lastVsyncPostUs_{0};
+  int posts = 0;
+  bool accepting = true;
+  bool sendEvent(gea::framework::events::Event, int) { ++posts; return accepting; }
+  void complete(int64_t frameStartUs, int64_t frameDoneUs) { ${lateEdge} }
+
   std::atomic<bool> catchUpFrameDue_{false}, catchUpRequest_{false}, vsyncDriven_{false};
   int catchUpBurstFrames_ = 0;
   int64_t frameIntervalUs() { return 8333; }
@@ -72,7 +104,24 @@ struct BlockingFlush {
   int flushQueueDepth_ = 2;
   ${blockingWait}
 };
+bool canReuseAfterNextSync(bool dsi, int frontPorch, int elapsed, unsigned g_frameSeq = 1) {
+  const bool GEA_EMBEDDED_DISPLAY_DSI = dsi;
+  const int kWidth = 480, kHeight = 480, kPixelClockHz = 24000000;
+  const struct { int hsyncPulseWidth, hsyncBackPorch, hsyncFrontPorch,
+                     vsyncPulseWidth, vsyncBackPorch, vsyncFrontPorch; } d{2,40,40,4,8,frontPorch};
+  const unsigned seqBefore = 1;
+  const std::int64_t lastFrameEndUs = 100000, relinkedUs = lastFrameEndUs + elapsed;
+  ${scanDeadline}
+  return relinkedEarly;
+}
 int main() {
+  // Same VSYNC interval, different buffer latch points. A submission
+  // in the vertical front porch can miss DSI DMA's next buffer selection.
+  assert(canReuseAfterNextSync(true, 200, 9000));
+  assert(!canReuseAfterNextSync(true, 200, 12000));
+  assert(canReuseAfterNextSync(false, 200, 12000));
+  assert(!canReuseAfterNextSync(true, 200, 2000, 2));
+  assert(!canReuseAfterNextSync(true, 8, 11000));
   Slots complete{2}; BlockingFlush all{&complete};
   assert(all.waitForFlushComplete() && complete.count == 2);
   Slots oneReserved{1}; BlockingFlush previous{&oneReserved};
@@ -81,6 +130,33 @@ int main() {
   assert(!failed.waitForFlushComplete() && partlyComplete.count == 1);
   Slots pending{0}; BlockingFlush failedReserved{&pending};
   assert(!failedReserved.waitForFlushComplete(1) && pending.count == 0);
+  Scheduler input;
+  queued = {{EventType::Touch, 1}, {EventType::Touch, 2}, {EventType::Touch, 3}, {EventType::Frame}};
+  input.dispatchFrameTouches();
+  assert(delivered.empty());
+  input.vsyncDriven_ = true;
+  input.dispatchFrameTouches();
+  assert((delivered == std::vector<int>{1,2,3}));
+  assert(queued.size() == 1 && queued.front().type == EventType::Frame && input.posts == 0);
+  queued = {{EventType::Touch, 4}};
+  input.dispatchFrameTouches();
+  assert(delivered.back() == 4 && queued.size() == 1 && queued.front().id == 5 && input.posts == 0);
+  Scheduler te;
+  te.lastVsyncPostUs_ = 16667;
+  te.complete(0,17000);
+  assert(!te.posts);
+  te.vsyncDriven_ = true;
+  te.complete(0,20000); // stale
+  te.complete(16667,17000); // already used
+  assert(!te.posts);
+  te.complete(0,17000);
+  te.complete(0,17001);
+  assert(te.posts == 1 && te.eventPending_);
+  te.eventPending_ = false;
+  te.accepting = false;
+  te.lastVsyncPostUs_ = UINT32_MAX-200;
+  te.complete(4294950000LL,4294967300LL);
+  assert(te.posts == 2 && !te.eventPending_);
   Scheduler s;
 #if GEA_EMBEDDED_FRAME_SCHEDULER_DROP_CATCHUP_FRAMES
   s.finish(0, 17000);
@@ -108,6 +184,10 @@ int main() {
   s.vsyncDriven_ = true; s.catchUpFrameDue_ = true;
   s.finish(0, 17000);
   assert(!s.catchUpRequest_ && s.catchUpBurstFrames_ == 0);
+  delays.clear();
+  s.eventPending_ = true;
+  s.finish(0, 17000);
+  assert(delays.empty() && !s.catchUpRequest_);
 #endif
   Flush normal;
   nowUs = 0; dmaDoneAt = 2700; // two normal 64-row QSPI chunks
@@ -151,6 +231,7 @@ for (const [name, flags] of [
 
 // Prove the harness detects the actual prior regressions, not just valid output.
 for (const [name, mutant] of [
+  ['reuse during DSI front porch', fixture.replace('frameUs - porchUs - prefetchUs', 'frameUs - prefetchUs')],
   ['one-tick idle yield', fixture.replace('vTaskDelay(2);', 'vTaskDelay(1);')],
   ['short DMA tail spin', fixture.replace('waitForFlushCompleteSpin(4000);', 'waitForFlushCompleteSpin(2000);')],
 ]) test(`reject prior regression: ${name}`, () => {
