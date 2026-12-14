@@ -476,7 +476,11 @@
     },
     "rp2350-waveshare-touch-amoled-2.41": {
       "cssDevicePixelRatio": 1.5,
-      "supported": []
+      "supported": [
+        "renderer.subtreeRevealChecks",
+        "renderer.recordInlinePositions",
+        "renderer.broadDirtyBounds"
+      ]
     },
     "esp32-s3-waveshare-touch-lcd-4b": {
       "supported": [
