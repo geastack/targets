@@ -6822,6 +6822,42 @@ extern "C" void *gea_render_fast_scratch(int bytes, int align)
 
 #if GEA_DISPLAY_HAS_PIE
 extern "C" bool gea_pie_blend_available() { return true; }
+// Half opacity: ceil((a+b)/2) in each RGB565 channel equals
+// (a|b) - (((a^b)>>1) & 0x7bef). Bias the unsigned minuend by
+// 0x8000 so the signed saturating subtract never clips.
+extern "C" void gea_pie_half_span8(std::uint16_t *dst, const std::uint16_t *fg, int count)
+{
+  alignas(16) static const std::uint16_t constants[5][8] = {
+      {1,1,1,1,1,1,1,1},
+      {255,255,255,255,255,255,255,255},
+      {256,256,256,256,256,256,256,256},
+      {0x7bef,0x7bef,0x7bef,0x7bef,0x7bef,0x7bef,0x7bef,0x7bef},
+      {0x8000,0x8000,0x8000,0x8000,0x8000,0x8000,0x8000,0x8000}};
+  const auto *p = &constants[0][0];
+  static portMUX_TYPE locks[2] = {portMUX_INITIALIZER_UNLOCKED, portMUX_INITIALIZER_UNLOCKED};
+  auto *lock = &locks[xPortGetCoreID() & 1];
+  taskENTER_CRITICAL(lock);
+  int t;
+  asm volatile(
+      "ee.vld.128.ip q1, %[p], 16\n ee.vld.128.ip q3, %[p], 16\n"
+      "ee.vld.128.ip q4, %[p], 16\n ee.vld.128.ip q5, %[p], 16\n ee.vld.128.ip q6, %[p], 0\n"
+      "1:\n ee.vld.128.ip q0, %[d], 0\n ee.vld.128.ip q2, %[f], 16\n"
+      // Panel byte order to normal RGB565.
+      "movi %[t], 8\n wsr.sar %[t]\n ee.vmul.s16 q7, q0, q1\n ee.andq q7, q7, q3\n"
+      "movi %[t], 0\n wsr.sar %[t]\n ee.vmul.s16 q0, q0, q4\n ee.orq q0, q0, q7\n"
+      "ee.xorq q7, q0, q2\n ee.orq q0, q0, q2\n ee.xorq q0, q0, q6\n"
+      "movi %[t], 1\n wsr.sar %[t]\n ee.vmul.s16 q7, q7, q1\n ee.andq q7, q7, q5\n"
+      "ee.vsubs.s16 q0, q0, q7\n ee.xorq q0, q0, q6\n"
+      // Back to panel byte order.
+      "movi %[t], 8\n wsr.sar %[t]\n ee.vmul.s16 q7, q0, q1\n ee.andq q7, q7, q3\n"
+      "movi %[t], 0\n wsr.sar %[t]\n ee.vmul.s16 q0, q0, q4\n ee.orq q0, q0, q7\n"
+      "ee.vst.128.ip q0, %[d], 16\n addi %[n], %[n], -1\n bnez %[n], 1b\n"
+      : [d] "+r"(dst), [f] "+r"(fg), [p] "+r"(p), [n] "+r"(count), [t] "=&r"(t)
+      :
+      : "memory");
+  taskEXIT_CRITICAL(lock);
+}
+
 extern "C" void gea_pie_blend_span8(std::uint16_t *dst, const std::uint16_t *fgN, const std::int16_t *a5, int count8)
 {
   // Statically initialized (each row broadcasts one constant across all 8 lanes):
@@ -7301,7 +7337,7 @@ namespace
   // and the main's wait time. Distinguishes "worker starts late" from "contention".
   volatile std::int64_t g_wkSubmitUs = 0;
   std::int64_t g_wkStartLatUs = 0, g_wkBandUs = 0, g_wkWaitUs = 0;
-  std::int64_t g_wkStartLatLast = 0; // this-frame worker pickup latency (submit→start)
+  std::int64_t g_wkFinishUs = 0; // Published by the worker through done.store(release).
   int g_mainSharePermille = 500;     // adaptive main-core row share (see the controller in wait())
   int g_wkJobs = 0;
   // The worker does not only fill rows: replayDirectDirtyRegion /
@@ -7352,11 +7388,11 @@ namespace
       seen = g_geaRenderWorker.jobSeq.load(std::memory_order_acquire);
       const std::int64_t s = esp_timer_get_time();
       g_wkStartLatUs += s - g_wkSubmitUs;
-      g_wkStartLatLast = s - g_wkSubmitUs;
       void (*fn)(void *, int, int) = g_geaRenderWorker.fn;
       if (fn)
         fn(g_geaRenderWorker.ctx, g_geaRenderWorker.y0, g_geaRenderWorker.y1);
-      g_wkBandUs += esp_timer_get_time() - s;
+      g_wkFinishUs = esp_timer_get_time();
+      g_wkBandUs += g_wkFinishUs - s;
       g_geaRenderWorker.done.store(true, std::memory_order_release);
       // Wake a submitter parked in the blocking wait (the gea3d present pipeline,
       // which yields core 0 to the app task while a chunk rasters). Harmless for
@@ -7471,15 +7507,11 @@ extern "C" void gea_render_parallel_wait()
       });
   const std::int64_t waitThis = esp_timer_get_time() - w0;
   g_wkWaitUs += waitThis;
-  // Adaptive row-share controller (visual-neutral: only shifts WHICH rows each core
-  // renders, never the output). Balance point = main's top-band time ≈ worker's wall
-  // time, i.e. this-frame main-wait ≈ worker startup latency. wait>startLat ⇒ the worker
-  // (bottom band) is the tall pole ⇒ shift rows off it (raise the main share); wait<startLat
-  // ⇒ the worker idled waiting on the main ⇒ give the worker more rows. A small clamped
-  // step per frame converges in a few frames and continuously tracks the cube's rotation
-  // (which shifts the projected pixel mass between the top and bottom bands frame to frame).
+  // Measure both sides of the imbalance. Join duration alone cannot tell
+  // whether the worker finished a few microseconds or a whole band early.
+  // Positive skew means the worker finished last, so give the main more rows.
   {
-    const int errUs = static_cast<int>(waitThis - g_wkStartLatLast);
+    const int errUs = static_cast<int>(g_wkFinishUs - w0);
     int step = errUs / 40; // ~1 permille per 40us of imbalance
     if (step > 8)
       step = 8;
