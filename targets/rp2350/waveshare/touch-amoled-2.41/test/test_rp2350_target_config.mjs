@@ -66,3 +66,94 @@ for (const name of ['malloc', 'calloc', 'realloc', 'free']) {
 }
 assert.match(cmake, /pico_set_thread_local_implementation\(\S+ none\)/)
 assert.match(cmake, /add_dependencies\(\S+_geatsc_archive\s+\S+_codegen\)/)
+
+// Exercise the real poller with reordered contacts and both release orders.
+const { spawnSync } = await import('node:child_process')
+const { existsSync, mkdirSync } = await import('node:fs')
+const platform = source('targets/rp2350/shared/rp2350_gea_platform.cpp')
+const poller = platform.match(/void pollTouch\(\)\n\{[\s\S]*?\n\}/)
+assert.ok(poller)
+const build = process.env.GEA_TEST_BUILD_DIR || resolve(repoRoot, 'build')
+mkdirSync(build, { recursive: true })
+const binary = resolve(build, 'rp2350-touch-test' + (process.platform === 'win32' ? '.exe' : ''))
+const localChips = resolve(repoRoot, '../core/packages/chips')
+const chips = process.env.GEA_CHIPS_DIR || (existsSync(localChips) ? localChips : resolve(repoRoot, 'node_modules/@geastack/chips'))
+const program = `
+#include <algorithm>
+#include <cassert>
+#include <vector>
+#define GEA_RP2350_HAS_TOUCH 1
+namespace gea::platform::touch { enum class Phase { Down, Move, Up }; }
+using gea::platform::touch::Phase;
+#include "touch/ft6336/ft6336.h"
+using namespace gea::chips::ft6336;
+ControllerCore gTouchCore;
+struct Bus final : RegisterBus {
+  std::uint8_t report[13]{};
+  bool writeRegister(std::uint8_t, std::uint8_t) override { return false; }
+  bool readRegister(std::uint8_t, std::uint8_t&) override { return false; }
+  bool readRegisters(std::uint8_t reg, std::uint8_t *data, std::size_t length) override {
+    assert(reg == 2 && length == sizeof(report));
+    std::copy_n(report, length, data);
+    return true;
+  }
+} gTouchBus;
+struct { bool active; } gSyntheticDrag{};
+void pollSyntheticDrag() { assert(false); }
+int gTouchX, gTouchY;
+bool gTouchInitialized = true, gTouching;
+constexpr int kPanelWidth = 450, kPanelHeight = 600;
+std::vector<int> events;
+void record(Phase phase, bool down, int x, int, int slot) {
+  assert(down == (phase != Phase::Up));
+  events.push_back(slot * 10000 + int(phase) * 1000 + x);
+}
+auto gPointerObserver = &record;
+auto gTouchObserver = +[](Phase p, bool d, int x, int y) { record(p, d, x, y, 0); };
+${poller[0]}
+int main() {
+  constexpr int row = 563;
+  auto sample = [&](std::uint8_t count, int id = 0, int x = 0, int other = 0, int x2 = 0) {
+    auto *r = gTouchBus.report;
+    r[0] = count;
+    r[1] = x >> 8; r[2] = x & 255; r[3] = (id << 4) | (row >> 8); r[4] = row & 255;
+    r[7] = x2 >> 8; r[8] = x2 & 255; r[9] = (other << 4) | (row >> 8); r[10] = row & 255;
+    pollTouch();
+  };
+  sample(0xff);
+  assert(events.empty());
+  sample(1, 7, 50);
+  sample(2, 3, 300, 7, 50);
+  sample(1, 7, 50);
+  assert(gTouching);
+  sample(2, 7, 50, 3, 310);
+  sample(1, 3, 315);
+  assert(!gTouching);
+  sample(0);
+  assert((events == std::vector<int>{50,10300,12300,10310,2050,11315,12315}));
+  events.clear();
+  auto hold = [&](int x) { for (int i=0;i<5;++i) sample(1,0,x); };
+  hold(36);
+  hold(202);
+  hold(36);
+  hold(202);
+  sample(0);
+  // A single record moving to a midpoint must not fabricate a second pointer.
+  for (int e : events) assert(e < 10000);
+  events.clear();
+  hold(36);
+  for (int x=56;x<=256;x+=20) sample(1,0,x);
+  hold(256);
+  sample(0);
+  sample(1,0,36);
+  hold(202);
+  sample(0);
+  for (int e : events) assert(e < 10000);
+
+}
+`
+const compile = spawnSync(process.env.CXX || 'clang++', ['-std=c++17', '-I', chips, resolve(chips, 'touch/ft6336/ft6336.cpp'), '-x', 'c++', '-', '-o', binary],
+  { input: program, encoding: 'utf8', env: { ...process.env, TMPDIR: build } })
+assert.equal(compile.status, 0, compile.stderr || String(compile.error))
+const result = spawnSync(binary, [], { encoding: 'utf8', timeout: 10000 })
+assert.equal(result.status, 0, result.stderr || String(result.error))

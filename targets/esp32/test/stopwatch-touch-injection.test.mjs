@@ -73,7 +73,7 @@ public:
   static void injectEvent(Phase, bool, int, int);
 };
 }
-std::array<std::uint8_t, 7> hardwareReport{};
+std::array<std::uint8_t, 13> hardwareReport{};
 std::atomic<int> hardwareReads{0};
 int hardwareLevel = 1;
 int hardwareResult = ESP_OK;
@@ -107,12 +107,16 @@ ${method('void Touchscreen::injectEvent(Phase phase, bool touching, int x, int y
 using gea::platform::touch::Phase;
 using gea::platform::touch::Touchscreen;
 struct Event { Phase phase; bool touching; int x, y; };
-std::vector<Event> events;
+std::vector<Event> events, secondary;
 std::atomic<bool> consumeInObserver{false}, blockUp{false}, upEntered{false};
 std::mutex upMutex;
 std::condition_variable upCondition;
 bool releaseUp = false;
 void record(Phase phase, bool touching, int x, int y, int pointer) {
+  if (pointer == 1) {
+    secondary.push_back({phase, touching, x, y});
+    return;
+  }
   assert(pointer == 0);
   events.push_back({phase, touching, x, y});
   if (phase == Phase::Move && consumeInObserver.load()) {
@@ -229,6 +233,28 @@ int main() {
   sampleAt(160);
   assert(hardwareReads.load() == readsBefore && reportPending.load());
   Touchscreen::injectEvent(Phase::Up, false, 200, 300);
+  // Replay two contacts and a lift, including a reordered report.
+  sample(true, 189, 421);
+  sampleAt(180);
+  hardwareReport = {0, 0, 2, 0x80, 0xbd, 1, 0xa5, 0, 0, 1, 9, 0x11, 0xae};
+  sampleAt(200);
+  assert(secondary.size() == 1 && secondary[0].phase == Phase::Down);
+  assert(secondary[0].x == 265 && secondary[0].y == 430);
+  hardwareReport = {0, 0, 2, 0x81, 10, 0x11, 0xae, 0, 0, 0x80, 0xbd, 1, 0xa5};
+  sampleAt(220);
+  assert(secondary.size() == 2 && secondary[1].phase == Phase::Move && secondary[1].x == 266);
+  sample(true, 189, 421);
+  sampleAt(240);
+  assert(secondary.size() == 3 && secondary[2].phase == Phase::Up && secondary[2].x == 266);
+  assert(Touchscreen::readCached(&x, &y) == 1 && x == 189 && y == 421);
+  hardwareReport = {0, 0, 2, 0x80, 0xbd, 1, 0xa5, 0, 0, 1, 9, 0x11, 0xae};
+  sampleAt(260);
+  hardwareReport = {0, 0, 1, 0x81, 9, 0x11, 0xae};
+  sampleAt(280);
+  assert(secondary.size() == 4 && Touchscreen::readCached(&x, &y) == 0);
+  sample(false, 0, 0);
+  sampleAt(300);
+  assert(secondary.size() == 5 && secondary.back().phase == Phase::Up);
 }
 `
 
