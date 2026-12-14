@@ -69,6 +69,7 @@ public:
   static int read(int *, int *);
   static int readCached(int *, int *);
   static void consumeLatestMove(int *, int *);
+  static int consumeTimedMove(int *, int *, int);
   static void injectEvent(Phase, bool, int, int);
 };
 }
@@ -100,6 +101,7 @@ ${method('static void readReport() {')}
 ${method('int Touchscreen::read(int* x, int* y)')}
 ${method('int Touchscreen::readCached(int* x, int* y)')}
 ${method('void Touchscreen::consumeLatestMove(int* x, int* y)')}
+${method('int Touchscreen::consumeTimedMove(int* x, int* y, int queuedMs)')}
 ${method('void Touchscreen::injectEvent(Phase phase, bool touching, int x, int y)')}
 }
 using gea::platform::touch::Phase;
@@ -146,11 +148,12 @@ int main() {
   assert(reportPending.load());
   assert(events.size() == 1 && events[0].phase == Phase::Down);
   Touchscreen::injectEvent(Phase::Move, true, 40, 210);
+  sampleAt(115);
   Touchscreen::injectEvent(Phase::Move, true, 40, 170);
   assert(events.size() == 2 && events[1].phase == Phase::Move);
   int x = -1, y = -1;
   assert(Touchscreen::readCached(&x, &y) == 1 && x == 40 && y == 170);
-  Touchscreen::consumeLatestMove(&x, &y);
+  assert(Touchscreen::consumeTimedMove(&x, &y, 100) == 115);
   assert(x == 40 && y == 170);
   consumeInObserver.store(true);
   Touchscreen::injectEvent(Phase::Move, true, 40, 150);

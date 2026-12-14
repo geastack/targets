@@ -149,10 +149,13 @@ TouchSample TouchController::cached() const {
   return current_;
 }
 
-void TouchController::consumeLatestMove(int *x, int *y) {
-  latestMoveQueued_.store(false, std::memory_order_release);
+int TouchController::consumeLatestMove(int *x, int *y, int queuedMs) {
+  const std::lock_guard<std::mutex> guard(moveMutex_);
+  if (!latestMoveQueued_) return queuedMs;
+  latestMoveQueued_ = false;
   if (x) *x = latestMove_.x;
   if (y) *y = latestMove_.y;
+  return latestMs_;
 }
 
 esp_err_t TouchController::resetChip() {
@@ -297,16 +300,10 @@ void TouchController::pollLoop() {
       if (nowActive && !slotActive[slot]) {
         ESP_LOGW(kTag, "TOUCH down slot=%d %d,%d int->wake=%lldus wake->read=%lldus", slot, x, y,
                  static_cast<long long>(wakeUs - g_touchIntUs), static_cast<long long>(readUs - wakeUs));
-        if (slot == 0) latestMove_ = TouchSample{true, x, y};
         notifyPointer(Phase::Down, true, x, y, slot);
       } else if (nowActive && slotActive[slot] && (x != slotX[slot] || y != slotY[slot])) {
         if (slot == 0) {
-          // Coalesce primary moves through latestMove_ so the runtime's
-          // consumeLatestMove drains the freshest coord (queued-move fast path).
-          latestMove_ = TouchSample{true, x, y};
-          if (!latestMoveQueued_.exchange(true, std::memory_order_acq_rel)) {
-            notifyPointer(Phase::Move, true, x, y, slot);
-          }
+          notifyMove(TouchSample{true, x, y});
         } else {
           notifyPointer(Phase::Move, true, x, y, slot);
         }
@@ -341,8 +338,13 @@ void TouchController::notifyPointer(Phase phase, bool touching, int x, int y, in
 }
 
 void TouchController::notifyMove(const TouchSample &sample) {
-  latestMove_ = sample;
-  if (latestMoveQueued_.exchange(true, std::memory_order_acq_rel)) return;
+  {
+    const std::lock_guard<std::mutex> guard(moveMutex_);
+    latestMove_ = sample;
+    latestMs_ = static_cast<int>(esp_timer_get_time() / 1000);
+    if (latestMoveQueued_) return;
+    latestMoveQueued_ = true;
+  }
   notifyPointer(Phase::Move, true, sample.x, sample.y, 0);
 }
 

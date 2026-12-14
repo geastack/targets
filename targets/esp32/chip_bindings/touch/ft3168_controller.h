@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <atomic>
+#include <mutex>
 
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
@@ -59,7 +60,7 @@ public:
   bool read(TouchSample &sample);
   void printDiagnostics() const;
   TouchSample cached() const;
-  void consumeLatestMove(int *x, int *y);
+  int consumeLatestMove(int *x, int *y, int queuedMs = 0);
   // Inject a synthetic touch event through the same notify path as the hardware
   // poll loop. A Move updates latestMove_ (so the TouchRuntime's
   // consumeLatestMove returns these coords instead of stale hardware samples),
@@ -96,7 +97,9 @@ private:
 #endif
   gea::chips::ft3168::TouchSample current_ = {};
   gea::chips::ft3168::TouchSample latestMove_ = {};
-  std::atomic<bool> latestMoveQueued_{false};
+  std::mutex moveMutex_;
+  int latestMs_ = 0;
+  bool latestMoveQueued_ = false;
   Observer observer_ = nullptr;
   PointerObserver pointerObserver_ = nullptr;
 };

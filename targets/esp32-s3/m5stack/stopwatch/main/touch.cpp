@@ -27,6 +27,7 @@ Touchscreen::PointerObserver pointerObserver = nullptr;
 bool pressed = false;
 int cachedX = 0;
 int cachedY = 0;
+int latestMs = 0;
 int latestX = 0;
 int latestY = 0;
 bool moveQueued = false;
@@ -66,9 +67,10 @@ void update(Phase phase, bool touching, int x, int y) {
     pressed = touching;
     cachedX = x;
     cachedY = y;
-    latestX = x;
-    latestY = y;
     if (phase == Phase::Move) {
+      latestX = x;
+      latestY = y;
+      latestMs = static_cast<int>(esp_timer_get_time() / 1000);
       if (moveQueued) {
         return;
       }
@@ -208,7 +210,12 @@ int Touchscreen::readCached(int* x, int* y) {
 }
 
 void Touchscreen::consumeLatestMove(int* x, int* y) {
+  (void)consumeTimedMove(x, y, 0);
+}
+
+int Touchscreen::consumeTimedMove(int* x, int* y, int queuedMs) {
   const std::lock_guard<std::mutex> guard(cacheMutex);
+  const int stamp = moveQueued ? latestMs : queuedMs;
   moveQueued = false;
   if (x) {
     *x = latestX;
@@ -216,6 +223,7 @@ void Touchscreen::consumeLatestMove(int* x, int* y) {
   if (y) {
     *y = latestY;
   }
+  return stamp;
 }
 
 void Touchscreen::injectEvent(Phase phase, bool touching, int x, int y) {
