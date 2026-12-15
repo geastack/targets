@@ -714,12 +714,19 @@ public:
 		{
 			static int64_t fpsWinStartUs = 0;
 			static int fpsWinFrames = 0;
+			// A single long frame can disappear in a one-second average. Include
+			// the interval spanning the window boundary in the next window.
+			static int64_t previousDoneUs = 0, longestGapUs = 0;
+			if (previousDoneUs && frameDoneUs - previousDoneUs > longestGapUs)
+				longestGapUs = frameDoneUs - previousDoneUs;
+			previousDoneUs = frameDoneUs;
 			if (fpsWinStartUs == 0) fpsWinStartUs = frameDoneUs;
 			fpsWinFrames++;
 			const int64_t fpsElapsed = frameDoneUs - fpsWinStartUs;
 			if (fpsElapsed >= 1000000) {
-				ESP_LOGI("geafps", "PRODFPS=%.1f (%d frames/%lldms)",
-				         fpsWinFrames * 1000000.0 / static_cast<double>(fpsElapsed), fpsWinFrames, fpsElapsed / 1000);
+				ESP_LOGI("geafps", "PRODFPS=%.1f (%d frames/%lldms) maxGapUs=%lld",
+				         fpsWinFrames * 1000000.0 / static_cast<double>(fpsElapsed), fpsWinFrames, fpsElapsed / 1000, longestGapUs);
+				longestGapUs = 0;
 				fpsWinStartUs = frameDoneUs;
 				fpsWinFrames = 0;
 				// g_diagAbPhase ^= 1; // [DIAG A/B] re-enable to flip fused vs gather each window
