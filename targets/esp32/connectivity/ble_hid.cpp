@@ -1120,7 +1120,7 @@ int hexValue(char c)
 	return -1;
 }
 
-// "27D09841-A3F5-4D15-8738-7FED1E796131" -> NimBLE's little-endian value.
+// "06A90D01-EC4F-475D-A5B7-72DD7862672E" -> NimBLE's little-endian value.
 bool parseUuid128(const char *text, ble_uuid128_t &out)
 {
 	if (!text) return false;
