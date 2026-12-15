@@ -450,6 +450,7 @@ private:
 	// HID app's has two more services, so every later handle moves); they
 	// cache it and would otherwise use stale handles. Kept in NVS across boots.
 	void noteGattLayout();
+	void forgetStoredSubscriptionsFrom(uint16_t from);
 	void beginHidRegistration();
 	void finishHidRegistration();
 	void resumeAfterHidRegistration();
@@ -2697,21 +2698,74 @@ void HidServer::noteGattLayout()
 		channel = (channel ^ static_cast<uint8_t>(peripheralSecurity_)) * 16777619u;
 		channel |= 1;
 	}
+	// Where the channel's service starts (0: none).
+	uint16_t channelStart = 0;
+	if (peripheralRegistered_ && ble_gatts_find_svc(&peripheralServiceUuid_.u, &channelStart) != 0) channelStart = 0;
 	nvs_handle_t nvs;
 	if (nvs_open("gea_ble", NVS_READWRITE, &nvs) != ESP_OK) return;
 	uint8_t last = 0;
 	uint32_t lastChannel = 0;
+	uint16_t lastChannelStart = 0;
 	const bool known = nvs_get_u8(nvs, "gatt_layout", &last) == ESP_OK;
 	nvs_get_u32(nvs, "gatt_channel", &lastChannel);  // absent: no channel then
+	nvs_get_u16(nvs, "gatt_chan_start", &lastChannelStart);
 	if (!known || last != layout || lastChannel != channel) {
 		// Bonded hosts that subscribed to Service Changed get the indication
 		// now, or when they next connect (NimBLE stores the flag per bond).
 		if (known) ble_svc_gatt_changed(0x0001, 0xFFFF);
+		// Another channel (another app's, or none): a bonded central's stored
+		// subscription to the old channel's notify characteristic would be
+		// restored by handle when it reconnects, onto whatever characteristic
+		// now has that handle -- likely the new channel's, so the new app's
+		// data would reach the old app's companion. The channel's service is
+		// last in the table: forget every stored subscription from where the
+		// old or the new one starts.
+		if (known && lastChannel != channel) {
+			uint16_t from = 0;
+			for (uint16_t start : {lastChannelStart, channelStart}) {
+				if (start != 0 && (from == 0 || start < from)) from = start;
+			}
+			if (from != 0) forgetStoredSubscriptionsFrom(from);
+		}
 		nvs_set_u8(nvs, "gatt_layout", layout);
 		nvs_set_u32(nvs, "gatt_channel", channel);
 		nvs_commit(nvs);
 	}
+	if (lastChannelStart != channelStart) {
+		nvs_set_u16(nvs, "gatt_chan_start", channelStart);
+		nvs_commit(nvs);
+	}
 	nvs_close(nvs);
+}
+
+// Deletes the bonded centrals' stored subscriptions (CCCDs) to every
+// characteristic whose value handle is `from` or above. Collected first, then
+// deleted: the store is not changed while it is iterated.
+void HidServer::forgetStoredSubscriptionsFrom(uint16_t from)
+{
+	struct Batch {
+		uint16_t from;
+		int count;
+		struct ble_store_key_cccd keys[8];
+	};
+	int forgotten = 0;
+	for (;;) {
+		Batch batch = {from, 0, {}};
+		ble_store_iterate(
+		    BLE_STORE_OBJ_TYPE_CCCD,
+		    [](int, union ble_store_value *value, void *cookie) -> int {
+			    auto *b = static_cast<Batch *>(cookie);
+			    if (value->cccd.chr_val_handle < b->from) return 0;
+			    ble_store_key_from_value_cccd(&b->keys[b->count++], &value->cccd);
+			    return b->count == static_cast<int>(sizeof(b->keys) / sizeof(b->keys[0])) ? 1 : 0;
+		    },
+		    &batch);
+		for (int i = 0; i < batch.count; i++) {
+			if (ble_store_delete_cccd(&batch.keys[i]) == 0) forgotten++;
+		}
+		if (batch.count < static_cast<int>(sizeof(batch.keys) / sizeof(batch.keys[0]))) break;
+	}
+	if (forgotten > 0) ESP_LOGI(kTag, "GATT channel changed: forgot %d stored subscription(s) from handle %u", forgotten, from);
 }
 
 // Host task. Advertising, and a scan or connect the app asked for meanwhile
