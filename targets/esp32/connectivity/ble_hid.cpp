@@ -107,16 +107,18 @@ public:
 	bool midiBound() const override;
 	void midiSend(const uint8_t *packet, int length) override;
 
-	// App data service: one custom GATT service named by the app, with a
+	// Peripheral data channel: one GATT service named by the app, with a
 	// notify characteristic out and a write characteristic in. Unlike MIDI it
-	// is registered only when the app enabled it before Bluetooth first started
-	// this boot (BLE OTA at boot, or an earlier app, starts it), and then LAST,
-	// so every handle in front of it is unchanged. It stays for the rest of
-	// the boot.
-	bool peripheralEnable(const char *service, const char *notify, const char *write) override;
-	bool peripheralBound() const override;
-	bool peripheralSend(const uint8_t *bytes, int length) override;
-	std::vector<uint8_t> peripheralRead() override;
+	// is registered only once an app opens it, and then LAST in the table, so
+	// every handle in front of it is unchanged. Opened before Bluetooth starts,
+	// it is registered at the start; opened after (BLE OTA at boot, or an
+	// earlier app), the table is rebuilt to add or replace it. Closing leaves
+	// it registered but inert until the next open.
+	bool peripheralChannelOpen(const char *service, const char *notify, const char *write) override;
+	void peripheralChannelClose() override;
+	bool peripheralChannelBound() const override;
+	bool peripheralChannelSend(const uint8_t *bytes, int length) override;
+	std::vector<uint8_t> peripheralChannelRead() override;
 
 	// Live registry of every link this device holds, across all roles.
 	int connectionCount() const override;
@@ -429,6 +431,15 @@ private:
 	struct ble_npl_callout hidRegistrationRetry_ = {};
 	static constexpr uint32_t kHidRegistrationRetryMs = 250;
 	bool hidRegistrationEventInited_ = false;
+	// The same rebuild also adds or replaces the peripheral data channel's
+	// service (peripheralPending_), and adds HID when the app's appearance
+	// asks for it (rebuildWantsHid()).
+	bool rebuildWantsHid() const { return appearance_ != 0 && !hidServicesRegistered_ && !extServicesRegistered_; }
+	// What the attribute pool was sized for: ble_gatts_count_cfg() only ever
+	// adds, and ble_gatts_reset() keeps the sum, so a rebuild counts its table
+	// again only when it holds a service no count has covered yet.
+	bool countedHid_ = false;
+	bool countedChannel_ = false;
 	void requestHidRegistration();
 	static void hidRegistrationTrampoline(struct ble_npl_event *ev);
 	static void hidRegistrationRetryTrampoline(struct ble_npl_event *ev);
@@ -462,26 +473,62 @@ private:
 
 	bool midiEnabled_ = false;
 
-	// App data service (peripheralEnable): UUIDs chosen by the app, the two
-	// value handles, the subscribed centrals, and the writes the peers made that
-	// the app has not drained yet (guarded by stateMux_; when full, the oldest
-	// whole writes make room, so a slow reader sees the newest data and never
-	// half a write). A write is at most kPeripheralInboundMax bytes.
+	// Peripheral data channel (peripheralChannelOpen). The service definition
+	// and its UUIDs (peripheralEnabled_: defined; the registered table points
+	// at them, so they change only between a reset and the re-add of a
+	// rebuild), the two value handles, the subscribed centrals, the peers that
+	// used the channel (dropped on close), and the writes the app has not
+	// drained yet (when full, the oldest whole writes make room, so a slow
+	// reader sees the newest data and never half a write). A write is at most
+	// kPeripheralInboundMax bytes. Open state, peers, subscribers, the inbound
+	// writes and the pending UUIDs are guarded by stateMux_.
 	static constexpr int kPeripheralInboundMax = 256;
 	static constexpr int kPeripheralWritesMax = 64;
 	static constexpr int kPeripheralSubscribersMax = 4;  // CONFIG_BT_NIMBLE_MAX_CONNECTIONS
 	bool peripheralEnabled_ = false;
+	// UUID triples are service, notify, write. Registered: in the live table,
+	// with these UUIDs (the host task writes both). Building: a rebuild is
+	// adding a table with these. Pending: a rebuild is to apply these.
+	bool peripheralRegistered_ = false;
+	ble_uuid128_t peripheralRegisteredUuids_[3] = {};
+	bool peripheralBuilding_ = false;
+	ble_uuid128_t peripheralBuildingUuids_[3] = {};
+	bool peripheralPending_ = false;
+	ble_uuid128_t peripheralPendingUuids_[3] = {};
+	bool peripheralOpen_ = false;
+	// Opens once a rebuild has registered peripheralWanted_: until then the
+	// table may still hold an earlier app's service.
+	bool peripheralOpenPending_ = false;
+	ble_uuid128_t peripheralWanted_[3] = {};
 	ble_uuid128_t peripheralServiceUuid_ = {};
 	ble_uuid128_t peripheralNotifyUuid_ = {};
 	ble_uuid128_t peripheralWriteUuid_ = {};
 	uint16_t peripheralNotifyHandle_ = 0;
 	uint16_t peripheralWriteHandle_ = 0;
 	uint16_t peripheralSubscribers_[kPeripheralSubscribersMax] = {kNoConn, kNoConn, kNoConn, kNoConn};
+	uint16_t peripheralPeers_[kPeripheralSubscribersMax] = {kNoConn, kNoConn, kNoConn, kNoConn};
+	// The peers of a closed channel, until their DISCONNECT: a terminate takes
+	// a connection interval or more, and meanwhile they may not write to, or
+	// subscribe to, a channel the next app opened.
+	uint16_t peripheralDrop_[kPeripheralSubscribersMax] = {kNoConn, kNoConn, kNoConn, kNoConn};
+	bool peripheralDroppedLocked(uint16_t conn) const;
+	void peripheralOpenedLocked();
 	uint8_t peripheralInbound_[kPeripheralInboundMax] = {};
 	int peripheralInboundLen_ = 0;
 	uint16_t peripheralWriteLengths_[kPeripheralWritesMax] = {};  // oldest first
 	int peripheralWriteCount_ = 0;
 	void peripheralSubscribe(uint16_t conn, bool on);
+	void peripheralNotePeerLocked(uint16_t conn);
+	void peripheralForgetLink(uint16_t conn);
+	void peripheralDefine(const ble_uuid128_t uuids[3]);
+	bool peripheralSetInTable(bool on);
+	// Host task, after an open or a close: drops the closed channel's peers
+	// and restarts advertising so the scan response follows the open state.
+	struct ble_npl_event peripheralEvent_ = {};
+	bool peripheralEventInited_ = false;
+	void postPeripheralEvent();
+	static void peripheralEventTrampoline(struct ble_npl_event *ev);
+	void runPeripheralEvent();
 	struct ble_gatt_chr_def peripheralCharacteristics_[3] = {};  // notify, write, terminator
 	struct ble_gatt_svc_def peripheralService_ = {};
 
@@ -644,7 +691,9 @@ private:
 	// the GATT table is extTable_: battery, config, OTA, then the extension's
 	// services -- no HID/IMU/MIDI, so a phone never mistakes the device for a
 	// keyboard. Apps that never activate an extension keep gattServices_.
-	const struct ble_gatt_svc_def *buildExtensionTable();
+	// With the peripheral data channel's service last when `channel` and it
+	// fits; `channelAdded` says whether it did.
+	const struct ble_gatt_svc_def *buildExtensionTable(bool channel = false, bool *channelAdded = nullptr);
 	PeripheralExtension *ext_ = nullptr;
 	bool extServicesRegistered_ = false;
 	struct ble_gatt_svc_def extTable_[12] = {};
@@ -1090,24 +1139,29 @@ bool parseUuid128(const char *text, ble_uuid128_t &out)
 	for (int i = 0; i < 16; i++) out.value[i] = bytes[15 - i];
 	return true;
 }
+
+bool uuidEqual(const ble_uuid128_t &a, const ble_uuid128_t &b)
+{
+	return std::memcmp(a.value, b.value, sizeof(a.value)) == 0;
+}
+
+// xxxxxxxx-0000-1000-8000-00805F9B34FB: a Bluetooth SIG-assigned 16/32-bit
+// UUID written out in full. Hosts treat it as that UUID (0x1812 is HID).
+bool uuidOnSigBase(const ble_uuid128_t &uuid)
+{
+	static const uint8_t kBase[12] = {0xFB, 0x34, 0x9B, 0x5F, 0x80, 0x00, 0x00, 0x80, 0x00, 0x10, 0x00, 0x00};
+	return std::memcmp(uuid.value, kBase, sizeof(kBase)) == 0;
+}
 }  // namespace
 
-bool HidServer::peripheralEnable(const char *service, const char *notify, const char *write)
+// Fills in the service definition for these UUIDs. Only while the table does
+// not hold it: before the host starts, or in a rebuild between its reset and
+// its re-add (the registered attributes point at these UUIDs).
+void HidServer::peripheralDefine(const ble_uuid128_t uuids[3])
 {
-	if (nimblePortInited_) {
-		// Bluetooth already started this boot (BLE OTA at boot, or an earlier
-		// app), and the GATT database is fixed from then on.
-		ESP_LOGE(kTag, "peripheral.enable() after Bluetooth started this boot: the GATT database is already fixed");
-		return false;
-	}
-	ble_uuid128_t serviceUuid, notifyUuid, writeUuid;
-	if (!parseUuid128(service, serviceUuid) || !parseUuid128(notify, notifyUuid) || !parseUuid128(write, writeUuid)) {
-		ESP_LOGE(kTag, "peripheral.enable(): expected three 128-bit UUIDs");
-		return false;
-	}
-	peripheralServiceUuid_ = serviceUuid;
-	peripheralNotifyUuid_ = notifyUuid;
-	peripheralWriteUuid_ = writeUuid;
+	peripheralServiceUuid_ = uuids[0];
+	peripheralNotifyUuid_ = uuids[1];
+	peripheralWriteUuid_ = uuids[2];
 
 	// Read on the notify characteristic returns nothing; it is there so a
 	// client that reads before subscribing does not get an error.
@@ -1137,23 +1191,208 @@ bool HidServer::peripheralEnable(const char *service, const char *notify, const 
 		.characteristics = peripheralCharacteristics_,
 	};
 	peripheralEnabled_ = true;
+}
+
+// Puts the channel's service last in gattServices_, or takes it out. The
+// fixed services leave room for it (six fixed, the channel, the terminator).
+bool HidServer::peripheralSetInTable(bool on)
+{
+	constexpr int kCap = sizeof(gattServices_) / sizeof(gattServices_[0]);
+	int n = 0;
+	while (n < kCap - 1 && gattServices_[n].type != 0 && gattServices_[n].uuid != &peripheralServiceUuid_.u) n++;
+	if (n >= kCap - 1) return false;
+	if (on && peripheralEnabled_) {
+		gattServices_[n] = peripheralService_;
+		gattServices_[n + 1] = {};
+		return true;
+	}
+	gattServices_[n] = {};
+	return false;
+}
+
+bool HidServer::peripheralChannelOpen(const char *service, const char *notify, const char *write)
+{
+	ble_uuid128_t uuids[3];
+	if (!parseUuid128(service, uuids[0]) || !parseUuid128(notify, uuids[1]) || !parseUuid128(write, uuids[2])) {
+		ESP_LOGE(kTag, "peripheral.channel.open(): expected three 128-bit UUIDs");
+		return false;
+	}
+	// The two characteristics are told apart by UUID. The service may not pose
+	// as a standard one (a HID service makes Apple hosts pair and claim the
+	// board) or as one of the board's own, which a client finds by UUID.
+	if (uuidEqual(uuids[1], uuids[2])) {
+		ESP_LOGE(kTag, "peripheral.channel.open(): the notify and write UUIDs must differ");
+		return false;
+	}
+	if (uuidOnSigBase(uuids[0]) || uuidEqual(uuids[0], kImuServiceUuid) || uuidEqual(uuids[0], kMidiServiceUuid) ||
+	    uuidEqual(uuids[0], kConfigServiceUuid) || uuidEqual(uuids[0], kOtaServiceUuid)) {
+		ESP_LOGE(kTag, "peripheral.channel.open(): the service UUID is a standard or a built-in service's");
+		return false;
+	}
+	const auto same = [&](const ble_uuid128_t *other) {
+		return uuidEqual(uuids[0], other[0]) && uuidEqual(uuids[1], other[1]) && uuidEqual(uuids[2], other[2]);
+	};
+
+	if (!nimblePortInited_) {
+		// Bluetooth has not started this boot: init() registers the service.
+		portENTER_CRITICAL(&stateMux_);
+		const bool other = peripheralOpen_ && !same(peripheralWanted_);
+		portEXIT_CRITICAL(&stateMux_);
+		if (other) {
+			ESP_LOGE(kTag, "peripheral.channel.open(): another channel is open; close() it first");
+			return false;
+		}
+		peripheralDefine(uuids);
+		portENTER_CRITICAL(&stateMux_);
+		for (int i = 0; i < 3; i++) peripheralWanted_[i] = uuids[i];
+		peripheralOpen_ = true;
+		portEXIT_CRITICAL(&stateMux_);
+		return true;
+	}
+
+	// Bluetooth already runs (BLE OTA at boot, or an earlier app). The table
+	// the host task will hold once its work is done: the one a rebuild is to
+	// apply, else the one it is adding, else the live one.
+	bool other = false, opened = false, rebuild = false;
+	portENTER_CRITICAL(&stateMux_);
+	if (peripheralOpen_ || peripheralOpenPending_) {
+		other = !same(peripheralWanted_);
+	} else {
+		const ble_uuid128_t *coming = peripheralPending_  ? peripheralPendingUuids_
+		                            : peripheralBuilding_ ? peripheralBuildingUuids_
+		                            : peripheralRegistered_ ? peripheralRegisteredUuids_
+		                                                    : nullptr;
+		for (int i = 0; i < 3; i++) peripheralWanted_[i] = uuids[i];
+		if (coming && same(coming) && !peripheralPending_ && !peripheralBuilding_) {
+			// The table already holds this service (an earlier app opened it).
+			peripheralOpen_ = true;
+			peripheralOpenedLocked();
+			opened = true;
+		} else {
+			if (!coming || !same(coming)) {
+				for (int i = 0; i < 3; i++) peripheralPendingUuids_[i] = uuids[i];
+				peripheralPending_ = true;
+				rebuild = true;
+			}
+			peripheralOpenPending_ = true;
+		}
+	}
+	portEXIT_CRITICAL(&stateMux_);
+	if (other) {
+		ESP_LOGE(kTag, "peripheral.channel.open(): another channel is open; close() it first");
+		return false;
+	}
+	if (opened) postPeripheralEvent();  // advertise it
+	if (rebuild) {
+		// Adding or replacing the service drops every link. The channel opens
+		// when the new table has started.
+		ESP_LOGI(kTag, "peripheral.channel.open(): rebuilding the GATT table to add the channel's service");
+		requestHidRegistration();
+	}
 	return true;
 }
 
-bool HidServer::peripheralBound() const
+// App task. The service stays in the table (taking it out would drop every
+// link) but goes inert: writes are refused, nothing is sent or advertised,
+// and the unread writes are gone. The peers that used it are disconnected,
+// so the next app to open the channel starts with none of this app's.
+void HidServer::peripheralChannelClose()
 {
+	bool drop = false;
+	portENTER_CRITICAL(&stateMux_);
+	const bool wasOpen = peripheralOpen_ || peripheralOpenPending_;
+	peripheralOpen_ = false;
+	peripheralOpenPending_ = false;
+	peripheralPending_ = false;  // not taken yet: nobody wants that service now
+	peripheralInboundLen_ = 0;
+	peripheralWriteCount_ = 0;
+	for (int i = 0; i < kPeripheralSubscribersMax; i++) {
+		const uint16_t peer = peripheralPeers_[i];
+		if (peer == kNoConn) continue;
+		peripheralPeers_[i] = kNoConn;
+		// Added to the peers still leaving, never over one: a close soon after
+		// the last one would otherwise let that one back in.
+		if (!peripheralDroppedLocked(peer)) {
+			for (uint16_t &slot : peripheralDrop_) {
+				if (slot == kNoConn) {
+					slot = peer;
+					break;
+				}
+			}
+		}
+		// Only the peers' subscriptions go. A central that subscribed while
+		// the channel was closed, and has seen nothing of it, stays subscribed:
+		// its CCCD is still set, so it gets the next open's notifications.
+		for (uint16_t &subscriber : peripheralSubscribers_) {
+			if (subscriber == peer) subscriber = kNoConn;
+		}
+		drop = true;
+	}
+	portEXIT_CRITICAL(&stateMux_);
+	if (wasOpen || drop) postPeripheralEvent();
+}
+
+bool HidServer::peripheralChannelBound() const
+{
+	// A peer that found no slot would not be dropped when the channel closes.
 	static_assert(kPeripheralSubscribersMax >= kMaxLinks, "a subscriber slot per link");
+	static_assert(kPeripheralSubscribersMax >= CONFIG_BT_NIMBLE_MAX_CONNECTIONS, "a peer slot per connection");
 	portENTER_CRITICAL(&stateMux_);
 	bool any = false;
-	for (uint16_t conn : peripheralSubscribers_) any = any || conn != kNoConn;
+	if (peripheralOpen_) {
+		for (uint16_t conn : peripheralSubscribers_) any = any || conn != kNoConn;
+	}
 	portEXIT_CRITICAL(&stateMux_);
 	return any;
+}
+
+// Under stateMux_: a link that subscribed or wrote while the channel was open,
+// to drop when it closes.
+void HidServer::peripheralNotePeerLocked(uint16_t conn)
+{
+	int free = -1;
+	for (int i = 0; i < kPeripheralSubscribersMax; i++) {
+		if (peripheralPeers_[i] == conn) return;
+		if (peripheralPeers_[i] == kNoConn && free < 0) free = i;
+	}
+	if (free >= 0) peripheralPeers_[free] = conn;
+}
+
+// Under stateMux_.
+bool HidServer::peripheralDroppedLocked(uint16_t conn) const
+{
+	for (uint16_t dropped : peripheralDrop_) {
+		if (dropped == conn) return true;
+	}
+	return false;
+}
+
+// Under stateMux_, as the channel opens: centrals that subscribed while it
+// was closed get its notifications from now on, so they are its peers too.
+void HidServer::peripheralOpenedLocked()
+{
+	for (uint16_t conn : peripheralSubscribers_) {
+		if (conn != kNoConn) peripheralNotePeerLocked(conn);
+	}
+}
+
+// Host task: a link went away.
+void HidServer::peripheralForgetLink(uint16_t conn)
+{
+	peripheralSubscribe(conn, false);
+	portENTER_CRITICAL(&stateMux_);
+	for (int i = 0; i < kPeripheralSubscribersMax; i++) {
+		if (peripheralPeers_[i] == conn) peripheralPeers_[i] = kNoConn;
+		if (peripheralDrop_[i] == conn) peripheralDrop_[i] = kNoConn;
+	}
+	portEXIT_CRITICAL(&stateMux_);
 }
 
 // Host task: a central (un)subscribed to the notify characteristic, or left.
 void HidServer::peripheralSubscribe(uint16_t conn, bool on)
 {
 	portENTER_CRITICAL(&stateMux_);
+	if (on && peripheralDroppedLocked(conn)) on = false;  // a closed channel's peer, leaving
 	int free = -1;
 	bool found = false;
 	for (int i = 0; i < kPeripheralSubscribersMax; i++) {
@@ -1165,21 +1404,24 @@ void HidServer::peripheralSubscribe(uint16_t conn, bool on)
 		}
 	}
 	if (on && !found && free >= 0) peripheralSubscribers_[free] = conn;
+	if (on && peripheralOpen_) peripheralNotePeerLocked(conn);
 	portEXIT_CRITICAL(&stateMux_);
 }
 
 // One notification to every subscribed central. Sends nothing and returns
-// false when nobody is subscribed or the bytes do not fit one notification
-// (ATT_MTU - 3) on every subscriber's link, rather than letting NimBLE cut
-// them short.
-bool HidServer::peripheralSend(const uint8_t *bytes, int length)
+// false when the channel is closed, nobody is subscribed, or the bytes do not
+// fit one notification (ATT_MTU - 3) on every subscriber's link, rather than
+// letting NimBLE cut them short.
+bool HidServer::peripheralChannelSend(const uint8_t *bytes, int length)
 {
 	if (!bytes || length <= 0 || peripheralNotifyHandle_ == 0) return false;
 	uint16_t conns[kPeripheralSubscribersMax];
 	int n = 0;
 	portENTER_CRITICAL(&stateMux_);
-	for (uint16_t conn : peripheralSubscribers_) {
-		if (conn != kNoConn) conns[n++] = conn;
+	if (peripheralOpen_) {
+		for (uint16_t conn : peripheralSubscribers_) {
+			if (conn != kNoConn) conns[n++] = conn;
+		}
 	}
 	portEXIT_CRITICAL(&stateMux_);
 	if (n == 0) return false;
@@ -1196,7 +1438,7 @@ bool HidServer::peripheralSend(const uint8_t *bytes, int length)
 	return sent;
 }
 
-std::vector<uint8_t> HidServer::peripheralRead()
+std::vector<uint8_t> HidServer::peripheralChannelRead()
 {
 	uint8_t bytes[kPeripheralInboundMax];
 	portENTER_CRITICAL(&stateMux_);
@@ -1211,7 +1453,6 @@ std::vector<uint8_t> HidServer::peripheralRead()
 int HidServer::handlePeripheralAccess(uint16_t conn_handle, uint16_t attr_handle,
                                       struct ble_gatt_access_ctxt *ctxt, void *arg)
 {
-	(void)conn_handle;
 	(void)arg;
 
 	if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
@@ -1222,24 +1463,78 @@ int HidServer::handlePeripheralAccess(uint16_t conn_handle, uint16_t attr_handle
 		uint16_t length = 0;
 		if (OS_MBUF_PKTLEN(ctxt->om) > sizeof(data)) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
 		if (ble_hs_mbuf_to_flat(ctxt->om, data, sizeof(data), &length) != 0) return BLE_ATT_ERR_UNLIKELY;
-		if (length == 0) return 0;
 		portENTER_CRITICAL(&stateMux_);
-		// Make room by dropping the oldest whole writes, never part of one.
-		while (peripheralWriteCount_ > 0 &&
-		       (peripheralInboundLen_ + length > kPeripheralInboundMax || peripheralWriteCount_ == kPeripheralWritesMax)) {
-			const int drop = peripheralWriteLengths_[0];
-			std::memmove(peripheralInbound_, peripheralInbound_ + drop, peripheralInboundLen_ - drop);
-			peripheralInboundLen_ -= drop;
-			std::memmove(peripheralWriteLengths_, peripheralWriteLengths_ + 1, (peripheralWriteCount_ - 1) * sizeof(peripheralWriteLengths_[0]));
-			peripheralWriteCount_--;
+		if (!peripheralOpen_ || peripheralDroppedLocked(conn_handle)) {
+			// Closed, or a closed channel's peer: nothing is kept for the next app.
+			portEXIT_CRITICAL(&stateMux_);
+			return BLE_ATT_ERR_WRITE_NOT_PERMITTED;
 		}
-		std::memcpy(peripheralInbound_ + peripheralInboundLen_, data, length);
-		peripheralInboundLen_ += length;
-		peripheralWriteLengths_[peripheralWriteCount_++] = length;
+		peripheralNotePeerLocked(conn_handle);
+		if (length > 0) {
+			// Make room by dropping the oldest whole writes, never part of one:
+			// count them first, then move what stays once (interrupts are off).
+			int dropWrites = 0, dropBytes = 0;
+			while (dropWrites < peripheralWriteCount_ &&
+			       (peripheralInboundLen_ - dropBytes + length > kPeripheralInboundMax ||
+			        peripheralWriteCount_ - dropWrites == kPeripheralWritesMax)) {
+				dropBytes += peripheralWriteLengths_[dropWrites++];
+			}
+			if (dropWrites > 0) {
+				peripheralInboundLen_ -= dropBytes;
+				peripheralWriteCount_ -= dropWrites;
+				std::memmove(peripheralInbound_, peripheralInbound_ + dropBytes, peripheralInboundLen_);
+				std::memmove(peripheralWriteLengths_, peripheralWriteLengths_ + dropWrites,
+				             peripheralWriteCount_ * sizeof(peripheralWriteLengths_[0]));
+			}
+			std::memcpy(peripheralInbound_ + peripheralInboundLen_, data, length);
+			peripheralInboundLen_ += length;
+			peripheralWriteLengths_[peripheralWriteCount_++] = length;
+		}
 		portEXIT_CRITICAL(&stateMux_);
 		return 0;
 	}
 	return BLE_ATT_ERR_UNLIKELY;
+}
+
+// App task: hands an open or a close to the host task. Before the host runs
+// there is nothing to drop or re-advertise.
+void HidServer::postPeripheralEvent()
+{
+	if (!hostInited_) return;
+	if (!peripheralEventInited_) {
+		ble_npl_event_init(&peripheralEvent_, peripheralEventTrampoline, this);
+		peripheralEventInited_ = true;
+	}
+	ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &peripheralEvent_);
+}
+
+void HidServer::peripheralEventTrampoline(struct ble_npl_event *ev)
+{
+	auto *self = static_cast<HidServer *>(ble_npl_event_get_arg(ev));
+	if (self) self->runPeripheralEvent();
+}
+
+void HidServer::runPeripheralEvent()
+{
+	uint16_t drop[kPeripheralSubscribersMax];
+	int n = 0;
+	portENTER_CRITICAL(&stateMux_);
+	// They stay in peripheralDrop_ until their DISCONNECT (peripheralForgetLink).
+	for (uint16_t conn : peripheralDrop_) {
+		if (conn != kNoConn) drop[n++] = conn;
+	}
+	portEXIT_CRITICAL(&stateMux_);
+	if (n > 0) ESP_LOGI(kTag, "peripheral channel closed: dropping %d peer link(s)", n);
+	for (int i = 0; i < n; i++) {
+		// Gone already, with no DISCONNECT to come: forget it now, or the
+		// next link that reuses its handle would stay barred.
+		if (ble_gap_terminate(drop[i], BLE_ERR_REM_USER_CONN_TERM) == BLE_HS_ENOTCONN) peripheralForgetLink(drop[i]);
+	}
+	// The scan response names the channel's service only while it is open.
+	if (hostSynced_ && !extensionActive() && ble_gap_adv_active()) {
+		ble_gap_adv_stop();
+		startAdvertising();
+	}
 }
 
 // ---- config service --------------------------------------------------------
@@ -1880,7 +2175,7 @@ int HidServer::handleGapEvent(struct ble_gap_event *event)
 		} else if (attr == midiAttrHandle_) {
 			bind(midiSrvConn_);
 			if (on) linkSetKind(conn, kLinkMidiServed);  // a DAW, not a HID host
-		} else if (peripheralEnabled_ && attr == peripheralNotifyHandle_) {
+		} else if (peripheralRegistered_ && attr == peripheralNotifyHandle_) {
 			peripheralSubscribe(conn, on);  // a companion (un)subscribed to the app's data
 		} else if (attr == configCtrlAttrHandle_) {
 			bind(configCtrlConn_);  // portal subscribed to CTRL status notifications
@@ -2040,13 +2335,19 @@ void HidServer::startAdvertising()
 	// BLE-MIDI service UUID rides in the scan response — active scanners
 	// (macOS/iOS MIDI browsers) see it and list this device as a MIDI port.
 	// A scan response holds one 128-bit UUID next to nothing else, so an app
-	// that enables both is found by its own data service.
-	if (peripheralEnabled_ || midiEnabled_) {
-		ble_uuid128_t midi_uuid[1] = {peripheralEnabled_ ? peripheralServiceUuid_ : kMidiServiceUuid};
+	// that enables both is found by its own data channel. A closed channel is
+	// not advertised, and an empty response replaces one that named it.
+	portENTER_CRITICAL(&stateMux_);
+	const bool channelOpen = peripheralOpen_ && peripheralRegistered_;
+	portEXIT_CRITICAL(&stateMux_);
+	{
+		ble_uuid128_t midi_uuid[1] = {channelOpen ? peripheralServiceUuid_ : kMidiServiceUuid};
 		struct ble_hs_adv_fields rsp = {0};
-		rsp.uuids128 = midi_uuid;
-		rsp.num_uuids128 = 1;
-		rsp.uuids128_is_complete = 1;
+		if (channelOpen || midiEnabled_) {
+			rsp.uuids128 = midi_uuid;
+			rsp.num_uuids128 = 1;
+			rsp.uuids128_is_complete = 1;
+		}
 		rc = ble_gap_adv_rsp_set_fields(&rsp);
 		if (rc != 0) {
 			ESP_LOGE(kTag, "adv_rsp_set_fields failed: %d", rc);
@@ -2071,7 +2372,10 @@ void HidServer::startAdvertising()
 	}
 }
 
-// ---- adding HID to a table registered without it --------------------------
+// ---- rebuilding the registered table --------------------------------------
+// Adds HID to a table registered without it (a HID app after a non-HID one),
+// and adds or replaces the peripheral data channel's service (an app opening
+// it after Bluetooth started).
 
 // Called from the app task: the GATT and GAP calls run on the host task.
 void HidServer::requestHidRegistration()
@@ -2131,10 +2435,15 @@ void HidServer::beginHidRegistration()
 		ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &hidRegistrationEvent_);
 		return;
 	}
-	if (hidServicesRegistered_ || extServicesRegistered_) {
-		hidRegistrationRequested_ = false;
-		resumeAfterHidRegistration();
-		return;
+	if (!hidRegistrationPending_) {
+		portENTER_CRITICAL(&stateMux_);
+		const bool channel = peripheralPending_;
+		portEXIT_CRITICAL(&stateMux_);
+		if (!rebuildWantsHid() && !channel) {
+			hidRegistrationRequested_ = false;
+			resumeAfterHidRegistration();
+			return;
+		}
 	}
 	hidRegistrationPending_ = true;
 	hidRegistrationRequested_ = false;
@@ -2152,7 +2461,7 @@ void HidServer::beginHidRegistration()
 	portENTER_CRITICAL(&stateMux_);
 	for (int i = 0; i < linkCount_ && n < kMaxLinks; i++) handles[n++] = links_[i].handle;
 	portEXIT_CRITICAL(&stateMux_);
-	if (n > 0) ESP_LOGI(kTag, "dropping %d link(s) to add the HID services", n);
+	if (n > 0) ESP_LOGI(kTag, "dropping %d link(s) to rebuild the GATT table", n);
 	for (int i = 0; i < n; i++) ble_gap_terminate(handles[i], BLE_ERR_REM_USER_CONN_TERM);
 	finishHidRegistration();
 }
@@ -2175,30 +2484,120 @@ void HidServer::finishHidRegistration()
 	ble_npl_callout_stop(&hidRegistrationRetry_);
 	if (rc != 0) {
 		hidRegistrationPending_ = false;
-		ESP_LOGE(kTag, "ble_gatts_reset failed: %d; HID not added", rc);
+		ESP_LOGE(kTag, "ble_gatts_reset failed: %d; the table is unchanged", rc);
+		portENTER_CRITICAL(&stateMux_);
+		// The old table stands, so a channel waiting for its own service
+		// stays closed.
+		const bool dropped = peripheralPending_;
+		peripheralPending_ = false;
+		if (peripheralOpenPending_) {
+			peripheralOpen_ = peripheralRegistered_ && uuidEqual(peripheralRegisteredUuids_[0], peripheralWanted_[0]) &&
+			                  uuidEqual(peripheralRegisteredUuids_[1], peripheralWanted_[1]) &&
+			                  uuidEqual(peripheralRegisteredUuids_[2], peripheralWanted_[2]);
+			if (peripheralOpen_) peripheralOpenedLocked();
+			peripheralOpenPending_ = false;
+		}
+		portEXIT_CRITICAL(&stateMux_);
+		if (dropped) ESP_LOGE(kTag, "the peripheral data channel stays closed: its service could not be added");
 		resumeAfterHidRegistration();
 		return;
 	}
 	// The reset dropped the whole table, GAP and GATT services included, and
-	// ble_gatts_start() forgets the definitions, so add everything again. The
-	// counts only grow, so the attribute pool keeps room for the old table too.
+	// ble_gatts_start() forgets the definitions, so add everything again.
+	// ble_svc_gap_init() and ble_svc_gatt_init() count their services each
+	// time, so every rebuild grows the attribute pool a little (some 15
+	// attributes); our table is counted only when it holds a service no
+	// earlier count covered.
+	// A channel's new UUIDs are applied now, between the reset and the re-add:
+	// the registered attributes pointed at the old ones.
+	ble_uuid128_t pendingUuids[3];
+	portENTER_CRITICAL(&stateMux_);
+	const bool newChannel = peripheralPending_;
+	if (newChannel) {
+		for (int i = 0; i < 3; i++) pendingUuids[i] = peripheralPendingUuids_[i];
+		peripheralPending_ = false;
+	}
+	peripheralRegistered_ = false;
+	peripheralBuilding_ = newChannel || peripheralEnabled_;
+	for (int i = 0; i < 3; i++) {
+		peripheralBuildingUuids_[i] = newChannel ? pendingUuids[i]
+		                            : (i == 0 ? peripheralServiceUuid_ : i == 1 ? peripheralNotifyUuid_ : peripheralWriteUuid_);
+	}
+	portEXIT_CRITICAL(&stateMux_);
+	if (newChannel) peripheralDefine(pendingUuids);
 	ble_svc_gap_init();
 	ble_svc_gatt_init();
-	rc = ble_gatts_count_cfg(gattServices_);
-	if (rc == 0) rc = ble_gatts_add_svcs(gattServices_);
-	if (rc != 0) {
+	// Each attempt adds less than the one before: the table asked for, then
+	// without the HID it was to add, then without the channel's service.
+	const bool hidBefore = hidServicesRegistered_;
+	bool withHid = hidBefore || rebuildWantsHid();
+	bool withChannel = peripheralEnabled_;
+	bool channelAdded = false;
+	const auto addTable = [&]() {
+		channelAdded = peripheralSetInTable(withChannel);
+		const struct ble_gatt_svc_def *services = withHid ? gattServices_ : gattServices_ + 2;
+		if (extServicesRegistered_) services = buildExtensionTable(withChannel, &channelAdded);
+		if (withChannel && !channelAdded) return BLE_HS_ENOMEM;
+		int added = 0;
+		const bool hid = withHid && !extServicesRegistered_;
+		if ((hid && !countedHid_) || (channelAdded && !countedChannel_)) {
+			added = ble_gatts_count_cfg(services);
+			if (added == 0) {
+				countedHid_ = countedHid_ || hid;
+				countedChannel_ = countedChannel_ || channelAdded;
+			}
+		}
+		if (added == 0) added = ble_gatts_add_svcs(services);
+		return added;
+	};
+	rc = addTable();
+	if (rc != 0 && withHid != hidBefore) {
 		ESP_LOGE(kTag, "adding the HID services failed: %d; keeping the table without them", rc);
-		if (ble_gatts_add_svcs(gattServices_ + 2) != 0) ESP_LOGE(kTag, "restoring the table failed");
+		withHid = hidBefore;
+		rc = addTable();
 	}
+	if (rc != 0 && withChannel) {
+		ESP_LOGE(kTag, "adding the peripheral data channel's service failed: %d; leaving it out", rc);
+		withChannel = false;
+		rc = addTable();
+	}
+	if (rc != 0) ESP_LOGE(kTag, "restoring the table failed: %d", rc);
 	const int startRc = ble_gatts_start();
 	if (startRc != 0) {
 		ESP_LOGE(kTag, "ble_gatts_start failed: %d", startRc);
-	} else {
-		if (rc == 0) {
-			hidServicesRegistered_ = true;
-			ESP_LOGI(kTag, "HID and battery services added");
-		}
-		noteGattLayout();
+	} else if (rc == 0 && withHid && !hidBefore) {
+		hidServicesRegistered_ = true;
+		ESP_LOGI(kTag, "HID and battery services added");
+	}
+	const bool registered = startRc == 0 && rc == 0 && withChannel && channelAdded;
+	if (!registered) {
+		// Not in the table: these handles now name other attributes, or none.
+		peripheralNotifyHandle_ = 0;
+		peripheralWriteHandle_ = 0;
+	}
+	bool opened = false, stillPending = false;
+	portENTER_CRITICAL(&stateMux_);
+	peripheralBuilding_ = false;
+	peripheralRegistered_ = registered;
+	peripheralRegisteredUuids_[0] = peripheralServiceUuid_;
+	peripheralRegisteredUuids_[1] = peripheralNotifyUuid_;
+	peripheralRegisteredUuids_[2] = peripheralWriteUuid_;
+	// An open waiting for this table opens now, if the table holds the service
+	// it asked for. One that asked for another since waits for its rebuild.
+	if (peripheralOpenPending_ && !peripheralPending_) {
+		peripheralOpen_ = registered && uuidEqual(peripheralRegisteredUuids_[0], peripheralWanted_[0]) &&
+		                  uuidEqual(peripheralRegisteredUuids_[1], peripheralWanted_[1]) &&
+		                  uuidEqual(peripheralRegisteredUuids_[2], peripheralWanted_[2]);
+		if (peripheralOpen_) peripheralOpenedLocked();
+		opened = peripheralOpen_;
+		peripheralOpenPending_ = false;
+	}
+	stillPending = peripheralOpenPending_;
+	portEXIT_CRITICAL(&stateMux_);
+	if (startRc == 0) noteGattLayout();
+	if (newChannel && !stillPending) {
+		if (opened) ESP_LOGI(kTag, "peripheral data channel's service added");
+		else ESP_LOGE(kTag, "the peripheral data channel stays closed: its service could not be added");
 	}
 	// Only now: advertising started while the table is being rebuilt makes the
 	// GAP/GATT re-add assert, or leaves the board with no table at all.
@@ -2210,15 +2609,28 @@ void HidServer::noteGattLayout()
 {
 	// 1: with the HID and battery services, 2: without them, 3: an extension's.
 	const uint8_t layout = extServicesRegistered_ ? 3 : (hidServicesRegistered_ ? 1 : 2);
+	// The peripheral data channel's service, last in the table: 0 without it,
+	// else a hash of its three UUIDs (an app's other channel is other GATT).
+	uint32_t channel = 0;
+	if (peripheralRegistered_) {
+		channel = 2166136261u;  // FNV-1a
+		for (const ble_uuid128_t *uuid : {&peripheralServiceUuid_, &peripheralNotifyUuid_, &peripheralWriteUuid_}) {
+			for (uint8_t byte : uuid->value) channel = (channel ^ byte) * 16777619u;
+		}
+		channel |= 1;
+	}
 	nvs_handle_t nvs;
 	if (nvs_open("gea_ble", NVS_READWRITE, &nvs) != ESP_OK) return;
 	uint8_t last = 0;
+	uint32_t lastChannel = 0;
 	const bool known = nvs_get_u8(nvs, "gatt_layout", &last) == ESP_OK;
-	if (!known || last != layout) {
+	nvs_get_u32(nvs, "gatt_channel", &lastChannel);  // absent: no channel then
+	if (!known || last != layout || lastChannel != channel) {
 		// Bonded hosts that subscribed to Service Changed get the indication
 		// now, or when they next connect (NimBLE stores the flag per bond).
 		if (known) ble_svc_gatt_changed(0x0001, 0xFFFF);
 		nvs_set_u8(nvs, "gatt_layout", layout);
+		nvs_set_u32(nvs, "gatt_channel", channel);
 		nvs_commit(nvs);
 	}
 	nvs_close(nvs);
@@ -2252,7 +2664,7 @@ void HidServer::forgetLinkState(uint16_t h)
 	if (batteryConn_ == h) batteryConn_ = kNoConn;
 	if (imuConn_ == h) imuConn_ = kNoConn;
 	if (midiSrvConn_ == h) midiSrvConn_ = kNoConn;
-	peripheralSubscribe(h, false);
+	peripheralForgetLink(h);
 	if (configCtrlConn_ == h) configCtrlConn_ = kNoConn;
 	if (otaCtrlConn_ == h) otaCtrlConn_ = kNoConn;
 	configClearConn(h);  // drop this conn's AUTH unlock
@@ -3266,29 +3678,18 @@ void HidServer::init(const char *device_name, uint16_t appearance, const char *m
 		// A HID app's table is unchanged. A host that bonded with the board while
 		// it served HID and then meets a non-HID app sees the later handles move,
 		// and may have to forget the board once (it would offer to pair anyway).
-		// The app data service goes last in whichever table is used, so it
-		// moves no other handle.
-		if (peripheralEnabled_) {
-			constexpr int kCap = sizeof(gattServices_) / sizeof(gattServices_[0]);
-			int n = 0;
-			bool added = false;  // by an earlier attempt of this init
-			while (n < kCap - 1 && gattServices_[n].type != 0) {
-				added = added || gattServices_[n].uuid == &peripheralServiceUuid_.u;
-				n++;
-			}
-			if (!added && n < kCap - 1) {
-				gattServices_[n] = peripheralService_;
-				gattServices_[n + 1] = {};
-			}
-		}
+		// The peripheral data channel's service goes last in whichever table is
+		// used, so it moves no other handle.
+		bool channel = peripheralSetInTable(peripheralEnabled_);
 		const struct ble_gatt_svc_def *services = gattServices_;
 		hidServicesRegistered_ = appearance_ != 0;
 		if (!hidServicesRegistered_) services = gattServices_ + 2;
 		if (extensionActive()) {
-			services = buildExtensionTable();
+			services = buildExtensionTable(peripheralEnabled_, &channel);
 			extServicesRegistered_ = true;
 			hidServicesRegistered_ = false;
 		}
+		if (peripheralEnabled_ && !channel) ESP_LOGE(kTag, "no room for the peripheral data channel's service");
 		int rc = ble_gatts_count_cfg(services);
 		if (rc != 0) {
 			ESP_LOGE(kTag, "ble_gatts_count_cfg failed: %d", rc);
@@ -3302,6 +3703,15 @@ void HidServer::init(const char *device_name, uint16_t appearance, const char *m
 
 		ble_svc_gap_device_name_set(deviceName_);
 		ble_svc_gap_device_appearance_set(appearance_);
+		countedHid_ = hidServicesRegistered_;
+		countedChannel_ = channel;
+		portENTER_CRITICAL(&stateMux_);
+		peripheralRegistered_ = channel;
+		peripheralRegisteredUuids_[0] = peripheralServiceUuid_;
+		peripheralRegisteredUuids_[1] = peripheralNotifyUuid_;
+		peripheralRegisteredUuids_[2] = peripheralWriteUuid_;
+		peripheralOpen_ = peripheralOpen_ && channel;
+		portEXIT_CRITICAL(&stateMux_);
 		nimblePortInited_ = true;
 	}  // !nimblePortInited_
 
@@ -3452,7 +3862,7 @@ void HidServer::setBatteryLevel(uint8_t level)
 	}
 }
 
-const struct ble_gatt_svc_def *HidServer::buildExtensionTable()
+const struct ble_gatt_svc_def *HidServer::buildExtensionTable(bool channel, bool *channelAdded)
 {
 	int n = 0;
 	constexpr int kCap = sizeof(extTable_) / sizeof(extTable_[0]);
@@ -3461,10 +3871,12 @@ const struct ble_gatt_svc_def *HidServer::buildExtensionTable()
 #ifdef GEA_EMBEDDED_BLE_OTA
 	extTable_[n++] = gattServices_[5];  // OTA
 #endif
-	if (const struct ble_gatt_svc_def *extra = ext_->gattServices()) {
+	if (const struct ble_gatt_svc_def *extra = ext_ ? ext_->gattServices() : nullptr) {
 		for (int i = 0; extra[i].type != 0 && n < kCap - 1; i++) extTable_[n++] = extra[i];
 	}
-	if (peripheralEnabled_ && n < kCap - 1) extTable_[n++] = peripheralService_;
+	const bool add = channel && peripheralEnabled_ && n < kCap - 1;
+	if (add) extTable_[n++] = peripheralService_;
+	if (channelAdded) *channelAdded = add;
 	extTable_[n] = {};
 	return extTable_;
 }

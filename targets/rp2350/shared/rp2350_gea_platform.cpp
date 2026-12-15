@@ -2529,10 +2529,11 @@ void HidBackend::startAdvertising() {}
 void HidBackend::stopAdvertising() {}
 bool HidBackend::connected() { return false; }
 bool HidBackend::bound() { return false; }
-bool HidBackend::peripheralEnable(const std::string &, const std::string &, const std::string &) { return false; }
-bool HidBackend::peripheralBound() { return false; }
-bool HidBackend::peripheralSend(const std::vector<std::uint8_t> &) { return false; }
-std::vector<std::uint8_t> HidBackend::peripheralRead() { return {}; }
+bool HidBackend::peripheralChannelOpen(const std::string &, const std::string &, const std::string &) { return false; }
+void HidBackend::peripheralChannelClose() {}
+bool HidBackend::peripheralChannelBound() { return false; }
+bool HidBackend::peripheralChannelSend(const std::vector<std::uint8_t> &) { return false; }
+std::vector<std::uint8_t> HidBackend::peripheralChannelRead() { return {}; }
 double HidBackend::batteryLevel() { return 0.0; }
 std::string HidBackend::mac() { return {}; }
 std::string HidBackend::deviceName() { return {}; }
