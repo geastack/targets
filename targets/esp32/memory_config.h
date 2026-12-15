@@ -52,7 +52,13 @@
 #endif
 
 #ifndef GEA_EMBEDDED_DISPLAY_FLUSH_QUEUE_DEPTH
+// Cached S3 transitions have three concurrent users: the panel DMA,
+// foreground raster and next-strip blend. Keep the same total byte budget.
+#if CONFIG_IDF_TARGET_ESP32S3 && GEA_EMBEDDED_DISPLAY_LAYER_CACHE && GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT
+#define GEA_EMBEDDED_DISPLAY_FLUSH_QUEUE_DEPTH 3
+#else
 #define GEA_EMBEDDED_DISPLAY_FLUSH_QUEUE_DEPTH 2
+#endif
 #endif
 
 #ifndef GEA_EMBEDDED_DISPLAY_FLUSH_BUFFER_MAX_BYTES

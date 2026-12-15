@@ -2482,11 +2482,11 @@ namespace gea::platform::esp32::display
 #endif
       if (!commands || commandCount <= 0)
         return false;
-      if (!panel().initialized() || !flushBuffers_[0] || !flushSlots_ || flushQueueDepth_ <= 0)
-        return false;
-
       present::Frame current;
       current.commands.swap(spareCommands_);
+#if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT && GEA_EMBEDDED_DISPLAY_LAYER_CACHE
+      if (commandCount > 64 && commandCount <= 144) current.commands.reserve(144);
+#endif
 #if GEA_EMBEDDED_DISPLAY_PRESENT_SPLIT_LOG
       const int64_t splitExStart = esp_timer_get_time();
 #endif
@@ -2494,6 +2494,9 @@ namespace gea::platform::esp32::display
 #if GEA_EMBEDDED_DISPLAY_PRESENT_SPLIT_LOG
       splitExtractUs_ += esp_timer_get_time() - splitExStart;
 #endif
+      if (!panel().initialized() || !flushBuffers_[0] || !flushSlots_ || flushQueueDepth_ <= 0)
+        return false;
+
       if (!extracted)
         return false;
       // Half-res present: the frame's opaque base covers only the half-panel
@@ -2519,7 +2522,8 @@ namespace gea::platform::esp32::display
       // Reuse only empty storage from small command lists. Drop all pins
       // before returning, including when a display operation failed.
       current.clear();
-      if (current.commands.capacity() <= 64) current.commands.swap(spareCommands_);
+      constexpr std::size_t spareLimit = GEA_EMBEDDED_DISPLAY_LAYER_CACHE ? 160 : 64;
+      if (current.commands.capacity() <= spareLimit) current.commands.swap(spareCommands_);
       return ok;
     }
 
@@ -2723,11 +2727,19 @@ namespace gea::platform::esp32::display
 
 #if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT && GEA_EMBEDDED_DISPLAY_LAYER_CACHE
       prepareLayer(current);
+      prepareBlend(current);
+      if ((!layersValid_ || warmTop_) && presentScale_ == 1) retainPaint(current);
+      if (fusedCount_ && !blendDone_) blendDone_ = xSemaphoreCreateBinary();
       if (!layerEnd_ && layerPixels_) releaseLayers();
       // Only a self-contained snapshot may outlive the calling frame. Keep
       // ownership on the app task. The next panel access drains the reader
       // before replacing previousPresentFrame_ or its cached backdrop.
-      if (layerEnd_ && layersValid_ && !skipDiff && presentTask_ && presentAsyncOn_.load(std::memory_order_acquire)
+      // A changing full-screen image is also a self-contained snapshot.
+      // Let the panel task own the stream. Help blend the leading strips
+      // here, then let it finish while the app produces its next frame.
+      const bool transition = fusedCount_ && !layersValid_ && layerEnd_ && canStreamBatch(current);
+      if (transition) lastDirtyRow_ = layerH - 1;
+      if (layerEnd_ && (layersValid_ || transition) && !skipDiff && presentTask_ && presentAsyncOn_.load(std::memory_order_acquire)
           && !presentKeep_.load(std::memory_order_acquire))
       {
         std::swap(previousPresentFrame_, current);
@@ -2737,6 +2749,9 @@ namespace gea::platform::esp32::display
         canvas_.resetDirty();
         const bool updating = firstChangedRow_ < layerH;
         if (updating) xSemaphoreTake(layerReady_, 0);
+        if (transition && !blendRequest_) blendRequest_ = xSemaphoreCreateBinary();
+        const bool assist = transition && blendRequest_ && blendDone_;
+        assisting_ = assist;
         streamBatch_ = true;
         presentBusy_.store(true, std::memory_order_release);
         xTaskNotifyGive(presentTask_);
@@ -2745,6 +2760,13 @@ namespace gea::platform::esp32::display
         if (updating) {
           paintChanges(previousPresentFrame_);
           xSemaphoreGive(layerReady_);
+        }
+        if (assist) {
+          for (;;) {
+            xSemaphoreTake(blendRequest_, portMAX_DELAY);
+            if (!assisting_) break;
+            blendAhead(previousPresentFrame_);
+          }
         }
         return true;
       }
@@ -2768,6 +2790,11 @@ namespace gea::platform::esp32::display
           break;
         }
       }
+#if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT && GEA_EMBEDDED_DISPLAY_LAYER_CACHE
+      // An aborted panel transfer can leave a prefetched slot unconsumed.
+      if (takeBlend()) xSemaphoreGive(flushSlots_);
+      blendReady_ = false;
+#endif
       if (ok)
       {
         canvas_.resetDirty();
@@ -3872,14 +3899,21 @@ namespace gea::platform::esp32::display
       {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
 #if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT && GEA_EMBEDDED_DISPLAY_LAYER_CACHE
+        if (const auto *f = self->blending_.load(std::memory_order_acquire)) {
+          self->blendAhead(*f);
+          continue;
+        }
         if (self->streamBatch_) {
           self->streamBatch_ = false;
           self->streamStats_ = {};
-          if (!self->presentRegion(present::fullScreen(platform_display::kWidth, platform_display::kHeight),
+          if (!self->presentRegion({0, 0, layerW - 1, self->lastDirtyRow_},
                                    self->previousPresentFrame_)) {
             ESP_LOGW(kTag, "streaming canvas upload failed");
             self->previousPresentValid_ = false;
           }
+          if (self->takeBlend()) xSemaphoreGive(self->flushSlots_);
+          self->blendReady_ = false;
+          self->finishAssist();
           self->presentDone_.fetch_add(1, std::memory_order_release);
           self->presentBusy_.store(false, std::memory_order_release);
           xSemaphoreGive(self->presentIdle_);
@@ -4155,6 +4189,12 @@ namespace gea::platform::esp32::display
       waitPresentIdleUnlessPresenter();
 #if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT && GEA_EMBEDDED_DISPLAY_LAYER_CACHE
       releaseLayers();
+      if (paint_) {
+        for (auto &icon : paint_->icons) heap_caps_free(icon.samples);
+        paint_->~PaintBank();
+        heap_caps_free(paint_);
+        paint_ = nullptr;
+      }
 #endif
       if (!presentTask_ || xTaskGetCurrentTaskHandle() == presentTask_)
       {
@@ -4181,6 +4221,12 @@ namespace gea::platform::esp32::display
         vSemaphoreDelete(presentMcpDone_);
       presentMcpDone_ = nullptr;
 #if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT && GEA_EMBEDDED_DISPLAY_LAYER_CACHE
+      if (blendRequest_) vSemaphoreDelete(blendRequest_);
+      blendRequest_ = nullptr;
+      if (blendDone_) vSemaphoreDelete(blendDone_);
+      blendDone_ = nullptr;
+      heap_caps_free(blendTables_);
+      blendTables_ = nullptr;
       if (layerReady_) vSemaphoreDelete(layerReady_);
       layerReady_ = nullptr;
 #endif
@@ -4315,9 +4361,10 @@ namespace gea::platform::esp32::display
       std::memcpy(presentBuffer_, frameBuffer_, bytes);
       TaskHandle_t task = nullptr;
       externalPresenter_ = false;
-      BaseType_t created = xTaskCreatePinnedToCore(presentTaskEntry, "gea_present", 6144, this, uxTaskPriorityGet(nullptr), &task, tskNO_AFFINITY);
+      constexpr int stackBytes = GEA_EMBEDDED_DISPLAY_LAYER_CACHE ? 7168 : 6144;
+      BaseType_t created = xTaskCreatePinnedToCore(presentTaskEntry, "gea_present", stackBytes, this, uxTaskPriorityGet(nullptr), &task, tskNO_AFFINITY);
 #if CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY
-      if (created != pdPASS) { externalPresenter_ = true; created = xTaskCreatePinnedToCoreWithCaps(presentTaskEntry, "gea_present", 6144, this, uxTaskPriorityGet(nullptr), &task, tskNO_AFFINITY, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+      if (created != pdPASS) { externalPresenter_ = true; created = xTaskCreatePinnedToCoreWithCaps(presentTaskEntry, "gea_present", stackBytes, this, uxTaskPriorityGet(nullptr), &task, tskNO_AFFINITY, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
       }
 #endif
       if (created != pdPASS)
@@ -4772,6 +4819,396 @@ namespace gea::platform::esp32::display
     // Overlaps replay a single pixel in painter order.
     std::uint16_t *layerPixels_ = nullptr;
     std::size_t layerEnd_ = 0;
+    // Fuse an opaque backdrop, an optional same-size crossfade and an
+    // optional constant tint. Store the result in native byte order.
+    struct BlendTables {
+#if CONFIG_IDF_TARGET_ESP32S3 && GEA_EMBEDDED_PIXEL_PANEL_ENDIAN && GEA_PIXEL_FAST_BLEND
+      alignas(16) int16_t constants[9][8];
+      uint16_t red[32], green[2048];
+#else
+      std::uint16_t red[1024], green[4096], blue[1024];
+#endif
+    };
+    BlendTables *blendTables_ = nullptr;
+    int fusedCount_ = 0;
+    std::atomic<const present::Frame *> blending_{nullptr};
+    SemaphoreHandle_t blendDone_ = nullptr, blendRequest_ = nullptr;
+    bool assisting_ = false;
+    void finishAssist()
+    {
+      if (!assisting_) return;
+      assisting_ = false;
+      xSemaphoreGive(blendRequest_);
+    }
+    int blendStart_ = -1, blendSlot_ = 0;
+    bool blendAcquired_ = false, blendReady_ = false;
+    void blendAhead(const present::Frame &f)
+    {
+      // DMA owns the slot until the previous transfer signals completion.
+      blendAcquired_ = xSemaphoreTake(flushSlots_, pdMS_TO_TICKS(1000)) == pdTRUE;
+      if (blendAcquired_)
+        blendBackground(flushBuffers_[blendSlot_], blendStart_,
+                        std::min(flushChunkRows_, layerH - blendStart_), layerW, f);
+      blending_.store(nullptr, std::memory_order_release);
+      xSemaphoreGive(blendDone_);
+    }
+    bool takeBlend()
+    {
+      if (blendStart_ < 0) return false;
+      xSemaphoreTake(blendDone_, portMAX_DELAY);
+      blendStart_ = -1;
+      return blendAcquired_;
+    }
+#if CONFIG_IDF_TARGET_ESP32S3 && GEA_EMBEDDED_PIXEL_PANEL_ENDIAN && GEA_PIXEL_FAST_BLEND
+    // Normalize two panel-order vectors, then apply blendFast565's distinct
+    // red/blue and green weights. Leave the result in host order for tint.
+    static void fade8(const uint16_t *p, const uint16_t *q, uint16_t *d, int n, const int16_t *cb)
+    {
+      static portMUX_TYPE locks[2] = {portMUX_INITIALIZER_UNLOCKED, portMUX_INITIALIZER_UNLOCKED};
+      auto *lock = &locks[xPortGetCoreID() & 1];
+      int t;
+      const int16_t *ad = cb;
+      taskENTER_CRITICAL(lock);
+      asm volatile(
+          "ee.vld.128.ip q1, %[ad], 0\n 1:\n ee.vld.128.ip q0, %[p], 16\n ee.vld.128.ip q2, %[q], 16\n"
+          "movi %[t], 8\n wsr.sar %[t]\n"
+          "addi %[ad], %[cb], 16\n ee.vld.128.ip q3, %[ad], 0\n"
+          "ee.vmul.s16 q4, q0, q1\n ee.andq q4, q4, q3\n"
+          "ee.vmul.s16 q6, q2, q1\n ee.andq q6, q6, q3\n"
+          "movi %[t], 0\n wsr.sar %[t]\n"
+          "addi %[ad], %[cb], 32\n ee.vld.128.ip q3, %[ad], 0\n"
+          "ee.vmul.s16 q0, q0, q3\n ee.orq q0, q0, q4\n"
+          "ee.vmul.s16 q2, q2, q3\n ee.orq q2, q2, q6\n"
+          // Blue
+          "addi %[ad], %[cb], 48\n ee.vld.128.ip q3, %[ad], 0\n"
+          "ee.andq q4, q0, q3\n ee.andq q5, q2, q3\n"
+          "ee.vsubs.s16 q5, q5, q4\n"
+          "movi %[t], 8\n wsr.sar %[t]\n"
+          "addi %[ad], %[cb], 80\n ee.vld.128.ip q3, %[ad], 0\n"
+          "ee.vmul.s16 q5, q5, q3\n ee.vadds.s16 q6, q5, q4\n"
+          // Green
+          "addi %[ad], %[cb], 64\n ee.vld.128.ip q3, %[ad], 0\n"
+          "movi %[t], 5\n wsr.sar %[t]\n"
+          "ee.vmul.s16 q4, q0, q1\n ee.vmul.s16 q5, q2, q1\n"
+          "ee.andq q4, q4, q3\n ee.andq q5, q5, q3\n"
+          "ee.vsubs.s16 q5, q5, q4\n"
+          "movi %[t], 8\n wsr.sar %[t]\n"
+          "addi %[ad], %[cb], 96\n ee.vld.128.ip q3, %[ad], 0\n"
+          "ee.vmul.s16 q5, q5, q3\n ee.vadds.s16 q5, q5, q4\n"
+          "movi %[t], 0\n wsr.sar %[t]\n"
+          "addi %[ad], %[cb], 112\n ee.vld.128.ip q3, %[ad], 0\n"
+          "ee.vmul.s16 q5, q5, q3\n ee.orq q6, q6, q5\n"
+          // Red
+          "addi %[ad], %[cb], 48\n ee.vld.128.ip q3, %[ad], 0\n"
+          "movi %[t], 11\n wsr.sar %[t]\n"
+          "ee.vmul.s16 q4, q0, q1\n ee.vmul.s16 q5, q2, q1\n"
+          "ee.andq q4, q4, q3\n ee.andq q5, q5, q3\n"
+          "ee.vsubs.s16 q5, q5, q4\n"
+          "movi %[t], 8\n wsr.sar %[t]\n"
+          "addi %[ad], %[cb], 80\n ee.vld.128.ip q3, %[ad], 0\n"
+          "ee.vmul.s16 q5, q5, q3\n ee.vadds.s16 q5, q5, q4\n"
+          "movi %[t], 0\n wsr.sar %[t]\n"
+          "addi %[ad], %[cb], 128\n ee.vld.128.ip q3, %[ad], 0\n"
+          "ee.vmul.s16 q5, q5, q3\n ee.orq q6, q6, q5\n"
+          "ee.vst.128.ip q6, %[d], 16\n addi %[n], %[n], -1\n beqz %[n], 2f\n j 1b\n 2:\n"
+          : [p] "+&r"(p), [q] "+&r"(q), [d] "+&r"(d), [n] "+&r"(n), [t] "=&r"(t), [ad] "+&r"(ad)
+          : [cb] "r"(cb) : "memory");
+      taskEXIT_CRITICAL(lock);
+    }
+#endif
+    // Keep source coverage independent of the backdrop. Replay each item at
+    // its original position in painter order, including overlapping edges.
+    struct Ink {
+      gea::framework::graphics::ImageReference pin;
+      const uint16_t *src = nullptr;
+      const uint8_t *alpha = nullptr;
+      int w = 0, h = 0;
+      uint16_t offsets[97]{};
+      struct Sample { uint16_t color; uint8_t x, coverage; };
+      Sample *samples = nullptr;
+    };
+    struct Glass {
+      pixel::ConstBlend565 table;
+      uint16_t color = 0;
+      uint8_t alpha = 0;
+    };
+    struct PaintBank {
+      Ink icons[16];
+      Glass fills[8];
+      unsigned nextIcon = 0, nextFill = 0;
+      size_t bytes = 0;
+    };
+    PaintBank *paint_ = nullptr;
+    const Ink *findInk(const present::Command &c) const
+    {
+      for (auto &i : paint_->icons)
+        if (i.src == c.pixels && i.alpha == c.alphaPixels && i.w == c.srcWidth && i.h == c.srcHeight)
+          return &i;
+      return nullptr;
+    }
+    void retainPaint(const present::Frame &f)
+    {
+      if (!paint_) {
+        auto *mem = heap_caps_malloc(sizeof(PaintBank), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!mem) return;
+        paint_ = new (mem) PaintBank{};
+      }
+      // Drop pins once a sprite leaves the scene so the image store can recycle its slot.
+      for (auto &i : paint_->icons) {
+        if (!i.samples) continue;
+        bool used = false;
+        for (auto &c : f.commands)
+          if (c.pixels == i.src && c.alphaPixels == i.alpha) { used = true; break; }
+        if (!used) {
+          paint_->bytes -= i.offsets[i.h] * sizeof(Ink::Sample);
+          heap_caps_free(i.samples);
+          i.pin = {};
+          i.src = nullptr;
+          i.samples = nullptr;
+        }
+      }
+      for (auto &c : f.commands) {
+        if (c.type == LayerType::FillRectRgb565 && c.verticalRuns.empty() && c.alpha &&
+            c.alpha < 255 && c.w >= 48) {
+          bool hit = false;
+          for (auto &g : paint_->fills) hit |= g.alpha == c.alpha && g.color == c.color;
+          if (!hit) {
+            auto &g = paint_->fills[paint_->nextFill++ % 8];
+            g.table.prepare(c.color, c.alpha);
+            g.color = c.color;
+            g.alpha = c.alpha;
+          }
+        }
+        if (c.type != LayerType::DrawImage || !c.alphaPixels || !c.pixels || c.srcWidth > 96 ||
+            c.srcHeight > 96 || c.srcWidth <= 0 || c.srcHeight <= 0 || c.imageReference.id() < 0 ||
+            findInk(c) || !present::imagePixelsStable(c)) continue;
+        int count = 0;
+        for (int k = 0; k < c.srcWidth*c.srcHeight; ++k) count += c.alphaPixels[k] != 0;
+        if (!count || count*4 > c.srcWidth*c.srcHeight*3) continue;
+        auto *slot = &paint_->icons[paint_->nextIcon++ % 16];
+        for (auto &candidate : paint_->icons)
+          if (!candidate.samples) { slot = &candidate; break; }
+        auto &i = *slot;
+        const size_t bytes = count * sizeof(Ink::Sample);
+        if (paint_->bytes + bytes > 96*1024) continue;
+        auto *samples = static_cast<Ink::Sample *>(heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (!samples) continue;
+        if (i.samples) {
+          paint_->bytes -= i.offsets[i.h] * sizeof(Ink::Sample);
+          heap_caps_free(i.samples);
+        }
+        paint_->bytes += bytes;
+        i.samples = samples;
+        i.pin = c.imageReference;
+        i.src = c.pixels;
+        i.alpha = c.alphaPixels;
+        i.w = c.srcWidth;
+        i.h = c.srcHeight;
+        count = 0;
+        i.offsets[0] = 0;
+        for (int y = 0; y < i.h; ++y) {
+          for (int x = 0; x < i.w; ++x) {
+            int k = y*i.w+x;
+            if (i.alpha[k]) samples[count++] = {i.src[k], uint8_t(x), i.alpha[k]};
+          }
+          i.offsets[y+1] = count;
+        }
+      }
+    }
+    bool replayPaint(const present::Command &c, uint16_t *dst, int row, int rows) const
+    {
+      if (!paint_ || !c.alpha) return false;
+      if (c.type == LayerType::DrawImage && c.alphaPixels && c.pixels) {
+        const auto *i = findInk(c);
+        if (!i) return false;
+        for (int y = std::max(row,c.y); y < std::min(row+rows,c.y+i->h); ++y) {
+          for (int k = i->offsets[y-c.y]; k < i->offsets[y-c.y+1]; ++k) {
+            auto sample = i->samples[k];
+            int x = c.x + sample.x;
+            if (unsigned(x) >= unsigned(layerW)) continue;
+            auto &d = dst[(y-row)*layerW+x];
+            int a = (sample.coverage*c.alpha)/255;
+            if (a) d = a == 255 ? sample.color : pixel::blendNative(sample.color,d,a);
+          }
+        }
+        return true;
+      }
+      if (c.type == LayerType::FillRectRgb565 && c.alpha < 255 && c.verticalRuns.empty()) {
+        int l = std::max(0,c.x), r = std::min(layerW,c.x+c.w);
+        if (r-l < 48) return false;
+        for (auto &g : paint_->fills) {
+          if (g.alpha != c.alpha || g.color != c.color) continue;
+          for (int y = std::max(row,c.y); y < std::min(row+rows,c.y+c.h); ++y) {
+            auto *p = dst+(y-row)*layerW;
+            for (int x = l; x < r; ++x) p[x] = g.table.apply(p[x]);
+          }
+          return true;
+        }
+      }
+      return false;
+    }
+
+    void prepareBlend(const present::Frame &f)
+    {
+      fusedCount_ = 0;
+#if GEA_PIXEL_FAST_BLEND
+      const auto &v = f.commands;
+      auto covers = [](const present::Command &c) {
+        return c.type == LayerType::DrawImage && c.pixels && !c.alphaPixels &&
+               c.x <= 0 && c.y <= 0 && c.srcWidth + c.x >= layerW && c.srcHeight + c.y >= layerH;
+      };
+      if (layersValid_ && !warmTop_ && blendTables_) {
+        heap_caps_free(blendTables_);
+        blendTables_ = nullptr;
+      }
+      if ((layersValid_ && !warmTop_) || presentScale_ != 1 || v.size() < 2 || !covers(v[0]) || v[0].alpha != 255) return;
+      const bool fade = covers(v[1]) && v[1].alpha && v[1].alpha < 255;
+      const std::size_t n = fade ? 2 : 1;
+      const bool tint = n < v.size() && v[n].type == LayerType::FillRectRgb565 && v[n].verticalRuns.empty() &&
+           v[n].x <= 0 && v[n].y <= 0 && v[n].x + v[n].w >= layerW && v[n].y + v[n].h >= layerH &&
+           v[n].alpha && v[n].alpha < 255;
+      if (!tint && !fade) return;
+      if (!blendTables_ && heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) >
+              sizeof(BlendTables) + 4096)
+        blendTables_ = static_cast<BlendTables *>(heap_caps_aligned_alloc(16,
+          sizeof(BlendTables), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+      if (!blendTables_) return;
+      auto &b = *blendTables_;
+      pixel::ConstBlend565 t;
+      if (tint) t.prepare(v[n].color, v[n].alpha);
+#if CONFIG_IDF_TARGET_ESP32S3 && GEA_EMBEDDED_PIXEL_PANEL_ENDIAN && GEA_PIXEL_FAST_BLEND
+      const int a = v[1].alpha + (v[1].alpha >> 7);
+      const int values[] = {1, 255, 256, 31, 63, a & ~3, a, 32, 2048};
+      for (int i = 0; i < 9; ++i)
+        for (auto &lane : b.constants[i]) lane = values[i];
+      for (int i = 0; i < 2048; ++i)
+        b.green[i] = pixel::fromRgb565(tint ? t.g[i >> 5] | t.b[i & 31] : i);
+      for (int i = 0; i < 32; ++i)
+        b.red[i] = pixel::fromRgb565(tint ? t.r[i] : i << 11);
+#else
+      if (fade) {
+        const int a = v[1].alpha + (v[1].alpha >> 7);
+        for (int i = 0; i < 1024; ++i) {
+          const int bg = i & 31, fg = i >> 5;
+          const int value = bg + (((fg - bg) * (a >> 2)) >> 6);
+          b.red[i] = pixel::fromRgb565(tint ? t.r[value] : value << 11);
+          b.blue[i] = pixel::fromRgb565(tint ? t.b[value] : value);
+        }
+        for (int i = 0; i < 4096; ++i) {
+          const int bg = i & 63, fg = i >> 6;
+          const int value = bg + (((fg - bg) * a) >> 8);
+          b.green[i] = pixel::fromRgb565(tint ? t.g[value] : value << 5);
+        }
+      } else {
+        for (int i = 0; i < 2048; ++i)
+          b.green[i] = pixel::fromRgb565(t.g[i >> 5] | t.b[i & 31]);
+        for (int i = 0; i < 32; ++i) b.red[i] = pixel::fromRgb565(t.r[i]);
+      }
+#endif
+      fusedCount_ = n + int(tint);
+#endif
+    }
+
+    int blendBackground(std::uint16_t *dst, int row, int rows, int width, const present::Frame &f)
+    {
+      if (!fusedCount_ || width != layerW || width * rows < 48) return 0;
+      const auto &base = f.commands[0], &top = f.commands[1];
+      const auto &b = *blendTables_;
+      for (int y = row; y < row + rows; ++y) {
+        const auto *p = base.pixels + (y - base.y) * base.srcWidth - base.x;
+        if (top.type == LayerType::DrawImage) {
+          const auto *q = top.pixels + (y - top.y) * top.srcWidth - top.x;
+#if CONFIG_IDF_TARGET_ESP32S3 && GEA_EMBEDDED_PIXEL_PANEL_ENDIAN && GEA_PIXEL_FAST_BLEND
+          alignas(16) uint16_t mixed[96];
+          int x = 0;
+          while (x < width) {
+            if (width - x >= 8 && !((uintptr_t(p+x) | uintptr_t(q+x)) & 15)) {
+              const int count = std::min(96, width - x) & ~7;
+              fade8(p+x, q+x, mixed, count/8, b.constants[0]);
+              for (int k = 0; k < count; ++k) {
+                unsigned v = mixed[k];
+                dst[x+k] = b.red[v >> 11] | b.green[v & 2047];
+              }
+              x += count;
+            } else {
+              unsigned v = pixel::toRgb565(pixel::blendNative(q[x], p[x], top.alpha));
+              dst[x++] = b.red[v >> 11] | b.green[v & 2047];
+            }
+          }
+#else
+          for (int x = 0; x < width; ++x) {
+            const unsigned bg = pixel::toRgb565(p[x]), fg = pixel::toRgb565(q[x]);
+            dst[x] = b.red[((fg >> 11) << 5) | (bg >> 11)] |
+                     b.green[(((fg >> 5) & 63) << 6) | ((bg >> 5) & 63)] |
+                     b.blue[((fg & 31) << 5) | (bg & 31)];
+          }
+#endif
+        } else {
+          for (int x = 0; x < width; ++x) {
+#if GEA_EMBEDDED_PIXEL_PANEL_ENDIAN
+            const unsigned bg = p[x];
+            dst[x] = b.red[(bg >> 3) & 31] | b.green[((bg & 7) << 8) | (bg >> 8)];
+#else
+            const unsigned bg = p[x];
+            dst[x] = b.red[bg >> 11] | b.green[bg & 2047];
+#endif
+          }
+        }
+        dst += width;
+      }
+      return fusedCount_;
+    }
+    // A row at or below warmTop_ is valid. Other rows still replay the
+    // complete command stream until the cache has caught up.
+    int warmTop_ = layerH;
+    bool singlePlane_ = false;
+    int stablePaintFrames_ = 0;
+    int liveRowsFrom_ = layerH;
+    // Slow drags can repeat a pixel for several frame intervals.
+    // Avoid re-baking the suffix on each such pause.
+    static constexpr int kOverlayIdleFrames = 24;
+    int quietFrames_ = 0;
+    int bakedFrom_ = layerH;
+    // Keep only the clean rows that settle overwrites. A fresh drag can
+    // restore them without rasterizing the entire translucent band again.
+    std::uint16_t *cleanSuffix_ = nullptr;
+    int cleanTop_ = layerH, cleanSaved_ = layerH, restoreTop_ = layerH;
+    std::size_t cleanPrefix_ = 0;
+    void dropSuffix()
+    {
+      heap_caps_free(cleanSuffix_);
+      cleanSuffix_ = nullptr;
+      cleanTop_ = cleanSaved_ = layerH;
+    }
+    void copySuffix(int top, int bottom, bool restore)
+    {
+      const auto bytes = std::size_t(bottom-top) * layerW * sizeof(std::uint16_t);
+      for (int plane = 0; plane < (singlePlane_ ? 1 : 3); ++plane) {
+        auto *cache = layerPixels_ + plane*layerSize + top*layerW;
+        auto *saved = cleanSuffix_ + (plane*(layerH-cleanTop_) + top-cleanTop_)*layerW;
+        if (restore) std::memcpy(cache, saved, bytes);
+        else std::memcpy(saved, cache, bytes);
+      }
+    }
+    // At settle, only add the suffix to the existing clean planes.
+    // Rebuilding the background and both stroke variants again wastes
+    // the most time exactly when the controls have stopped moving.
+    int settleTop_ = layerH, settleBottom_ = layerH;
+    std::size_t settleCommand_ = 0;
+    int lastDirtyRow_ = layerH - 1;
+    std::size_t overlayStart_ = 0;
+    // Keep hot point indices compact. The full command contains inline
+    // geometry storage and usually lives in external RAM.
+    std::uint8_t points_[200]{};
+    int pointCount_ = 0;
+    using LayerType = platform_display::DisplayPresentCommandType;
+    // Tiny independently animated rectangles can appear and disappear
+    // without disturbing the indices of every label after them.
+    static bool pointPaint(const present::Command &c) {
+      return c.type == LayerType::FillRectRgb565 && c.verticalRuns.empty() && c.w <= 4 && c.h <= 4;
+    }
+    std::vector<std::size_t> layerOrder_, nextOrder_;
+    std::vector<present::Rect> nextBoxes_;
     bool layersValid_ = false;
     std::vector<present::Rect> layerBoxes_;
     static bool touches(const present::Rect &a, const present::Rect &b)
@@ -4780,19 +5217,30 @@ namespace gea::platform::esp32::display
     }
     static constexpr int layerW = platform_display::kWidth, layerH = platform_display::kHeight;
     static constexpr int layerSize = layerW * layerH;
-    present::Rect layerChanges_[16];
+    present::Rect layerChanges_[48];
     int layerChangeCount_ = 0;
     int firstChangedRow_ = layerH;
     SemaphoreHandle_t layerReady_ = nullptr;
     void releaseLayers()
     {
+      dropSuffix();
       heap_caps_free(layerPixels_);
       layerPixels_ = nullptr;
       layerEnd_ = 0;
       layersValid_ = false;
     }
+    // First strip can be shorter when a held-CS stream primes the display.
+    static int previousBandStart(int end, int first, int step, int lower)
+    {
+      if (end <= first) return lower;
+      return std::max(lower, first + ((end - first - 1) / step) * step);
+    }
+
     void prepareLayer(const present::Frame &f)
     {
+      restoreTop_ = layerH;
+      if (!layersValid_) dropSuffix();
+      settleTop_ = settleBottom_ = layerH;
       layerChangeCount_ = 0;
       firstChangedRow_ = layerH;
       const auto oldEnd = layerEnd_;
@@ -4807,64 +5255,148 @@ namespace gea::platform::esp32::display
       std::size_t end = 0;
       while (end < v.size() && v[end].verticalRuns.empty())
         ++end;
-      if (!end || end + 1 >= v.size() || v[end + 1].verticalRuns.empty() || !canStreamBatch(f))
-        return;
-      for (std::size_t i = end + 2; i < v.size(); ++i)
-        if (!v[i].verticalRuns.empty())
-          return;
-      for (auto i : {end, end + 1})
-      {
-        if (v[i].verticalRuns.size() < 16 || !v[i].alpha)
-          return;
-        for (const auto &run : v[i].verticalRuns)
-          if (run.height >= 48)
-            return;
+      if (!end || !canStreamBatch(f)) return;
+      const bool single = end == v.size();
+      const bool previousSingle = singlePlane_;
+      singlePlane_ = single;
+      if (!single) {
+        if (end + 1 >= v.size() || v[end+1].verticalRuns.empty()) return;
+        for (std::size_t i=end+2; i<v.size(); ++i)
+          if (!v[i].verticalRuns.empty()) return;
+        for (auto i : {end, end+1}) {
+          if (v[i].verticalRuns.size() < 16 || !v[i].alpha) return;
+          for (const auto &run : v[i].verticalRuns) if (run.height >= 48) return;
+        }
       }
       layerEnd_ = end;
-      bool same = previousPresentValid_ && oldEnd == end && last.size() == v.size();
-      if (same)
-        for (auto i : {end, end + 1})
-        {
-          if (v[i].color != last[i].color || v[i].alpha != last[i].alpha)
+      bool same = previousPresentValid_ && oldEnd && single == previousSingle &&
+                  !last.empty() && present::commandsEqual(v[0],last[0]);
+      // Large changing overlays cannot be amortized over a fade.
+      if (same && !layersValid_) {
+        for (std::size_t i = 1; i < end; ++i) {
+          if (v[i].type != T::DrawImage && v[i].type != T::FillRectRgb565) continue;
+          if (present::area(present::commandBounds(v[i], layerW, layerH)) > layerSize / 4 &&
+              (i >= last.size() || !present::commandsEqual(v[i], last[i]))) {
             same = false;
+            break;
+          }
         }
-      if (!same)
-      {
+      }
+      if (same && !single) {
+        same = last.size() > oldEnd + 1;
+        if (same) for (auto i : {end,end+1})
+          if (v[i].color != last[oldEnd + (i-end)].color || v[i].alpha != last[oldEnd + (i-end)].alpha) same = false;
+      }
+      if (!same) {
+        stablePaintFrames_ = 0;
         layersValid_ = false;
         return;
       }
-      // Avoid caching transitions or rapidly changing full-screen material.
-      if (!present::commandsEqual(v[0], last[0]))
-      {
-        layersValid_ = false;
-        return;
+      // Never generate three full-screen images on a transient plateau
+      // between two adjacent opacity values during a fade.
+      if (!layersValid_ && ++stablePaintFrames_ < (single ? 3 : 5)) return;
+      if (v.size() > sizeof(points_) / sizeof(points_[0])) { layersValid_ = false; return; }
+      const int previousLive = liveRowsFrom_;
+      const auto oldOverlay = overlayStart_;
+      int bottom = -1;
+      if (layersValid_ && single) {
+        for (int k = 0; k < pointCount_; ++k)
+          bottom = std::max(bottom, layerBoxes_[points_[k]].y1);
       }
+      pointCount_ = 0;
+      nextOrder_.clear();
+      nextBoxes_.resize(v.size());
+      for (std::size_t i = 0; i < v.size(); ++i) {
+        if (!single && (i == end || i == end+1)) continue;
+        if (single && pointPaint(v[i])) {
+          points_[pointCount_++] = static_cast<std::uint8_t>(i);
+          nextBoxes_[i] = present::commandBounds(v[i], layerW, layerH);
+          bottom = std::max(bottom, nextBoxes_[i].y1);
+          continue;
+        }
+        nextOrder_.push_back(i);
+      }
+      // Inserting/removing labels in a scroller shifts all following
+      // indices. Replay the affected tail, retaining the unchanged prefix.
+      int moving = layerH;
       int area = 0;
       auto damage = [&](present::Rect box) {
+        // Cold rows are already replayed from this frame. Their first
+        // cache fill below covers the whole band, including these edits.
+        if (layersValid_) box.y0 = std::max(box.y0, warmTop_);
         box.x0 = std::max(0, box.x0);
         box.y0 = std::max(0, box.y0);
         box.x1 = std::min(layerW - 1, box.x1);
         box.y1 = std::min(layerH - 1, box.y1);
         if (!present::valid(box)) return true;
-        if (layerChangeCount_ == 16) return false;
+        for (int j=0;j<layerChangeCount_;++j) {
+          auto &prev=layerChanges_[j];
+          if (!touches(prev,box)) continue;
+          auto joined=present::unite(prev,box);
+          if (present::area(joined) <= present::area(prev) + present::area(box)) {
+            area += present::area(joined)-present::area(prev);
+            prev=joined;
+            return true;
+          }
+        }
+        if (layerChangeCount_ == 48) return false;
         area += present::area(box);
         layerChanges_[layerChangeCount_++] = box;
         return true;
       };
-      if (!layersValid_) layerBoxes_.resize(v.size());
-      for (std::size_t i = 0; i < v.size(); ++i)
+      constexpr int overlayThreshold = layerH * 3 / 4;
+      std::size_t oldPos = 0;
+      auto removed = [&](present::Rect box) {
+        if (box.y0 >= overlayThreshold) moving = std::min(moving, box.y0);
+        else if (!damage(box)) area = layerSize;
+      };
+      for (std::size_t pos=0; pos<nextOrder_.size(); ++pos)
       {
-        if (i == end || i == end + 1) continue;
-        if (layersValid_ && present::commandsEqual(v[i], last[i])) continue;
-        const auto before = layerBoxes_[i];
-        auto &box = layerBoxes_[i];
+        const auto i = nextOrder_[pos];
+        // Match additions/removals from the nearest unchanged command.
+        // Match independently on each side of the animated run pair.
+        const std::size_t limit = !single && i < end ? oldEnd : layerOrder_.size();
+        if (layersValid_ && !single && i == end + 2) {
+          while (oldPos < oldEnd) removed(layerBoxes_[layerOrder_[oldPos++]]);
+        }
+        bool paired = layersValid_ && oldPos < limit;
+        // A control can add a whole group of commands. Find the next
+        // unchanged anchor instead of pairing every following label with
+        // a different one. Only look ahead across an insertion/deletion.
+        if (paired && !present::commandsEqual(v[i], last[layerOrder_[oldPos]]) &&
+            layerOrder_.size() != nextOrder_.size()) {
+          const auto &priorCmd = last[layerOrder_[oldPos]];
+          for (std::size_t step = 1; step <= 12; ++step) {
+            if (oldPos + step < limit && present::commandsEqual(v[i], last[layerOrder_[oldPos + step]])) {
+              for (std::size_t n = 0; n < step; ++n) removed(layerBoxes_[layerOrder_[oldPos++]]);
+              break;
+            }
+            if (pos + step < nextOrder_.size() && (single || i > end || nextOrder_[pos + step] < end) &&
+                present::commandsEqual(v[nextOrder_[pos + step]], priorCmd)) {
+              paired = false;
+              break;
+            }
+          }
+        }
+        const auto prior = paired ? layerOrder_[oldPos++] : 0;
+        auto &box = nextBoxes_[i];
+        if (paired && present::commandsEqual(v[i],last[prior])) {
+          box = layerBoxes_[prior];
+          continue;
+        }
+        const auto before = paired ? layerBoxes_[prior] : present::Rect{};
         box = present::commandBounds(v[i], layerW, layerH);
         if (v[i].type == T::FillText)
         {
           using gea::framework::graphics::Canvas;
           const auto &c = v[i];
           int l, r, t, bt;
-          if (c.fontFamilyId >= 0 &&
+          if (paired && last[prior].type == T::FillText && c.fontFamilyId >= 0 &&
+              last[prior].fontFamilyId == c.fontFamilyId && last[prior].fontSizePx == c.fontSizePx &&
+              last[prior].text == c.text && present::area(before) < layerSize) {
+            const int dx = c.x - last[prior].x, dy = c.y - last[prior].y;
+            box = {before.x0 + dx, before.y0 + dy, before.x1 + dx, before.y1 + dy};
+          } else if (c.fontFamilyId >= 0 &&
               Canvas::measureTextInkX(c.text.c_str(), c.fontFamilyId, c.fontSizePx, l, r) &&
               Canvas::measureTextInkY(c.text.c_str(), c.fontFamilyId, c.fontSizePx, t, bt))
             box = {c.x + l, c.y + t, c.x + r, c.y + bt};
@@ -4872,17 +5404,135 @@ namespace gea::platform::esp32::display
             box = present::fullScreen(layerW, layerH);
         }
         if (!layersValid_) continue;
+        if (!paired) {
+          removed(box);
+          continue;
+        }
+        if (box.y0 >= overlayThreshold && before.y0 >= overlayThreshold) {
+          moving = std::min(moving, box.y0);
+          moving = std::min(moving, before.y0);
+          continue;
+        }
         // A wrapping sprite can disappear at one edge and reappear at
         // the other. The gap between its footprints hasn't changed.
-        if (v[i].type != last[i].type ||
-            !(touches(before, box) ? damage(present::unite(before, box)) : damage(before) && damage(box)))
+        if (!(touches(before, box) ? damage(present::unite(before, box)) : damage(before) && damage(box)))
         {
           layersValid_ = false;
           return;
         }
       }
-      if (area > layerSize / 4)
+      if (layersValid_) {
+        while (oldPos < layerOrder_.size()) removed(layerBoxes_[layerOrder_[oldPos++]]);
+      }
+      for (int j = 0; j < layerChangeCount_; ++j)
+        if (layerChanges_[j].y1 >= cleanTop_) dropSuffix();
+      if (!layersValid_) {
+        // The last group of low controls can move before the initial
+        // cache build finishes. Keep its backdrop clean from the start.
+        liveRowsFrom_ = layerH;
+        const auto minPrefix = single ? std::size_t(1) : end + 2;
+        for (auto k = v.size(); k > minPrefix && nextBoxes_[k-1].y0 >= overlayThreshold; --k)
+          liveRowsFrom_ = std::min(liveRowsFrom_, nextBoxes_[k-1].y0);
+        quietFrames_ = 0;
+      } else if (moving < layerH) {
+        liveRowsFrom_ = std::min(std::min(liveRowsFrom_, moving),cleanTop_);
+        quietFrames_ = 0;
+      } else if (liveRowsFrom_ < layerH && quietFrames_ < kOverlayIdleFrames) {
+        ++quietFrames_;
+      }
+      // A scrolling suffix is replayed over a clean, stationary background.
+      // Keep painter order even when labels enter or leave either edge.
+      overlayStart_ = v.size();
+      if (liveRowsFrom_ < layerH) {
+        const std::size_t minPrefix = single ? 1 : end + 2;
+        while (overlayStart_ > minPrefix && nextBoxes_[overlayStart_ - 1].y0 >= liveRowsFrom_)
+          --overlayStart_;
+        if (cleanSuffix_ && (moving < layerH || oldOverlay != overlayStart_)) {
+          bool matches = liveRowsFrom_ == cleanTop_ && cleanPrefix_ == overlayStart_ &&
+                         last.size() >= cleanPrefix_;
+          for (std::size_t i = 0; matches && i < cleanPrefix_; ++i) {
+            if (!single && (i == end || i == end+1)) continue;
+            if (nextBoxes_[i].y1 >= cleanTop_ || layerBoxes_[i].y1 >= cleanTop_)
+              matches = present::commandsEqual(v[i],last[i]);
+          }
+          if (matches) {
+            restoreTop_ = cleanSaved_;
+            cleanSaved_ = bakedFrom_ = layerH;
+          } else dropSuffix();
+        }
+        if (layersValid_ && restoreTop_ == layerH && (previousLive != liveRowsFrom_ || oldOverlay != overlayStart_)) {
+          dropSuffix();
+          if (!damage({0, liveRowsFrom_, layerW - 1, layerH - 1})) area = layerSize;
+        }
+        // A changed lower command underneath a later, higher command
+        // cannot be treated as part of the overlay.
+        if (moving < layerH) {
+          for (std::size_t i = 0; i < overlayStart_; ++i)
+            if (nextBoxes_[i].y0 >= liveRowsFrom_ && (i >= last.size() || !present::commandsEqual(v[i], last[i]))) {
+              restoreTop_ = layerH;
+              dropSuffix();
+              if (!damage({0, liveRowsFrom_, layerW - 1, layerH - 1})) area = layerSize;
+              break;
+            }
+        }
+      }
+
+      // Settle the overlay one horizontal band per frame. A change to
+      // its source invalidates only the bands already incorporated.
+      if (!layersValid_ || liveRowsFrom_ == layerH) bakedFrom_ = layerH;
+      else {
+        // Tiny points are replayed in painter order. Keep the suffix live
+        // while one crosses its bounds, including on the very last band.
+        bool pointsOverlap = false;
+        for (int k = 0; k < pointCount_; ++k)
+          pointsOverlap |= nextBoxes_[points_[k]].y1 >= liveRowsFrom_;
+        bool restart = moving < layerH || oldOverlay != overlayStart_ || pointsOverlap;
+        for (int j = 0; j < layerChangeCount_; ++j)
+          if (layerChanges_[j].y1 >= bakedFrom_) restart = true;
+        if (restart && bakedFrom_ < layerH) {
+          dropSuffix();
+          if (!damage({0, bakedFrom_, layerW - 1, layerH - 1})) area = layerSize;
+          bakedFrom_ = layerH;
+        }
+        if (!restart && quietFrames_ >= kOverlayIdleFrames && !warmTop_) {
+          // Align with DMA boundaries to preserve per-strip blend rounding.
+          int first = flushChunkRows_;
+#if GEA_EMBEDDED_DISPLAY_CO5300_PRESENT_CS_HELD_STREAM
+          if (first > 16 && layerH > 2 * first && canPipelinePresentRegion(
+              present::fullScreen(layerW, layerH), layerW, layerH)) first = 16;
+#endif
+          const int start = previousBandStart(bakedFrom_, first, flushChunkRows_, liveRowsFrom_);
+          // A dirty band must be rebuilt normally before adding its
+          // overlay. Wait until it is clean to avoid blending twice.
+          bool clean = true;
+          for (int j = 0; j < layerChangeCount_; ++j)
+            clean &= layerChanges_[j].y1 < start;
+          if (clean) {
+            if (bakedFrom_ == layerH && !cleanSuffix_) {
+              const auto bytes = std::size_t(layerH-liveRowsFrom_) * layerW * (single ? 2 : 6);
+              if (heap_caps_get_free_size(MALLOC_CAP_SPIRAM) > bytes + 1536 * 1024) {
+                cleanSuffix_ = static_cast<std::uint16_t *>(heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM));
+                if (cleanSuffix_) {
+                  cleanTop_ = liveRowsFrom_;
+                  cleanPrefix_ = overlayStart_;
+                }
+              }
+            }
+            settleTop_ = start;
+            settleBottom_ = bakedFrom_;
+            settleCommand_ = overlayStart_;
+            bakedFrom_ = start;
+            if (start == liveRowsFrom_) {
+              liveRowsFrom_ = bakedFrom_ = layerH;
+              overlayStart_ = v.size();
+            }
+          }
+        }
+      }
+
+      if (area > layerSize / 2 || liveRowsFrom_ < overlayThreshold)
       {
+        stablePaintFrames_ = 0;
         layersValid_ = false;
         return;
       }
@@ -4894,29 +5544,106 @@ namespace gea::platform::esp32::display
         layersValid_ = false;
         return;
       }
-      if (layersValid_ && !layerChangeCount_)
-        return;
-      if (!layersValid_)
-      {
-        layerChanges_[0] = present::fullScreen(layerW, layerH);
-        layerChangeCount_ = 1;
+      layerBoxes_.swap(nextBoxes_);
+      layerOrder_.swap(nextOrder_);
+      // Include both old and new point footprints. Stop at a complete
+      // DMA strip so the blend kernel sees the same vertical clip.
+      lastDirtyRow_ = layerH - 1;
+      if (layersValid_ && warmTop_ == 0 && single && liveRowsFrom_ == layerH && previousLive == layerH && settleTop_ == layerH) {
+        for (int j = 0; j < layerChangeCount_; ++j)
+          bottom = std::max(bottom, layerChanges_[j].y1);
+        if (bottom >= 0 && bottom + flushChunkRows_ < layerH) {
+          int first = flushChunkRows_;
+#if GEA_EMBEDDED_DISPLAY_CO5300_PRESENT_CS_HELD_STREAM
+          if (first > 16 && layerH > 2 * first && canPipelinePresentRegion(
+              present::fullScreen(layerW, layerH), layerW, layerH)) first = 16;
+#endif
+          const int stop = first + ((std::max(0, bottom - first) / flushChunkRows_) + 1) * flushChunkRows_;
+          if (stop > 2 * flushChunkRows_ && stop < layerH) lastDirtyRow_ = stop - 1;
+        }
       }
-      if (layersValid_ && layerChangeCount_ && layerReady_)
+      // Build from the bottom while the panel task renders the uncached
+      // top normally. Never put a complete multi-plane rebuild on one frame.
+      if (!layersValid_) {
+        warmTop_ = layerH;
+        layerChangeCount_ = 0;
+      }
+      if (warmTop_ && layerChangeCount_ < 48) {
+        const int start = std::max(0, warmTop_ - (single ? 64 : 32));
+        layerChanges_[layerChangeCount_++] = {0, start, layerW - 1, warmTop_ - 1};
+        warmTop_ = start;
+      }
+      layersValid_ = true;
+      if (!layerChangeCount_ && settleTop_ == layerH && restoreTop_ == layerH) return;
+      if (layerReady_)
       {
         for (int j = 0; j < layerChangeCount_; ++j)
           firstChangedRow_ = std::min(firstChangedRow_, layerChanges_[j].y0);
+        firstChangedRow_ = std::min(firstChangedRow_, std::min(settleTop_,restoreTop_));
         if (firstChangedRow_ >= 32)
           return;
         firstChangedRow_ = layerH;
       }
       paintChanges(f);
-      layersValid_ = true;
+    }
+
+    // A tall hairline may be large enough for a blend table on a full
+    // surface but small enough for the native span kernel on every strip.
+    // Keep strip rounding when caching it or repainting a partial clip.
+    void paintLayerCommand(gea::framework::graphics::Canvas &canvas, std::uint16_t *dst,
+                           const present::Rect &clip, const present::Command &c)
+    {
+      if (c.type == LayerType::FillRectRgb565 && c.alpha != 255 && c.verticalRuns.empty()) {
+        const int left = std::max(0, c.x), right = std::min(layerW, c.x + c.w);
+        const int x0 = std::max(left, clip.x0), x1 = std::min(right, clip.x1 + 1);
+        const int y0 = std::max(c.y, clip.y0), y1 = std::min(c.y + c.h, clip.y1 + 1);
+        if (!c.alpha || x0 >= x1 || y0 >= y1) return;
+        if ((x1 - x0) * (y1 - y0) < 48 || right - left < 48) {
+          pixel::ConstBlend565 table;
+          int first = flushChunkRows_;
+#if GEA_EMBEDDED_DISPLAY_CO5300_PRESENT_CS_HELD_STREAM
+          if (first > 16 && layerH > 2 * first && canPipelinePresentRegion(
+              present::fullScreen(layerW, layerH), layerW, layerH)) first = 16;
+#endif
+          for (int y = y0; y < y1; ++y) {
+            const int start = y < first ? 0 : first + (y - first) / flushChunkRows_ * flushChunkRows_;
+            const int stop = std::min(layerH, start ? start + flushChunkRows_ : first);
+            const int h = std::min(stop, c.y + c.h) - std::max(start, c.y);
+            const bool useTable = h * (right - left) >= 48;
+            if (useTable) table.prepare(c.color, c.alpha);
+            for (int x = x0; x < x1; ++x) {
+              auto &p = dst[y * layerW + x];
+              p = useTable ? table.apply(p) : pixel::blendNative(c.color, p, c.alpha);
+            }
+          }
+          return;
+        }
+      }
+      present::rasterCommandRows(canvas, dst, 0, layerW, 0, layerH, layerH, c);
     }
 
     void paintChanges(const present::Frame &f)
     {
       const auto &v = f.commands;
       const auto end = layerEnd_;
+      if (restoreTop_ < layerH) copySuffix(restoreTop_,layerH,true);
+      if (settleTop_ < settleBottom_) {
+        if (cleanSuffix_) {
+          copySuffix(settleTop_,settleBottom_,false);
+          cleanSaved_ = settleTop_;
+        }
+        const present::Rect box{0,settleTop_,layerW-1,settleBottom_-1};
+        gea::framework::graphics::Canvas canvas;
+        for (int plane = 0; plane < (singlePlane_ ? 1 : 3); ++plane) {
+          auto *dst = layerPixels_ + plane * layerSize;
+          canvas.bindPixels(dst,layerW,layerH);
+          canvas.pushClip(0,settleTop_,layerW,settleBottom_-settleTop_);
+          for (auto i = settleCommand_; i < v.size(); ++i)
+            if (touches(box,layerBoxes_[i]))
+              paintLayerCommand(canvas,dst,box,v[i]);
+          canvas.popClip();
+        }
+      }
       for (int j = 0; j < layerChangeCount_; ++j)
       {
         const auto box = layerChanges_[j];
@@ -4924,10 +5651,11 @@ namespace gea::platform::esp32::display
         gea::framework::graphics::Canvas canvas;
         canvas.bindPixels(layerPixels_, layerW, layerH);
         canvas.pushClip(x, y, w, h);
-        for (std::size_t i = 0; i < end; ++i)
-          if (touches(box, layerBoxes_[i]))
-            present::rasterCommandRows(canvas, layerPixels_, 0, layerW, 0, layerH, layerH, v[i]);
+        for (std::size_t i = 0; i < std::min(end, overlayStart_); ++i)
+          if ((!singlePlane_ || !pointPaint(v[i])) && touches(box, layerBoxes_[i]))
+            paintLayerCommand(canvas, layerPixels_, box, v[i]);
         canvas.popClip();
+        if (singlePlane_) continue;
         // A span of equal background pixels only needs one pair of blends.
         // Match the narrow stroke kernel, including its rounding.
         const auto &a = v[end];
@@ -4955,25 +5683,81 @@ namespace gea::platform::esp32::display
           auto *dst = layerPixels_ + variant * layerSize;
           canvas.bindPixels(dst, layerW, layerH);
           canvas.pushClip(x, y, w, h);
-          for (auto i = end + 2; i < v.size(); ++i)
+          for (auto i = end + 2; i < overlayStart_; ++i)
             if (touches(box, layerBoxes_[i]))
-              present::rasterCommandRows(canvas, dst, 0, layerW, 0, layerH, layerH, v[i]);
+              paintLayerCommand(canvas, dst, box, v[i]);
           canvas.popClip();
         }
       }
     }
 
-    bool copyLayer(std::uint16_t *dst, int row, int rows, int width, int left, const present::Frame &f)
+    void paintOverlay(std::uint16_t *dst, int row, int rows, const present::Frame &f, gea::framework::graphics::Canvas &canvas)
+    {
+      if (row + rows <= liveRowsFrom_ || row >= bakedFrom_) return;
+      canvas.bindPixels(dst, layerW, rows);
+      const int visible = std::min(rows,bakedFrom_-row);
+      if (visible < rows) canvas.pushClip(0,0,layerW,visible);
+      for (auto i = overlayStart_; i < f.commands.size(); ++i)
+        if (layerBoxes_[i].y0 < row + visible && layerBoxes_[i].y1 >= row &&
+            !replayPaint(f.commands[i],dst,row,visible))
+          present::rasterCommandRows(canvas, dst, 0, layerW, row, rows, layerH, f.commands[i]);
+      if (row + rows > bakedFrom_) canvas.popClip();
+    }
+
+    bool copyLayer(std::uint16_t *dst, int row, int rows, int width, int left, const present::Frame &f,
+                   gea::framework::graphics::Canvas &canvas)
     {
       if (!layerEnd_ || !layersValid_ || width != layerW || left || rows > kFlushChunkLimit)
         return false;
+      if (row < warmTop_) return false;
       if (row + rows > firstChangedRow_)
       {
         xSemaphoreTake(layerReady_, portMAX_DELAY);
         firstChangedRow_ = layerH;
       }
       const int offset = row * width;
-      std::memcpy(dst, layerPixels_ + offset, width * rows * 2);
+      std::memcpy(dst, layerPixels_ + offset, width * rows * sizeof(*dst));
+
+      if (singlePlane_) {
+        // Replay points on the final surface when unobstructed. At an
+        // intersection, rebuild the small clip in the original order.
+
+        const auto &v=f.commands;
+        for (int k = 0; k < pointCount_; ++k) {
+          const auto i = points_[k];
+          if (i >= overlayStart_) break;
+          const auto box=layerBoxes_[i];
+          if (box.y1<row || box.y0>=row+rows) continue;
+          bool covered=false;
+          for (auto j:layerOrder_)
+            if (j>i && j<overlayStart_ && touches(box,layerBoxes_[j])) {covered=true; break;}
+          if (!covered) {
+            present::rasterCommandRows(canvas,dst,0,width,row,rows,layerH,v[i]);
+            continue;
+          }
+          canvas.pushClip(v[i].x,v[i].y-row,v[i].w,v[i].h);
+          for (std::size_t j=0;j<overlayStart_;++j) {
+            const auto &c = v[j];
+            if (!touches(box, layerBoxes_[j]) || (j > i && pointPaint(c))) continue;
+            const int x0 = std::max(0, c.x), x1 = std::min(width, c.x + c.w);
+            const int y0 = std::max(row, c.y), y1 = std::min(row + rows, c.y + c.h);
+            // Preserve the full strip's blend kernel even inside a tiny clip.
+            if (c.type == LayerType::FillRectRgb565 && c.alpha && c.alpha != 255 &&
+                (x1 - x0) * (y1 - y0) >= 48) {
+              pixel::ConstBlend565 table;
+              table.prepare(c.color, c.alpha);
+              for (int y = std::max(y0, box.y0); y < std::min(y1, box.y1 + 1); ++y)
+                for (int x = std::max(x0, box.x0); x < std::min(x1, box.x1 + 1); ++x) {
+                  auto &p = dst[(y - row) * width + x];
+                  p = table.apply(p);
+                }
+            } else present::rasterCommandRows(canvas, dst, 0, width, row, rows, layerH, c);
+          }
+          canvas.popClip();
+        }
+        paintOverlay(dst, row, rows, f, canvas);
+        return true;
+      }
       std::memset(touched_, 0, ((rows + 31) / 32) * sizeof(touched_[0]));
       for (int i = 0; i < 2; ++i)
       {
@@ -4994,10 +5778,10 @@ namespace gea::platform::esp32::display
               // stroke in painter order. Do not double-blend the top layers.
               const int y = row + dy;
               const present::Rect one{r.x, y, r.x, y};
-              gea::framework::graphics::Canvas single;
+              auto &single = canvas;
               std::uint16_t pixelValue = 0;
               single.bindPixels(&pixelValue, 1, 1);
-              for (std::size_t j = 0; j < f.commands.size(); ++j)
+              for (std::size_t j = 0; j < (y >= bakedFrom_ ? f.commands.size() : overlayStart_); ++j)
               {
                 const auto &c = f.commands[j];
                 if (!c.verticalRuns.empty())
@@ -5027,6 +5811,7 @@ namespace gea::platform::esp32::display
           }
         }
       }
+      paintOverlay(dst, row, rows, f, canvas);
       return true;
     }
     // A column mask keeps all pixels of a short vertical run in one word.
@@ -5078,15 +5863,22 @@ namespace gea::platform::esp32::display
         __rasterCanvas.bindPixels(buffer, width, chunkRows);
         const int __chunkY1 = row + chunkRows - 1;
 #if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT && GEA_EMBEDDED_DISPLAY_LAYER_CACHE
-        if (copyLayer(buffer, row, chunkRows, width, regionX0, frame)) return;
+        if (copyLayer(buffer, row, chunkRows, width, regionX0, frame, __rasterCanvas)) return;
+        const int firstCommand = blendReady_ ? fusedCount_ : blendBackground(buffer, row, chunkRows, width, frame);
+#else
+        constexpr int firstCommand = 0;
 #endif
-        for (std::size_t __ci = 0; __ci < presentCommandCount; __ci++)
+        for (std::size_t __ci = firstCommand; __ci < presentCommandCount; __ci++)
         {
           if (presentCmdRowY1_[__ci] < row || presentCmdRowY0_[__ci] > __chunkY1)
             continue;
           const present::Command &__cmd = frame.commands[__ci];
 #if GEA_EMBEDDED_DISPLAY_PRESENT_SPLIT_LOG
           const int64_t __cs = esp_timer_get_time();
+#endif
+#if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT && GEA_EMBEDDED_DISPLAY_LAYER_CACHE
+          if (width == layerW && !regionX0 && (!layersValid_ || row < warmTop_) && presentScale_ == 1 &&
+              replayPaint(__cmd, buffer, row, chunkRows)) continue;
 #endif
           present::rasterCommandRows(__rasterCanvas, buffer, regionX0, width, row, chunkRows,
                                      platform_display::kHeight, __cmd);
@@ -5376,7 +6168,12 @@ namespace gea::platform::esp32::display
 
         const int64_t slotWaitStartUs = esp_timer_get_time();
         setFlushStage(FlushStage::PresentWaitSlot, row);
+#if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT && GEA_EMBEDDED_DISPLAY_LAYER_CACHE
+        blendReady_ = takeBlend();
+        if (!blendReady_ && xSemaphoreTake(flushSlots_, pdMS_TO_TICKS(1000)) != pdTRUE)
+#else
         if (xSemaphoreTake(flushSlots_, pdMS_TO_TICKS(1000)) != pdTRUE)
+#endif
         {
           ESP_LOGE(kTag, "LCD present timed out waiting for slot");
           closePresentCsStream();
@@ -5391,6 +6188,22 @@ namespace gea::platform::esp32::display
 
         std::uint16_t *buffer = flushBuffers_[flushBufferIndex_];
         flushBufferIndex_ = (flushBufferIndex_ + 1) % flushQueueDepth_;
+#if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT && GEA_EMBEDDED_DISPLAY_LAYER_CACHE
+        // Pipeline the next strip directly into the next DMA buffer. The
+        // other core draws the foreground of the current strip.
+        if (assisting_ && row + chunkRows >= layerH * 7 / 8) finishAssist();
+        if (fusedCount_ && !layersValid_ && layerEnd_ && blendDone_ && presentTask_ &&
+            !drainPresentChunk && width == layerW && totalRows == layerH &&
+            row + chunkRows < layerH && (assisting_ || !presentBusy_.load(std::memory_order_acquire))) {
+          blendSlot_ = flushBufferIndex_;
+          blendStart_ = row + chunkRows;
+          if (assisting_) xSemaphoreGive(blendRequest_);
+          else {
+            blending_.store(&frame, std::memory_order_release);
+            xTaskNotifyGive(presentTask_);
+          }
+        }
+#endif
         setFlushStage(FlushStage::PresentRaster, row);
         const int64_t rasterStartUs = esp_timer_get_time();
         rasterPresentChunkInto(buffer, row, chunkRows, width, frame, presentCommandCount, region.x0);
