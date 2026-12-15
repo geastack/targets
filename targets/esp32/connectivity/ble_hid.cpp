@@ -2310,13 +2310,17 @@ int HidServer::handleGapEvent(struct ble_gap_event *event)
 		break;
 
 	case BLE_GAP_EVENT_REPEAT_PAIRING: {
-		// macOS re-issues an SMP pairing request on a BONDED reconnect in common HOGP
-		// cases. The old handler deleted the bond on EVERY repeat-pairing and forced a
-		// fresh pair -> the macOS dialog popped on every connect and the two sides'
-		// records diverged, so the only recovery was "forget this device" + re-pair.
-		// Fix: if we STILL hold a usable bond for this peer, keep it and let the host
-		// encrypt with the stored LTK (IGNORE). Only delete + RETRY when there is
-		// genuinely no reusable bond (the peer really wiped its keys).
+		// A peer we hold a bond for asks to pair again. Keep the bond (IGNORE)
+		// when the peer still has its side of it:
+		// - the link is already encrypted, so the peer proved it holds the key;
+		// - a HID host: macOS re-issues an SMP pairing request on a BONDED
+		//   reconnect in common HOGP cases, and deleting the bond on every
+		//   repeat-pairing popped the macOS dialog on every connect and let the
+		//   two sides' records diverge.
+		// Otherwise the peer has lost its keys (the user forgot the board on
+		// it): ignoring it would leave it unable to pair, and so locked out of
+		// anything that needs an encrypted link, until the board's bonds were
+		// erased. Drop the stale bond and let it pair again (RETRY).
 		struct ble_gap_conn_desc desc;
 		if (ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc) != 0) {
 			return BLE_GAP_REPEAT_PAIRING_RETRY;
@@ -2324,10 +2328,12 @@ int HidServer::handleGapEvent(struct ble_gap_event *event)
 		struct ble_store_key_sec key_sec = {};
 		key_sec.peer_addr = desc.peer_id_addr;
 		struct ble_store_value_sec value_sec;
-		if (ble_store_read_peer_sec(&key_sec, &value_sec) == 0) {
+		if (ble_store_read_peer_sec(&key_sec, &value_sec) == 0 &&
+		    (desc.sec_state.encrypted || hidServicesRegistered_)) {
 			ESP_LOGI(kTag, "repeat pairing: existing bond found, reusing it (ignore re-pair)");
 			return BLE_GAP_REPEAT_PAIRING_IGNORE;
 		}
+		ESP_LOGI(kTag, "repeat pairing: the peer lost its keys; replacing its bond");
 		ble_store_util_delete_peer(&desc.peer_id_addr);
 		return BLE_GAP_REPEAT_PAIRING_RETRY;
 	}
