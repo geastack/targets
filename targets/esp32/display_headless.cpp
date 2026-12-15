@@ -1,4 +1,9 @@
-// Headless display backend: the board has no panel.
+// Framebuffer backend. An optional asynchronous panel sink consumes the
+// presented surface on slow controllers such as the Heltec E290.
+#ifdef GEA_FRAMEBUFFER_PANEL
+#include "framebuffer_panel.h"
+#include "host/display_orientation.h"
+#endif
 //
 // gea's Display is canvas-backed on every target — the panel driver is what
 // sits *after* the canvas, not under it. That is why the native test host runs
@@ -47,9 +52,14 @@ int gFlushPixels = 0;
 std::uint32_t gOdometerCalls = 0;
 std::uint64_t gOdometerPixels = 0;
 
-constexpr int kWidth = gea::platform::display::kWidth;
-constexpr int kHeight = gea::platform::display::kHeight;
-constexpr std::size_t kPixelCount = static_cast<std::size_t>(kWidth) * static_cast<std::size_t>(kHeight);
+constexpr std::size_t kPixelCount = gea::platform::display::kWidth * gea::platform::display::kHeight;
+#ifdef GEA_FRAMEBUFFER_PANEL
+int surfaceWidth = gea::platform::display::kWidth;
+int surfaceHeight = gea::platform::display::kHeight;
+#else
+constexpr int surfaceWidth = gea::platform::display::kWidth;
+constexpr int surfaceHeight = gea::platform::display::kHeight;
+#endif
 
 // The offscreen surface is the only allocation a headless board makes for
 // display, and it is deliberately PSRAM: internal DRAM on an S3 is the scarce
@@ -70,21 +80,43 @@ void promote(int x0, int y0, int x1, int y1)
 	if (!gPixels || !gPresented) return;
 	x0 = std::max(x0, 0);
 	y0 = std::max(y0, 0);
-	x1 = std::min(x1, kWidth - 1);
-	y1 = std::min(y1, kHeight - 1);
+	x1 = std::min(x1, surfaceWidth - 1);
+	y1 = std::min(y1, surfaceHeight - 1);
 	if (x0 > x1 || y0 > y1) return;
 	const std::size_t run = static_cast<std::size_t>(x1 - x0 + 1);
 	for (int y = y0; y <= y1; ++y) {
-		const std::size_t offset = static_cast<std::size_t>(y) * static_cast<std::size_t>(kWidth) + static_cast<std::size_t>(x0);
+		const std::size_t offset = static_cast<std::size_t>(y) * static_cast<std::size_t>(surfaceWidth) + static_cast<std::size_t>(x0);
 		std::memcpy(gPresented + offset, gPixels + offset, run * sizeof(Pixel));
 	}
 	gFlushPixels += static_cast<int>(run) * (y1 - y0 + 1);
 	gOdometerPixels += static_cast<std::uint64_t>(run) * static_cast<std::uint64_t>(y1 - y0 + 1);
 }
 
+#if defined(GEA_FRAMEBUFFER_PANEL)
+#define GEA_FRAMEBUFFER_INIT() do { if (!framebuffer_panel::init()) return false; } while (0)
+#define GEA_FRAMEBUFFER_PRESENT() framebuffer_panel::present(gPresented)
+#else
+#define GEA_FRAMEBUFFER_INIT() ((void)0)
+#define GEA_FRAMEBUFFER_PRESENT() ((void)0)
+#endif
+
 }  // namespace
 
 namespace gea::platform::display {
+
+#ifdef GEA_FRAMEBUFFER_PANEL
+void applyOrientation(gea::framework::display::DisplayOrientation)
+{
+	using State = gea::framework::display::detail::DisplayOrientationState;
+	surfaceWidth = State::width();
+	surfaceHeight = State::height();
+	if (gPixels) {
+		gCanvas.bindPixels(gPixels, surfaceWidth, surfaceHeight);
+		gCanvas.resetClip();
+	}
+}
+bool autoRotateAllowed() { return false; }
+#endif
 
 bool Display::init()
 {
@@ -92,13 +124,14 @@ bool Display::init()
 	gPixels = allocateSurface();
 	gPresented = allocateSurface();
 	if (!gPixels || !gPresented) {
-		ESP_LOGE(kTag, "offscreen surface allocation failed (%dx%d)", kWidth, kHeight);
+		ESP_LOGE(kTag, "offscreen surface allocation failed (%dx%d)", surfaceWidth, surfaceHeight);
 		return false;
 	}
-	gCanvas.bindPixels(gPixels, kWidth, kHeight);
+	gCanvas.bindPixels(gPixels, surfaceWidth, surfaceHeight);
 	gCanvas.resetClip();
 	gCanvas.setGlobalAlpha(255);
-	ESP_LOGI(kTag, "headless display: %dx%d offscreen canvas, no panel attached", kWidth, kHeight);
+	ESP_LOGI(kTag, "framebuffer: %dx%d canvas", surfaceWidth, surfaceHeight);
+	GEA_FRAMEBUFFER_INIT();
 	return true;
 }
 
@@ -128,8 +161,8 @@ bool Display::copySnapshotRgb565(uint16_t *dst, int pixel_capacity, int *width, 
 	for (std::size_t i = 0; i < kPixelCount; ++i) {
 		dst[i] = gea::framework::graphics::pixel::toRgb565(source[i]);
 	}
-	if (width) *width = kWidth;
-	if (height) *height = kHeight;
+	if (width) *width = surfaceWidth;
+	if (height) *height = surfaceHeight;
 	return true;
 }
 
@@ -171,6 +204,7 @@ void Display::flush()
 		promote(x0, y0, x1, y1);
 		gCanvas.resetDirty();
 	}
+	GEA_FRAMEBUFFER_PRESENT();
 	gFlushTotalUs += esp_timer_get_time() - started;
 }
 
@@ -182,6 +216,7 @@ void Display::flushRects(const DisplayFlushRect *rects, int count, bool)
 	gOdometerCalls++;
 	for (int i = 0; i < count; ++i) promote(rects[i].x0, rects[i].y0, rects[i].x1, rects[i].y1);
 	gCanvas.resetDirty();
+	GEA_FRAMEBUFFER_PRESENT();
 	gFlushTotalUs += esp_timer_get_time() - started;
 }
 
@@ -200,7 +235,7 @@ void Display::flushRectsRasterized(const DisplayFlushRect *rects, int count, Dis
 void Display::rebindCanvasToFramebuffer()
 {
 	if (!gPixels) return;
-	gCanvas.bindPixels(gPixels, kWidth, kHeight);
+	gCanvas.bindPixels(gPixels, surfaceWidth, surfaceHeight);
 }
 
 bool Display::streamRect(int x, int y, int w, int h, DisplayStreamRasterFn raster, void *user)
@@ -208,8 +243,8 @@ bool Display::streamRect(int x, int y, int w, int h, DisplayStreamRasterFn raste
 	if (!raster || w <= 0 || h <= 0 || !gPixels) return false;
 	int x0 = std::max(x, 0);
 	int y0 = std::max(y, 0);
-	int x1 = std::min(x + w - 1, kWidth - 1);
-	int y1 = std::min(y + h - 1, kHeight - 1);
+	int x1 = std::min(x + w - 1, surfaceWidth - 1);
+	int y1 = std::min(y + h - 1, surfaceHeight - 1);
 	if (x0 > x1 || y0 > y1) return true;
 
 	const int width = x1 - x0 + 1;
@@ -217,10 +252,11 @@ bool Display::streamRect(int x, int y, int w, int h, DisplayStreamRasterFn raste
 	// Raster straight into the surface rows: the destination is already a
 	// contiguous, correctly sized region, so no staging buffer is needed.
 	gea::framework::graphics::Canvas region;
-	region.bindPixels(gPixels + static_cast<std::size_t>(y0) * static_cast<std::size_t>(kWidth) + static_cast<std::size_t>(x0),
-	                  width, height, kWidth);
+	region.bindPixels(gPixels + static_cast<std::size_t>(y0) * static_cast<std::size_t>(surfaceWidth) + static_cast<std::size_t>(x0),
+	                  width, height, surfaceWidth);
 	raster(region.pixels(), width, height, x0, y0, user);
 	promote(x0, y0, x1, y1);
+	GEA_FRAMEBUFFER_PRESENT();
 	gFlushCalls++;
 	gOdometerCalls++;
 	gCanvas.resetDirty();
@@ -318,7 +354,7 @@ bool Display::present(const DisplayPresentCommand *commands, int command_count)
 // Flush tuning describes a DMA pipeline this board does not have. The getters
 // still answer, because callers use them to size their own buffers.
 void Display::setFlushConfig(int, int) {}
-int Display::flushChunkRows() { return kHeight; }
+int Display::flushChunkRows() { return surfaceHeight; }
 int Display::flushQueueDepth() { return 1; }
 int Display::flushBufferBytes() { return 0; }
 void Display::setPresentScale(int) {}

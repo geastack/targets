@@ -572,6 +572,14 @@
       "cssDevicePixelRatio": 1,
       "supported": []
     },
+    "esp32-s3-heltec-vision-master-e290": {
+      "cssDevicePixelRatio": 1,
+      "supported": []
+    },
+    "esp32-s3-heltec-vision-master-t190": {
+      "cssDevicePixelRatio": 1,
+      "supported": []
+    },
     "esp32-s3-m5stack-sticks3": {
       "cssDevicePixelRatio": 1.5,
       "supported": []

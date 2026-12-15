@@ -4,6 +4,13 @@ Native embedded build targets for GeaStack. The package ships the ESP32 and
 RP2350 board sources, board catalog, BLE/WiFi OTA clients, and build/flash
 adapter used by the `gea` CLI.
 
+Both `gea setup` and `gea boards add` read the installed `targets.json`.
+For a physical board, set its `board.label`, suggested `board.alias`,
+`board.mcu` and `board.capabilities` in the same entry as the build target.
+The registry key identifies the target. An optional `board.id` preserves
+an older menu selection ID. Composable bases and entries with
+`"board": false` stay out of the physical board picker.
+
 The CLI analyzes application APIs to select camera, networking, and audio
 capabilities. An app that both captures from the microphone and plays audio
 gets acoustic echo cancellation (AEC) and full duplex automatically: the CLI
@@ -86,6 +93,8 @@ where that definition names the display.
 | `esp32-s3-epaper-1.54` | ESP32-S3 | `esp32-s3-epaper-1.54` |  |  |
 | `esp32-s3-lilygo-t5-epaper-4.7` | ESP32-S3 | `esp32-s3-lilygo-t5-epaper-4.7` |  |  |
 | `esp32-m5stack-m5paper` | ESP32 | `esp32-m5stack-m5paper` |  | [README](targets/esp32-classic/m5stack/m5paper/README.md) |
+| `esp32-s3-heltec-vision-master-e290` | ESP32-S3 | `esp32-s3-heltec-vision-master-e290` |  | [README](targets/esp32-s3/heltec/vision-master-e290/README.md) |
+| `esp32-s3-heltec-vision-master-t190` | ESP32-S3 | `esp32-s3-heltec-vision-master-t190` |  | [README](targets/esp32-s3/heltec/vision-master-t190/README.md) |
 | `esp32-s3-m5stack-sticks3` | ESP32-S3 | `esp32-s3-m5stack-sticks3` |  | [README](targets/esp32-s3/m5stack/sticks3/README.md) |
 | `esp32-s3-elecrow-rotary-2.1` | ESP32-S3 | `esp32-s3-elecrow-rotary-2.1` |  |  |
 | `esp32-p4-waveshare-touch-lcd-7` | ESP32-P4 | `esp32-p4-waveshare-touch-lcd-7` |  |  |

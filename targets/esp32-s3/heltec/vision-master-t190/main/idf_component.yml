@@ -1,0 +1,7 @@
+dependencies:
+  RadioLib:
+    git: https://github.com/jgromes/RadioLib.git
+    version: 72be77dafe64ed10d8ade01b59744f684accf21c
+  espressif/esp_codec_dev: '==1.5.11'
+  idf:
+    version: '>=6.0'
