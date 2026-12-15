@@ -558,7 +558,7 @@ private:
 	struct ble_gatt_chr_def midiCharacteristics_[2] = {};
 	struct ble_gatt_chr_def configCharacteristics_[3] = {};  // CTRL, DATA, terminator
 	struct ble_gatt_chr_def otaCharacteristics_[3] = {};  // CTRL, DATA, terminator
-	struct ble_gatt_svc_def gattServices_[8] = {};  // six fixed, the app data service, terminator
+	struct ble_gatt_svc_def gattServices_[8] = {};  // six fixed, the peripheral data channel, terminator
 
 	// ---- config service state (host-task callbacks vs app-task getters) -------
 	// All config buffers are guarded by stateMux_. The doc is what the portal
@@ -1123,7 +1123,7 @@ int HidServer::handleMidiAccess(uint16_t conn_handle, uint16_t attr_handle,
 	return BLE_ATT_ERR_UNLIKELY;
 }
 
-// ---- app data service ------------------------------------------------------
+// ---- peripheral data channel ------------------------------------------------
 
 namespace {
 int hexValue(char c)
