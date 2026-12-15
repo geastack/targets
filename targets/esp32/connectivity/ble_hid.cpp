@@ -398,13 +398,24 @@ private:
 	bool hidServicesRegistered_ = false;
 	// Requested: set by init() on the app task, so the startAdvertising() an app
 	// calls right after it stays off until the host task has taken over.
-	// Pending: the host task is dropping links and rebuilding the table.
+	// Pending: the host task is dropping links and rebuilding the table; it
+	// stays set until the new table has started, and the app task reads it.
 	volatile bool hidRegistrationRequested_ = false;
-	bool hidRegistrationPending_ = false;
+	volatile bool hidRegistrationPending_ = false;
 	struct ble_npl_event hidRegistrationEvent_ = {};
+	// Looks again while the rebuild waits: NimBLE can hold a link no event of
+	// ours reports, or restart advertising on its own, and then nothing would.
+	struct ble_npl_callout hidRegistrationRetry_ = {};
+	static constexpr uint32_t kHidRegistrationRetryMs = 250;
 	bool hidRegistrationEventInited_ = false;
 	void requestHidRegistration();
 	static void hidRegistrationTrampoline(struct ble_npl_event *ev);
+	static void hidRegistrationRetryTrampoline(struct ble_npl_event *ev);
+	void dropStaleLinks();
+	// Tells bonded hosts when the table differs from the one they last saw (a
+	// HID app's has two more services, so every later handle moves); they
+	// cache it and would otherwise use stale handles. Kept in NVS across boots.
+	void noteGattLayout();
 	void beginHidRegistration();
 	void finishHidRegistration();
 	void resumeAfterHidRegistration();
@@ -1866,6 +1877,7 @@ void HidServer::requestHidRegistration()
 	hidRegistrationRequested_ = true;
 	if (!hidRegistrationEventInited_) {
 		ble_npl_event_init(&hidRegistrationEvent_, hidRegistrationTrampoline, this);
+		ble_npl_callout_init(&hidRegistrationRetry_, nimble_port_get_dflt_eventq(), hidRegistrationRetryTrampoline, this);
 		hidRegistrationEventInited_ = true;
 	}
 	ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &hidRegistrationEvent_);
@@ -1875,6 +1887,30 @@ void HidServer::hidRegistrationTrampoline(struct ble_npl_event *ev)
 {
 	auto *self = static_cast<HidServer *>(ble_npl_event_get_arg(ev));
 	if (self) self->beginHidRegistration();
+}
+
+// Host task, from the retry callout: begin again (it stops an advertisement
+// NimBLE restarted and drops the links again) while the rebuild still waits.
+void HidServer::hidRegistrationRetryTrampoline(struct ble_npl_event *ev)
+{
+	auto *self = static_cast<HidServer *>(ble_npl_event_get_arg(ev));
+	if (self && self->hidRegistrationPending_) self->beginHidRegistration();
+}
+
+// Host task. Forgets links NimBLE no longer has: a link it dropped without a
+// DISCONNECT event (its connection re-attempt) would hold the rebuild forever.
+void HidServer::dropStaleLinks()
+{
+	uint16_t handles[kMaxLinks];
+	int n = 0;
+	portENTER_CRITICAL(&stateMux_);
+	for (int i = 0; i < linkCount_ && n < kMaxLinks; i++) handles[n++] = links_[i].handle;
+	portEXIT_CRITICAL(&stateMux_);
+	for (int i = 0; i < n; i++) {
+		if (ble_gap_conn_find(handles[i], nullptr) == 0) continue;
+		ESP_LOGW(kTag, "forgetting link %u, which NimBLE no longer has", handles[i]);
+		linkRemove(handles[i]);
+	}
 }
 
 // Host task. Stops advertising, scanning and any connect in flight, and drops
@@ -1919,11 +1955,19 @@ void HidServer::beginHidRegistration()
 void HidServer::finishHidRegistration()
 {
 	if (!hidRegistrationPending_) return;
-	if (linkCount_ > 0 || ble_gap_adv_active() || ble_gap_disc_active() || ble_gap_conn_active()) return;
-	int rc = ble_gatts_reset();
-	if (rc == BLE_HS_EBUSY) return;
-	hidRegistrationPending_ = false;
+	dropStaleLinks();
+	int rc = BLE_HS_EBUSY;
+	if (linkCount_ == 0 && !ble_gap_adv_active() && !ble_gap_disc_active() && !ble_gap_conn_active()) rc = ble_gatts_reset();
+	if (rc == BLE_HS_EBUSY) {
+		// The DISCONNECT and CONNECT-failed events call this again, but a link
+		// NimBLE holds before its CONNECT event, or an advertisement it
+		// restarted itself, may send none: look again shortly as well.
+		ble_npl_callout_reset(&hidRegistrationRetry_, ble_npl_time_ms_to_ticks32(kHidRegistrationRetryMs));
+		return;
+	}
+	ble_npl_callout_stop(&hidRegistrationRetry_);
 	if (rc != 0) {
+		hidRegistrationPending_ = false;
 		ESP_LOGE(kTag, "ble_gatts_reset failed: %d; HID not added", rc);
 		resumeAfterHidRegistration();
 		return;
@@ -1942,11 +1986,35 @@ void HidServer::finishHidRegistration()
 	const int startRc = ble_gatts_start();
 	if (startRc != 0) {
 		ESP_LOGE(kTag, "ble_gatts_start failed: %d", startRc);
-	} else if (rc == 0) {
-		hidServicesRegistered_ = true;
-		ESP_LOGI(kTag, "HID and battery services added");
+	} else {
+		if (rc == 0) {
+			hidServicesRegistered_ = true;
+			ESP_LOGI(kTag, "HID and battery services added");
+		}
+		noteGattLayout();
 	}
+	// Only now: advertising started while the table is being rebuilt makes the
+	// GAP/GATT re-add assert, or leaves the board with no table at all.
+	hidRegistrationPending_ = false;
 	resumeAfterHidRegistration();
+}
+
+void HidServer::noteGattLayout()
+{
+	// 1: with the HID and battery services, 2: without them, 3: an extension's.
+	const uint8_t layout = extServicesRegistered_ ? 3 : (hidServicesRegistered_ ? 1 : 2);
+	nvs_handle_t nvs;
+	if (nvs_open("gea_ble", NVS_READWRITE, &nvs) != ESP_OK) return;
+	uint8_t last = 0;
+	const bool known = nvs_get_u8(nvs, "gatt_layout", &last) == ESP_OK;
+	if (!known || last != layout) {
+		// Bonded hosts that subscribed to Service Changed get the indication
+		// now, or when they next connect (NimBLE stores the flag per bond).
+		if (known) ble_svc_gatt_changed(0x0001, 0xFFFF);
+		nvs_set_u8(nvs, "gatt_layout", layout);
+		nvs_commit(nvs);
+	}
+	nvs_close(nvs);
 }
 
 // Host task. Advertising, and a scan or connect the app asked for meanwhile
@@ -2758,6 +2826,9 @@ void HidServer::onSync()
 		ESP_LOGE(kTag, "ble_hs_util_ensure_addr failed: %d", rc);
 		return;
 	}
+	// The host start registered the table: tell bonded hosts if it is not the
+	// one they saw last boot.
+	noteGattLayout();
 
 	hostSynced_ = true;
 	if (enabled_) startAdvertising();
