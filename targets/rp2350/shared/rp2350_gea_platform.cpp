@@ -2529,7 +2529,7 @@ void HidBackend::startAdvertising() {}
 void HidBackend::stopAdvertising() {}
 bool HidBackend::connected() { return false; }
 bool HidBackend::bound() { return false; }
-bool HidBackend::peripheralChannelOpen(const std::string &, const std::string &, const std::string &) { return false; }
+bool HidBackend::peripheralChannelOpen(const std::string &, const std::string &, const std::string &, const std::string &) { return false; }
 void HidBackend::peripheralChannelClose() {}
 bool HidBackend::peripheralChannelBound() { return false; }
 bool HidBackend::peripheralChannelSend(const std::vector<std::uint8_t> &) { return false; }

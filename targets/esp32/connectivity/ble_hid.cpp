@@ -70,6 +70,7 @@ std::uint32_t dmaLargest();
 namespace gea::targets::esp32::ble {
 
 namespace hid = gea::framework::bluetooth::hid;
+using gea::framework::bluetooth::PeripheralChannelSecurity;
 using std::intptr_t;
 using std::uint16_t;
 using std::uint8_t;
@@ -114,7 +115,8 @@ public:
 	// it is registered at the start; opened after (BLE OTA at boot, or an
 	// earlier app), the table is rebuilt to add or replace it. Closing leaves
 	// it registered but inert until the next open.
-	bool peripheralChannelOpen(const char *service, const char *notify, const char *write) override;
+	bool peripheralChannelOpen(const char *service, const char *notify, const char *write,
+	                           PeripheralChannelSecurity security) override;
 	void peripheralChannelClose() override;
 	bool peripheralChannelBound() const override;
 	bool peripheralChannelSend(const uint8_t *bytes, int length) override;
@@ -489,17 +491,29 @@ private:
 	// UUID triples are service, notify, write. Registered: in the live table,
 	// with these UUIDs (the host task writes both). Building: a rebuild is
 	// adding a table with these. Pending: a rebuild is to apply these.
+	// A channel's service is its three UUIDs and the security its two
+	// characteristics demand; another security is another service.
+	struct PeripheralSpec {
+		ble_uuid128_t uuids[3] = {};
+		PeripheralChannelSecurity security = PeripheralChannelSecurity::Open;
+	};
+	static bool specEqual(const PeripheralSpec &a, const PeripheralSpec &b);
+	PeripheralSpec peripheralDefinedSpec() const;
+	PeripheralChannelSecurity peripheralSecurity_ = PeripheralChannelSecurity::Open;  // defined
 	bool peripheralRegistered_ = false;
-	ble_uuid128_t peripheralRegisteredUuids_[3] = {};
+	PeripheralSpec peripheralRegisteredSpec_;
 	bool peripheralBuilding_ = false;
-	ble_uuid128_t peripheralBuildingUuids_[3] = {};
+	PeripheralSpec peripheralBuildingSpec_;
 	bool peripheralPending_ = false;
-	ble_uuid128_t peripheralPendingUuids_[3] = {};
+	PeripheralSpec peripheralPendingSpec_;
 	bool peripheralOpen_ = false;
 	// Opens once a rebuild has registered peripheralWanted_: until then the
 	// table may still hold an earlier app's service.
 	bool peripheralOpenPending_ = false;
-	ble_uuid128_t peripheralWanted_[3] = {};
+	PeripheralSpec peripheralWanted_;
+	// Whether this link meets the registered channel's security (host task or
+	// app task; asks NimBLE).
+	bool peripheralLinkQualifies(uint16_t conn, PeripheralChannelSecurity security) const;
 	ble_uuid128_t peripheralServiceUuid_ = {};
 	ble_uuid128_t peripheralNotifyUuid_ = {};
 	ble_uuid128_t peripheralWriteUuid_ = {};
@@ -520,7 +534,7 @@ private:
 	void peripheralSubscribe(uint16_t conn, bool on);
 	void peripheralNotePeerLocked(uint16_t conn);
 	void peripheralForgetLink(uint16_t conn);
-	void peripheralDefine(const ble_uuid128_t uuids[3]);
+	void peripheralDefine(const PeripheralSpec &spec);
 	bool peripheralSetInTable(bool on);
 	// Host task, after an open or a close: drops the closed channel's peers
 	// and restarts advertising so the scan response follows the open state.
@@ -1154,14 +1168,45 @@ bool uuidOnSigBase(const ble_uuid128_t &uuid)
 }
 }  // namespace
 
-// Fills in the service definition for these UUIDs. Only while the table does
+bool HidServer::specEqual(const PeripheralSpec &a, const PeripheralSpec &b)
+{
+	return a.security == b.security && uuidEqual(a.uuids[0], b.uuids[0]) && uuidEqual(a.uuids[1], b.uuids[1]) &&
+	       uuidEqual(a.uuids[2], b.uuids[2]);
+}
+
+HidServer::PeripheralSpec HidServer::peripheralDefinedSpec() const
+{
+	PeripheralSpec spec;
+	spec.uuids[0] = peripheralServiceUuid_;
+	spec.uuids[1] = peripheralNotifyUuid_;
+	spec.uuids[2] = peripheralWriteUuid_;
+	spec.security = peripheralSecurity_;
+	return spec;
+}
+
+// Fills in the service definition for this spec. Only while the table does
 // not hold it: before the host starts, or in a rebuild between its reset and
 // its re-add (the registered attributes point at these UUIDs).
-void HidServer::peripheralDefine(const ble_uuid128_t uuids[3])
+void HidServer::peripheralDefine(const PeripheralSpec &spec)
 {
-	peripheralServiceUuid_ = uuids[0];
-	peripheralNotifyUuid_ = uuids[1];
-	peripheralWriteUuid_ = uuids[2];
+	peripheralServiceUuid_ = spec.uuids[0];
+	peripheralNotifyUuid_ = spec.uuids[1];
+	peripheralWriteUuid_ = spec.uuids[2];
+	peripheralSecurity_ = spec.security;
+
+	// The stack enforces the security: a write, or a subscription (the notify
+	// characteristic's CCCD write), from a link below it is refused with
+	// Insufficient Encryption / Authentication.
+	ble_gatt_chr_flags notifyFlags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY;
+	ble_gatt_chr_flags writeFlags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP;
+	if (spec.security == PeripheralChannelSecurity::Encrypted) {
+		notifyFlags |= BLE_GATT_CHR_F_READ_ENC | BLE_GATT_CHR_F_NOTIFY_INDICATE_ENC;
+		writeFlags |= BLE_GATT_CHR_F_WRITE_ENC;
+	} else if (spec.security == PeripheralChannelSecurity::Authenticated) {
+		notifyFlags |= BLE_GATT_CHR_F_READ_ENC | BLE_GATT_CHR_F_READ_AUTHEN | BLE_GATT_CHR_F_NOTIFY_INDICATE_ENC |
+		               BLE_GATT_CHR_F_NOTIFY_INDICATE_AUTHEN;
+		writeFlags |= BLE_GATT_CHR_F_WRITE_ENC | BLE_GATT_CHR_F_WRITE_AUTHEN;
+	}
 
 	// Read on the notify characteristic returns nothing; it is there so a
 	// client that reads before subscribing does not get an error.
@@ -1170,7 +1215,7 @@ void HidServer::peripheralDefine(const ble_uuid128_t uuids[3])
 		.access_cb = peripheralAccessCallback,
 		.arg = nullptr,
 		.descriptors = nullptr,
-		.flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY,
+		.flags = notifyFlags,
 		.min_key_size = 0,
 		.val_handle = &peripheralNotifyHandle_,
 	};
@@ -1179,7 +1224,7 @@ void HidServer::peripheralDefine(const ble_uuid128_t uuids[3])
 		.access_cb = peripheralAccessCallback,
 		.arg = nullptr,
 		.descriptors = nullptr,
-		.flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP,
+		.flags = writeFlags,
 		.min_key_size = 0,
 		.val_handle = &peripheralWriteHandle_,
 	};
@@ -1210,9 +1255,20 @@ bool HidServer::peripheralSetInTable(bool on)
 	return false;
 }
 
-bool HidServer::peripheralChannelOpen(const char *service, const char *notify, const char *write)
+bool HidServer::peripheralChannelOpen(const char *service, const char *notify, const char *write,
+                                      PeripheralChannelSecurity security)
 {
-	ble_uuid128_t uuids[3];
+	// Authenticated pairing needs a way to confirm the pairing (a passkey the
+	// board shows or the user enters); this board pairs with no input or
+	// output (Just Works), so it cannot enforce it and registers nothing.
+	if (security == PeripheralChannelSecurity::Authenticated) {
+		ESP_LOGE(kTag, "peripheral.channel.open(): this board cannot do authenticated pairing");
+		return false;
+	}
+	if (security != PeripheralChannelSecurity::Open && security != PeripheralChannelSecurity::Encrypted) return false;
+	PeripheralSpec spec;
+	spec.security = security;
+	ble_uuid128_t *uuids = spec.uuids;
 	if (!parseUuid128(service, uuids[0]) || !parseUuid128(notify, uuids[1]) || !parseUuid128(write, uuids[2])) {
 		ESP_LOGE(kTag, "peripheral.channel.open(): expected three 128-bit UUIDs");
 		return false;
@@ -1229,9 +1285,7 @@ bool HidServer::peripheralChannelOpen(const char *service, const char *notify, c
 		ESP_LOGE(kTag, "peripheral.channel.open(): the service UUID is a standard or a built-in service's");
 		return false;
 	}
-	const auto same = [&](const ble_uuid128_t *other) {
-		return uuidEqual(uuids[0], other[0]) && uuidEqual(uuids[1], other[1]) && uuidEqual(uuids[2], other[2]);
-	};
+	const auto same = [&](const PeripheralSpec &other) { return specEqual(spec, other); };
 
 	if (!nimblePortInited_) {
 		// Bluetooth has not started this boot: init() registers the service.
@@ -1242,9 +1296,9 @@ bool HidServer::peripheralChannelOpen(const char *service, const char *notify, c
 			ESP_LOGE(kTag, "peripheral.channel.open(): another channel is open; close() it first");
 			return false;
 		}
-		peripheralDefine(uuids);
+		peripheralDefine(spec);
 		portENTER_CRITICAL(&stateMux_);
-		for (int i = 0; i < 3; i++) peripheralWanted_[i] = uuids[i];
+		peripheralWanted_ = spec;
 		peripheralOpen_ = true;
 		portEXIT_CRITICAL(&stateMux_);
 		return true;
@@ -1258,19 +1312,19 @@ bool HidServer::peripheralChannelOpen(const char *service, const char *notify, c
 	if (peripheralOpen_ || peripheralOpenPending_) {
 		other = !same(peripheralWanted_);
 	} else {
-		const ble_uuid128_t *coming = peripheralPending_  ? peripheralPendingUuids_
-		                            : peripheralBuilding_ ? peripheralBuildingUuids_
-		                            : peripheralRegistered_ ? peripheralRegisteredUuids_
-		                                                    : nullptr;
-		for (int i = 0; i < 3; i++) peripheralWanted_[i] = uuids[i];
-		if (coming && same(coming) && !peripheralPending_ && !peripheralBuilding_) {
+		const PeripheralSpec *coming = peripheralPending_    ? &peripheralPendingSpec_
+		                             : peripheralBuilding_   ? &peripheralBuildingSpec_
+		                             : peripheralRegistered_ ? &peripheralRegisteredSpec_
+		                                                     : nullptr;
+		peripheralWanted_ = spec;
+		if (coming && same(*coming) && !peripheralPending_ && !peripheralBuilding_) {
 			// The table already holds this service (an earlier app opened it).
 			peripheralOpen_ = true;
 			peripheralOpenedLocked();
 			opened = true;
 		} else {
-			if (!coming || !same(coming)) {
-				for (int i = 0; i < 3; i++) peripheralPendingUuids_[i] = uuids[i];
+			if (!coming || !same(*coming)) {
+				peripheralPendingSpec_ = spec;
 				peripheralPending_ = true;
 				rebuild = true;
 			}
@@ -1418,12 +1472,20 @@ bool HidServer::peripheralChannelSend(const uint8_t *bytes, int length)
 	uint16_t conns[kPeripheralSubscribersMax];
 	int n = 0;
 	portENTER_CRITICAL(&stateMux_);
+	const PeripheralChannelSecurity security = peripheralRegisteredSpec_.security;
 	if (peripheralOpen_) {
 		for (uint16_t conn : peripheralSubscribers_) {
 			if (conn != kNoConn) conns[n++] = conn;
 		}
 	}
 	portEXIT_CRITICAL(&stateMux_);
+	// The stack refused subscriptions from links below the channel's
+	// security; this drops any that got past it.
+	int qualified = 0;
+	for (int i = 0; i < n; i++) {
+		if (peripheralLinkQualifies(conns[i], security)) conns[qualified++] = conns[i];
+	}
+	n = qualified;
 	if (n == 0) return false;
 	for (int i = 0; i < n; i++) {
 		const int mtu = ble_att_mtu(conns[i]);
@@ -1450,6 +1512,14 @@ std::vector<uint8_t> HidServer::peripheralChannelRead()
 	return std::vector<uint8_t>(bytes, bytes + length);
 }
 
+bool HidServer::peripheralLinkQualifies(uint16_t conn, PeripheralChannelSecurity security) const
+{
+	if (security == PeripheralChannelSecurity::Open) return true;
+	struct ble_gap_conn_desc desc;
+	if (ble_gap_conn_find(conn, &desc) != 0 || !desc.sec_state.encrypted) return false;
+	return security != PeripheralChannelSecurity::Authenticated || desc.sec_state.authenticated;
+}
+
 int HidServer::handlePeripheralAccess(uint16_t conn_handle, uint16_t attr_handle,
                                       struct ble_gatt_access_ctxt *ctxt, void *arg)
 {
@@ -1463,6 +1533,12 @@ int HidServer::handlePeripheralAccess(uint16_t conn_handle, uint16_t attr_handle
 		uint16_t length = 0;
 		if (OS_MBUF_PKTLEN(ctxt->om) > sizeof(data)) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
 		if (ble_hs_mbuf_to_flat(ctxt->om, data, sizeof(data), &length) != 0) return BLE_ATT_ERR_UNLIKELY;
+		// The stack checked the link against the characteristic's flags
+		// already; this is the same rule, should a write get past it.
+		if (!peripheralLinkQualifies(conn_handle, peripheralSecurity_)) {
+			return peripheralSecurity_ == PeripheralChannelSecurity::Authenticated ? BLE_ATT_ERR_INSUFFICIENT_AUTHEN
+			                                                                       : BLE_ATT_ERR_INSUFFICIENT_ENC;
+		}
 		portENTER_CRITICAL(&stateMux_);
 		if (!peripheralOpen_ || peripheralDroppedLocked(conn_handle)) {
 			// Closed, or a closed channel's peer: nothing is kept for the next app.
@@ -2491,9 +2567,7 @@ void HidServer::finishHidRegistration()
 		const bool dropped = peripheralPending_;
 		peripheralPending_ = false;
 		if (peripheralOpenPending_) {
-			peripheralOpen_ = peripheralRegistered_ && uuidEqual(peripheralRegisteredUuids_[0], peripheralWanted_[0]) &&
-			                  uuidEqual(peripheralRegisteredUuids_[1], peripheralWanted_[1]) &&
-			                  uuidEqual(peripheralRegisteredUuids_[2], peripheralWanted_[2]);
+			peripheralOpen_ = peripheralRegistered_ && specEqual(peripheralRegisteredSpec_, peripheralWanted_);
 			if (peripheralOpen_) peripheralOpenedLocked();
 			peripheralOpenPending_ = false;
 		}
@@ -2510,21 +2584,19 @@ void HidServer::finishHidRegistration()
 	// earlier count covered.
 	// A channel's new UUIDs are applied now, between the reset and the re-add:
 	// the registered attributes pointed at the old ones.
-	ble_uuid128_t pendingUuids[3];
+	PeripheralSpec pendingSpec;
+	const PeripheralSpec definedSpec = peripheralDefinedSpec();
 	portENTER_CRITICAL(&stateMux_);
 	const bool newChannel = peripheralPending_;
 	if (newChannel) {
-		for (int i = 0; i < 3; i++) pendingUuids[i] = peripheralPendingUuids_[i];
+		pendingSpec = peripheralPendingSpec_;
 		peripheralPending_ = false;
 	}
 	peripheralRegistered_ = false;
 	peripheralBuilding_ = newChannel || peripheralEnabled_;
-	for (int i = 0; i < 3; i++) {
-		peripheralBuildingUuids_[i] = newChannel ? pendingUuids[i]
-		                            : (i == 0 ? peripheralServiceUuid_ : i == 1 ? peripheralNotifyUuid_ : peripheralWriteUuid_);
-	}
+	peripheralBuildingSpec_ = newChannel ? pendingSpec : definedSpec;
 	portEXIT_CRITICAL(&stateMux_);
-	if (newChannel) peripheralDefine(pendingUuids);
+	if (newChannel) peripheralDefine(pendingSpec);
 	ble_svc_gap_init();
 	ble_svc_gatt_init();
 	// Each attempt adds less than the one before: the table asked for, then
@@ -2576,18 +2648,15 @@ void HidServer::finishHidRegistration()
 		peripheralWriteHandle_ = 0;
 	}
 	bool opened = false, stillPending = false;
+	const PeripheralSpec builtSpec = peripheralDefinedSpec();
 	portENTER_CRITICAL(&stateMux_);
 	peripheralBuilding_ = false;
 	peripheralRegistered_ = registered;
-	peripheralRegisteredUuids_[0] = peripheralServiceUuid_;
-	peripheralRegisteredUuids_[1] = peripheralNotifyUuid_;
-	peripheralRegisteredUuids_[2] = peripheralWriteUuid_;
+	peripheralRegisteredSpec_ = builtSpec;
 	// An open waiting for this table opens now, if the table holds the service
 	// it asked for. One that asked for another since waits for its rebuild.
 	if (peripheralOpenPending_ && !peripheralPending_) {
-		peripheralOpen_ = registered && uuidEqual(peripheralRegisteredUuids_[0], peripheralWanted_[0]) &&
-		                  uuidEqual(peripheralRegisteredUuids_[1], peripheralWanted_[1]) &&
-		                  uuidEqual(peripheralRegisteredUuids_[2], peripheralWanted_[2]);
+		peripheralOpen_ = registered && specEqual(peripheralRegisteredSpec_, peripheralWanted_);
 		if (peripheralOpen_) peripheralOpenedLocked();
 		opened = peripheralOpen_;
 		peripheralOpenPending_ = false;
@@ -2610,13 +2679,16 @@ void HidServer::noteGattLayout()
 	// 1: with the HID and battery services, 2: without them, 3: an extension's.
 	const uint8_t layout = extServicesRegistered_ ? 3 : (hidServicesRegistered_ ? 1 : 2);
 	// The peripheral data channel's service, last in the table: 0 without it,
-	// else a hash of its three UUIDs (an app's other channel is other GATT).
+	// else a hash of its three UUIDs and its security (an app's other channel
+	// is other GATT).
 	uint32_t channel = 0;
 	if (peripheralRegistered_) {
 		channel = 2166136261u;  // FNV-1a
 		for (const ble_uuid128_t *uuid : {&peripheralServiceUuid_, &peripheralNotifyUuid_, &peripheralWriteUuid_}) {
 			for (uint8_t byte : uuid->value) channel = (channel ^ byte) * 16777619u;
 		}
+		// The security changes the characteristics' permissions.
+		channel = (channel ^ static_cast<uint8_t>(peripheralSecurity_)) * 16777619u;
 		channel |= 1;
 	}
 	nvs_handle_t nvs;
@@ -3705,11 +3777,10 @@ void HidServer::init(const char *device_name, uint16_t appearance, const char *m
 		ble_svc_gap_device_appearance_set(appearance_);
 		countedHid_ = hidServicesRegistered_;
 		countedChannel_ = channel;
+		const PeripheralSpec registeredSpec = peripheralDefinedSpec();
 		portENTER_CRITICAL(&stateMux_);
 		peripheralRegistered_ = channel;
-		peripheralRegisteredUuids_[0] = peripheralServiceUuid_;
-		peripheralRegisteredUuids_[1] = peripheralNotifyUuid_;
-		peripheralRegisteredUuids_[2] = peripheralWriteUuid_;
+		peripheralRegisteredSpec_ = registeredSpec;
 		peripheralOpen_ = peripheralOpen_ && channel;
 		portEXIT_CRITICAL(&stateMux_);
 		nimblePortInited_ = true;
