@@ -84,3 +84,29 @@ last packet's RSSI. `rx_irq` preserves flags before RadioLib clears them.
 with the same status. Compare `rx`, `accepted` and `delivered` to distinguish
 a received frame, inbox admission and application retrieval. The sender's
 `tx` counter only records local transmission completion.
+
+## QuickLink I²C
+
+```ts
+import I2C from 'embedded:io/i2c'
+
+// Example for an attached BME280 at 0x76.
+const sensor = new I2C(0x76)
+try {
+  const id = sensor.readRegister(0xd0)
+  const samples = sensor.readRegisters(0xf7, 8)
+} finally {
+  sensor.close()
+}
+```
+
+The synchronous ECMA-419 subset also exports `I2C` from `@geastack/core`.
+Use `readRegister` for one byte, `readRegisters` for a Uint8Array and
+`writeRegister(register, value)` for a one-byte write. These helpers use
+8-bit register addresses. For custom protocols use `writeRead` directly.
+`new I2C(0x76)` is shorthand for `new I2C({ address: 0x76 })`.
+Omit both pins to use QuickLink at 100 kHz, or pass `data`, `clock` and `hz`.
+Use Uint8Array views for writes and in-place reads. A numeric read length
+returns an ArrayBuffer. Use `writeRead` for repeated START. Standalone
+`stop: false` transactions and I2C.Async are unsupported. Close devices
+before cutting power. The example sensor is external.

@@ -34,3 +34,5 @@ gea::platform::i2c::Bus gea::platform::i2c::Bus::primary()
 	ESP_LOGI(kTag, "I2C ready SDA=%d SCL=%d", static_cast<int>(config.sda_io_num), static_cast<int>(config.scl_io_num));
 	return Bus(primaryBus);
 }
+
+#include "../../../../esp32/board/i2c_routes.h"

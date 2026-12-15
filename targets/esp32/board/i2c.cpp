@@ -44,3 +44,5 @@ gea::platform::i2c::Bus gea::platform::i2c::Bus::primary() {
 	ESP_LOGI(TAG, "I2C bus ready (SDA=%d, SCL=%d)", static_cast<int>(kSdaPin), static_cast<int>(kSclPin));
 	return Bus(primary_bus);
 }
+
+#include "i2c_routes.h"

@@ -32,3 +32,7 @@ i2c_master_bus_handle_t gea::platform::elecrow::auxiliaryI2c()
   static const auto handle = openBus(I2C_NUM_1, board::auxiliaryI2c.sda, board::auxiliaryI2c.scl);
   return handle;
 }
+
+#define GEA_AUX_I2C_BUS gea::platform::elecrow::auxiliaryI2c
+
+#include "../../../../esp32/board/i2c_routes.h"
