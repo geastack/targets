@@ -327,13 +327,11 @@ endif()
 set(GEA_EMBEDDED_NETWORK_SOURCES
     "${GEA_EMBEDDED_ROOT}/targets/esp32/connectivity/diagnostics_transport_offline.cpp")
 set(GEA_EMBEDDED_NETWORK_REQUIRES "")
-set(GEA_EMBEDDED_RTC_SOURCES "")
 if(GEA_EMBEDDED_CAPABILITY_NETWORK)
     set(GEA_EMBEDDED_NETWORK_SOURCES
         "${GEA_EMBEDDED_ROOT}/targets/esp32/connectivity/diagnostics_transport.cpp"
         "${GEA_EMBEDDED_ROOT}/targets/esp32/connectivity/wifi.cpp"
         "${GEA_EMBEDDED_ROOT}/targets/esp32/services/ota.cpp")
-    list(APPEND GEA_EMBEDDED_RTC_SOURCES "${GEA_HOST}/host/rtc_esp.cpp")
     list(APPEND GEA_EMBEDDED_NETWORK_REQUIRES
         lwip esp_wifi esp_http_server esp_http_client esp-tls app_update esp_netif esp_event)
 else()
@@ -376,7 +374,7 @@ else()
     # reference the AudioSystem backend unconditionally; satisfy those symbols
     # with no-op stubs when the app carries no audio capability.
     list(APPEND GEA_EMBEDDED_AUDIO_SOURCES
-        "${GEA_EMBEDDED_ROOT}/targets/esp32/services/audio_runtime_stub.cpp")
+        ${GEA_FW_AUDIO_STUB_SOURCES})
     list(APPEND GEA_EMBEDDED_CAPABILITY_COMPILE_DEFINITIONS GEA_EMBEDDED_AUDIO_UNUSED=1)
 endif()
 
@@ -442,7 +440,6 @@ idf_component_register(
         # (resolved via node_modules, shared with the web build).
         ${GEA_FW_APP_SENSITIVE_SOURCES}
         # esp32-specific host shims (generic host + services come from the manifest):
-        ${GEA_EMBEDDED_RTC_SOURCES}
         "${GEA_EMBEDDED_ROOT}/targets/esp32/services/app_runner.cpp"
         "${GEA_EMBEDDED_ROOT}/targets/esp32/services/app_state.cpp"
         "${GEA_EMBEDDED_ROOT}/targets/esp32/services/battery_service.cpp"

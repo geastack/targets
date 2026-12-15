@@ -423,20 +423,6 @@ else()
     )
 endif()
 
-# RTC is independently excludable for apps that only need HTTP/Wi-Fi.
-set(_GEA_BOARD_RTC_ENABLED 1)
-if(DEFINED GEA_EMBEDDED_CAPABILITY_RTC
-        AND NOT "${GEA_EMBEDDED_CAPABILITY_RTC}" STREQUAL "")
-    set(_GEA_BOARD_RTC_ENABLED "${GEA_EMBEDDED_CAPABILITY_RTC}")
-elseif(DEFINED CACHE{GEA_EMBEDDED_CAPABILITY_RTC})
-    set(_GEA_BOARD_RTC_ENABLED "$CACHE{GEA_EMBEDDED_CAPABILITY_RTC}")
-endif()
-if(GEA_EMBEDDED_CAPABILITY_NETWORK AND _GEA_BOARD_RTC_ENABLED)
-    set(GEA_BOARD_NETWORK_SOURCES "${GEA_HOST}/host/rtc_esp.cpp")
-else()
-    set(GEA_BOARD_NETWORK_SOURCES "")
-endif()
-
 # services/ota.cpp is the HTTP OTA server and needs esp_http_server; the image
 # writer beside it is transport-agnostic and is what BLE OTA streams into, so
 # it follows OTA rather than the network.
@@ -475,7 +461,6 @@ idf_component_register(
         "${GEA_EMBEDDED_ROOT}/targets/esp32/services/device_control.cpp"
         "${GEA_EMBEDDED_ROOT}/targets/esp32/services/frame_scheduler.cpp"
         "${GEA_EMBEDDED_ROOT}/targets/esp32/services/memory.cpp"
-        ${GEA_BOARD_NETWORK_SOURCES}
         ${GEA_BOARD_OTA_SOURCES}
         "${GEA_EMBEDDED_ROOT}/targets/esp32/services/storage_service.cpp"
         ${GEA_EMBEDDED_BLE_SOURCES}

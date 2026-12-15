@@ -15,6 +15,12 @@ per-capability environment variables. Each ESP32 target keeps optional SDK
 dependencies in `main/gea-dependencies.json`; the CLI generates an IDF
 dependency component containing only the selected SDKs.
 
+WebRTC is shared by all ESP32 boards. When an app uses
+`RTCPeerConnection`, the build adds `targets/esp32/optional/gea_webrtc`
+before IDF resolves dependencies. That component owns the peer and Opus
+versions and enables lwIP IPv6 for their transport. The peer brings in
+SRTP. No board manifest or catalog entry is needed.
+
 Applications normally install `@geastack/cli`, which brings this package with
 it. This package in turn depends on `@geastack/compiler`,
 `@geastack/geatsc-plugin-gea`, `@geastack/core`, `@geastack/host`,

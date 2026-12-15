@@ -28,7 +28,6 @@ set(GEA_EMBEDDED_HOST_SOURCES
     "${GEA_HOST}/host/input.cpp"
     "${GEA_HOST}/host/imu.cpp"
     "${GEA_HOST}/host/rtc.cpp"
-    "${GEA_HOST}/host/rtc_esp.cpp"
     "${GEA_HOST}/host/tile_loader.cpp"
     "${GEA_HOST}/host/timers.cpp"
     "${GEA_HOST}/host/touch.cpp"

@@ -351,17 +351,11 @@ if(GEA_EMBEDDED_CAPABILITY_NETWORK)
         # ota.cpp stages the image through ota_image.cpp (and its debug hooks).
         "${GEA_EMBEDDED_ROOT}/targets/esp32/services/ota_image.cpp")
     set(GEA_S31_NETWORK_REQUIRES esp-tls esp_http_server esp_http_client)
-    if(GEA_EMBEDDED_CAPABILITY_RTC)
-        set(GEA_S31_RTC_SOURCES "${GEA_HOST}/host/rtc_esp.cpp")
-    else()
-        set(GEA_S31_RTC_SOURCES "")
-    endif()
 else()
     set(GEA_S31_CONNECTIVITY_SOURCES
         "${GEA_EMBEDDED_ROOT}/targets/esp32/connectivity/diagnostics_transport_offline.cpp"
         "${GEA_EMBEDDED_ROOT}/targets/esp32/connectivity/wifi_debug_offline.cpp")
     set(GEA_S31_OTA_SOURCES "")
-    set(GEA_S31_RTC_SOURCES "")
     set(GEA_S31_NETWORK_REQUIRES "")
     list(APPEND GEA_S31_BOARD_DEFINITIONS
         GEA_EMBEDDED_WIFI_DISABLED=1
@@ -385,7 +379,6 @@ idf_component_register(
         # (resolved via node_modules, shared with the web build).
         ${GEA_FW_APP_SENSITIVE_SOURCES}
         # esp32-specific host shims (generic host + services come from the manifest):
-        ${GEA_S31_RTC_SOURCES}
         "${GEA_EMBEDDED_ROOT}/targets/esp32/services/app_runner.cpp"
         "${GEA_EMBEDDED_ROOT}/targets/esp32/services/app_state.cpp"
         "${GEA_EMBEDDED_ROOT}/targets/esp32/services/battery_service.cpp"

@@ -235,6 +235,22 @@ set(GEA_FW_APP_SENSITIVE_SOURCES
 )
 list(REMOVE_ITEM GEA_FW_CXX_SOURCES ${GEA_FW_APP_SENSITIVE_SOURCES})
 
+# A receive-only peer still releases media tracks without opening a device.
+# Pair the runtime stub with the no-device driver's attach/detach hooks.
+set(GEA_FW_AUDIO_STUB_SOURCES
+    "${GEA_EMBEDDED_ROOT}/targets/esp32/services/audio_runtime_stub.cpp"
+    "${GEA_EMBEDDED_ROOT}/targets/esp32/audio_absent.cpp"
+)
+
+# The CLI selects esp_peer and its codecs only for networked apps that
+# construct an RTCPeerConnection. Keep the native peer and its component
+# requirements together here so every board uses that same selection.
+set(GEA_EMBEDDED_FRAMEWORK_RTC_REQUIRES "")
+if(GEA_EMBEDDED_CAPABILITY_NETWORK AND GEA_EMBEDDED_CAPABILITY_RTC)
+    list(APPEND GEA_FW_APP_SENSITIVE_SOURCES "${GEA_HOST}/host/rtc_esp.cpp")
+    set(GEA_EMBEDDED_FRAMEWORK_RTC_REQUIRES gea_webrtc)
+endif()
+
 # The plugin's node analysis proved the app creates no <video> element: the
 # frame loop skips video presentation, so link neither the video host nor the
 # MJPEG reader only it uses. Older or opaque analyses keep both.
