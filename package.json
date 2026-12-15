@@ -1,6 +1,6 @@
 {
   "name": "@geastack/targets",
-  "version": "0.2.26",
+  "version": "0.2.27",
   "description": "Native embedded build targets (ESP32-IDF, RP2350) for geastack apps: board sources, target catalog, and CMake glue driven by the gea CLI.",
   "license": "GPL-3.0-only",
   "repository": {
@@ -37,11 +37,11 @@
     "access": "public"
   },
   "dependencies": {
-    "@geastack/chips": "^0.1.10",
+    "@geastack/chips": "^0.1.11",
     "@geastack/compiler": "^1.0.98",
-    "@geastack/core": "^0.1.96",
+    "@geastack/core": "^0.1.97",
     "@geastack/elements": "^0.1.10",
-    "@geastack/engine": "^0.1.64",
+    "@geastack/engine": "^0.1.65",
     "@geastack/geatsc-plugin-gea": "^0.1.43",
     "@geastack/host": "^0.1.43"
   },
