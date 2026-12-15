@@ -390,6 +390,24 @@ private:
 	bool controllerInited_ = false;
 	bool hostInited_ = false;
 	bool nimblePortInited_ = false;  // esp_nimble_init + GATT registration done
+	// The HID and battery services are in the registered GATT table. They are
+	// left out for an app that is not a HID device (appearance 0). A HID app
+	// that follows one in the same boot adds them again: NimBLE rebuilds the
+	// table only with no link and no GAP procedure, so the host task drops
+	// every link first and finishes from the last DISCONNECT.
+	bool hidServicesRegistered_ = false;
+	// Requested: set by init() on the app task, so the startAdvertising() an app
+	// calls right after it stays off until the host task has taken over.
+	// Pending: the host task is dropping links and rebuilding the table.
+	volatile bool hidRegistrationRequested_ = false;
+	bool hidRegistrationPending_ = false;
+	struct ble_npl_event hidRegistrationEvent_ = {};
+	bool hidRegistrationEventInited_ = false;
+	void requestHidRegistration();
+	static void hidRegistrationTrampoline(struct ble_npl_event *ev);
+	void beginHidRegistration();
+	void finishHidRegistration();
+	void resumeAfterHidRegistration();
 	bool enabled_ = true;
 
 	bool connected_ = false;  // >=1 inbound (peripheral-role) link
@@ -1491,6 +1509,12 @@ int HidServer::handleGapEvent(struct ble_gap_event *event)
 		         event->connect.status == 0 ? "established" : "failed",
 		         event->connect.conn_handle);
 		if (event->connect.status == 0) {
+			// A central connect that won the race against the cancel in
+			// beginHidRegistration(): drop it so the table can be rebuilt.
+			if (hidRegistrationPending_) {
+				ble_gap_terminate(event->connect.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+				break;
+			}
 			struct ble_gap_conn_desc desc;
 			if (ble_gap_conn_find(event->connect.conn_handle, &desc) != 0) break;
 			if (desc.role == BLE_GAP_ROLE_SLAVE) {
@@ -1528,6 +1552,10 @@ int HidServer::handleGapEvent(struct ble_gap_event *event)
 			}
 #endif
 		} else {
+			if (hidRegistrationPending_) {
+				finishHidRegistration();
+				break;
+			}
 #if GEA_BLE_CENTRAL
 			if (pendingCentralKind_) {
 				ESP_LOGW(kTag, "central connect failed (status=%d)", event->connect.status);
@@ -1595,6 +1623,10 @@ int HidServer::handleGapEvent(struct ble_gap_event *event)
 				reports_.clear();
 				gea::framework::services::BluetoothService::notifyDisconnected();
 			}
+		}
+		if (hidRegistrationPending_) {
+			finishHidRegistration();
+			break;
 		}
 #if GEA_BLE_CENTRAL
 		// A central HID connect was deferred until the radio cleared. Once the
@@ -1731,6 +1763,10 @@ int HidServer::handleGapEvent(struct ble_gap_event *event)
 void HidServer::startAdvertising()
 {
 	if (!enabled_) return;
+	// finishHidRegistration() restarts it. An advertisement started from the
+	// app task while the host task rebuilds the table makes ble_gatts_reset()
+	// or ble_gatts_start() fail with EBUSY.
+	if (hidRegistrationRequested_ || hidRegistrationPending_) return;
 	if (!hostSynced_) {
 		ESP_LOGW(kTag, "BLE host not synced; advertising deferred");
 		return;
@@ -1766,9 +1802,14 @@ void HidServer::startAdvertising()
 	// appearance=0 is the app's explicit "not a HID device" contract. Mindy
 	// serves BLE-MIDI from this shared driver and must not advertise HOGP:
 	// doing so makes iOS attach a stale PaperS3 HID bond before the MIDI peer
-	// can own the MIDI characteristic. The HID GATT handles remain registered for ABI
-	// stability, but only actual HID apps publish the HID service UUID.
-	if (appearance_ == 0) {
+	// can own the MIDI characteristic. Such an app serves neither HID nor
+	// battery (see init()), so it advertises neither; only an app that follows
+	// a HID app in the same boot still has battery to name.
+	if (!hidServicesRegistered_) {
+		fields.uuids16 = nullptr;
+		fields.num_uuids16 = 0;
+		fields.uuids16_is_complete = 0;
+	} else if (appearance_ == 0) {
 		fields.uuids16 = batteryUuid;
 		fields.num_uuids16 = 1;
 		fields.uuids16_is_complete = 1;
@@ -1815,6 +1856,107 @@ void HidServer::startAdvertising()
 	} else {
 		ESP_LOGI(kTag, "advertising started as \"%s\"", deviceName_);
 	}
+}
+
+// ---- adding HID to a table registered without it --------------------------
+
+// Called from the app task: the GATT and GAP calls run on the host task.
+void HidServer::requestHidRegistration()
+{
+	hidRegistrationRequested_ = true;
+	if (!hidRegistrationEventInited_) {
+		ble_npl_event_init(&hidRegistrationEvent_, hidRegistrationTrampoline, this);
+		hidRegistrationEventInited_ = true;
+	}
+	ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &hidRegistrationEvent_);
+}
+
+void HidServer::hidRegistrationTrampoline(struct ble_npl_event *ev)
+{
+	auto *self = static_cast<HidServer *>(ble_npl_event_get_arg(ev));
+	if (self) self->beginHidRegistration();
+}
+
+// Host task. Stops advertising, scanning and any connect in flight, and drops
+// every link: the hosts reconnect once the HID app advertises.
+void HidServer::beginHidRegistration()
+{
+	// The host start (ble_hs_start, a second event the first one queues) runs
+	// ble_gatts_start() itself, which would free a table rebuilt before it.
+	// Wait behind it when the request beat it to the queue.
+	if (!ble_hs_is_enabled()) {
+		ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &hidRegistrationEvent_);
+		return;
+	}
+	if (hidServicesRegistered_ || extServicesRegistered_) {
+		hidRegistrationRequested_ = false;
+		resumeAfterHidRegistration();
+		return;
+	}
+	hidRegistrationPending_ = true;
+	hidRegistrationRequested_ = false;
+	if (ble_gap_adv_active()) ble_gap_adv_stop();
+#if GEA_BLE_CENTRAL
+	if (ble_gap_disc_active()) ble_gap_disc_cancel();
+	scanMode_ = ScanMode::None;
+	centralRetryKind_ = 0;
+	centralConnectDeferred_ = false;
+	pendingCentralKind_ = 0;
+	if (ble_gap_conn_active()) ble_gap_conn_cancel();
+#endif
+	uint16_t handles[kMaxLinks];
+	int n = 0;
+	portENTER_CRITICAL(&stateMux_);
+	for (int i = 0; i < linkCount_ && n < kMaxLinks; i++) handles[n++] = links_[i].handle;
+	portEXIT_CRITICAL(&stateMux_);
+	if (n > 0) ESP_LOGI(kTag, "dropping %d link(s) to add the HID services", n);
+	for (int i = 0; i < n; i++) ble_gap_terminate(handles[i], BLE_ERR_REM_USER_CONN_TERM);
+	finishHidRegistration();
+}
+
+// Host task. Waits (returns) while a link or GAP procedure remains; the
+// CONNECT-failed and DISCONNECT events call it again.
+void HidServer::finishHidRegistration()
+{
+	if (!hidRegistrationPending_) return;
+	if (linkCount_ > 0 || ble_gap_adv_active() || ble_gap_disc_active() || ble_gap_conn_active()) return;
+	int rc = ble_gatts_reset();
+	if (rc == BLE_HS_EBUSY) return;
+	hidRegistrationPending_ = false;
+	if (rc != 0) {
+		ESP_LOGE(kTag, "ble_gatts_reset failed: %d; HID not added", rc);
+		resumeAfterHidRegistration();
+		return;
+	}
+	// The reset dropped the whole table, GAP and GATT services included, and
+	// ble_gatts_start() forgets the definitions, so add everything again. The
+	// counts only grow, so the attribute pool keeps room for the old table too.
+	ble_svc_gap_init();
+	ble_svc_gatt_init();
+	rc = ble_gatts_count_cfg(gattServices_);
+	if (rc == 0) rc = ble_gatts_add_svcs(gattServices_);
+	if (rc != 0) {
+		ESP_LOGE(kTag, "adding the HID services failed: %d; keeping the table without them", rc);
+		if (ble_gatts_add_svcs(gattServices_ + 2) != 0) ESP_LOGE(kTag, "restoring the table failed");
+	}
+	const int startRc = ble_gatts_start();
+	if (startRc != 0) {
+		ESP_LOGE(kTag, "ble_gatts_start failed: %d", startRc);
+	} else if (rc == 0) {
+		hidServicesRegistered_ = true;
+		ESP_LOGI(kTag, "HID and battery services added");
+	}
+	resumeAfterHidRegistration();
+}
+
+// Host task. Advertising, and a scan or connect the app asked for meanwhile
+// (see runBleCmd()), were held while the table was rebuilt.
+void HidServer::resumeAfterHidRegistration()
+{
+	startAdvertising();
+#if GEA_BLE_CENTRAL
+	if (reqScanMode_ != -2 || reqConnectIndex_ >= 0) requestBleCmd();
+#endif
 }
 
 void HidServer::stopAdvertising()
@@ -2008,16 +2150,21 @@ void HidServer::bleCmdTrampoline(struct ble_npl_event *ev)
 // Runs on the NimBLE host task: safe to call ble_gap_*.
 void HidServer::runBleCmd()
 {
-	const int scanReq = reqScanMode_;
-	reqScanMode_ = -2;
-	if (scanReq == -1) stopScanInternal(true);
-	else if (scanReq == static_cast<int>(ScanMode::Midi)) startScanInternal(ScanMode::Midi);
-	else if (scanReq == static_cast<int>(ScanMode::HidHost)) startScanInternal(ScanMode::HidHost);
+	// No scan or connect may start while the GATT table is rebuilt: the table
+	// waits for every GAP procedure to end, and a scan's DISC_COMPLETE would
+	// not resume it. The requests stay put; finishHidRegistration() reposts.
+	if (!hidRegistrationRequested_ && !hidRegistrationPending_) {
+		const int scanReq = reqScanMode_;
+		reqScanMode_ = -2;
+		if (scanReq == -1) stopScanInternal(true);
+		else if (scanReq == static_cast<int>(ScanMode::Midi)) startScanInternal(ScanMode::Midi);
+		else if (scanReq == static_cast<int>(ScanMode::HidHost)) startScanInternal(ScanMode::HidHost);
 
-	const int connIdx = reqConnectIndex_;
-	const uint8_t connKind = reqConnectKind_;
-	reqConnectIndex_ = -1;
-	if (connIdx >= 0) connectTo(connIdx, connKind);
+		const int connIdx = reqConnectIndex_;
+		const uint8_t connKind = reqConnectKind_;
+		reqConnectIndex_ = -1;
+		if (connIdx >= 0) connectTo(connIdx, connKind);
+	}
 
 	if (reqDisconnectMidi_) {
 		reqDisconnectMidi_ = false;
@@ -2687,6 +2834,10 @@ void HidServer::init(const char *device_name, uint16_t appearance, const char *m
 	if (hostInited_) {
 		ble_svc_gap_device_name_set(deviceName_);
 		ble_svc_gap_device_appearance_set(appearance_);
+		if (appearance_ != 0 && !hidServicesRegistered_ && !extServicesRegistered_ && !extensionActive()) {
+			ESP_LOGI(kTag, "appearance 0x%04X wants HID: adding the HID and battery services", appearance_);
+			requestHidRegistration();
+		}
 		return;
 	}
 
@@ -2782,10 +2933,21 @@ void HidServer::init(const char *device_name, uint16_t appearance, const char *m
 		ble_svc_gap_init();
 		ble_svc_gatt_init();
 
+		// An app that is not a HID device (appearance 0) leaves out the HID and
+		// battery services (entries 0 and 1). Their characteristics want an
+		// encrypted link, and Apple's systems read them as soon as any app
+		// connects: tvOS then asks the user to pair, and once paired claims the
+		// board as an accessory, so the app's own connection never completes.
+		// A HID app's table is unchanged. A host that bonded with the board while
+		// it served HID and then meets a non-HID app sees the later handles move,
+		// and may have to forget the board once (it would offer to pair anyway).
 		const struct ble_gatt_svc_def *services = gattServices_;
+		hidServicesRegistered_ = appearance_ != 0;
+		if (!hidServicesRegistered_) services = gattServices_ + 2;
 		if (extensionActive()) {
 			services = buildExtensionTable();
 			extServicesRegistered_ = true;
+			hidServicesRegistered_ = false;
 		}
 		int rc = ble_gatts_count_cfg(services);
 		if (rc != 0) {
@@ -2820,6 +2982,13 @@ void HidServer::init(const char *device_name, uint16_t appearance, const char *m
 	}
 
 	hostInited_ = true;
+
+	// A retry that only had the host task left to start keeps the table the
+	// first attempt registered, which may be a non-HID app's.
+	if (appearance_ != 0 && !hidServicesRegistered_ && !extServicesRegistered_ && !extensionActive()) {
+		ESP_LOGI(kTag, "appearance 0x%04X wants HID: adding the HID and battery services", appearance_);
+		requestHidRegistration();
+	}
 
 	// Air-mouse simulator IMU stream: idles until a central subscribes to the custom
 	// characteristic, then samples the QMI8658 at ~100 Hz and notifies. Harmless on boards
