@@ -93,6 +93,9 @@ constexpr int kPcRingEntries = 4096;
 std::uint32_t gea_pc_ring[kPcRingEntries];
 std::uint32_t *gea_pc_ring_ptr = gea_pc_ring;
 std::uint32_t *gea_pc_ring_limit = gea_pc_ring + kPcRingEntries;
+// Share the existing core-0 millisecond tick. Never switch stacks in
+// the IRQ: the worker consumes the flag at its next safe loop boundary.
+volatile bool gea_worker_tick = false;
 void gea_pc_sampler_rearm(void);
 // Last CSS recompute-batch profile line (style.cpp, GEA_RECPROF builds; null otherwise).
 const char *gea_recprof_last(void);
@@ -121,6 +124,7 @@ __attribute__((naked)) void gea_pc_sampler_irq(void)
 void gea_pc_sampler_rearm(void)
 {
 	timer0_hw->intr = 1u;  // ack alarm 0
+	gea_worker_tick = true;
 	timer0_hw->alarm[0] = timer0_hw->timerawl + 1000u;
 }
 }

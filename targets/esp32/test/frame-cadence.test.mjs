@@ -68,6 +68,7 @@ struct Scheduler {
 
   std::atomic<bool> catchUpFrameDue_{false}, catchUpRequest_{false}, vsyncDriven_{false};
   int catchUpBurstFrames_ = 0;
+  int64_t catchUpBurstStartUs_ = 0;
   int64_t frameIntervalUs() { return 8333; }
   void finish(int64_t frameStartUs, int64_t frameDoneUs) { ${catchup}
   }
@@ -170,6 +171,13 @@ int main() {
     assert(delays.size() == unsigned(i / burst));
     if (i % burst == 0) assert(delays.back() >= 2); // 1 can expire at a tick boundary.
   }
+  // Slow frames must yield within one second even before the frame limit.
+  Scheduler slowFrames;
+  delays.clear();
+  for (int i = 0; i < 10; ++i) slowFrames.finish(i * 100000LL, (i + 1) * 100000LL);
+  assert(slowFrames.catchUpRequest_ && slowFrames.catchUpBurstFrames_ == 0);
+  assert(delays.size() == 1 && delays.back() >= 2);
+  delays.clear();
   // A frame that catches up resets the burst, not merely its next deadline.
   for (int i = 0; i < burst - 1; ++i) s.finish(0, 17000);
   s.finish(0, 1000);
@@ -271,6 +279,7 @@ struct DebugScheduler {
  std::atomic<uint32_t> nextDebuggerFrameUs_{0},lastVsyncPostUs_{0};
  std::atomic<bool> eventPending_{false},catchUpRequest_{false},catchUpFrameDue_{false},vsyncDriven_{false};
  int catchUpBurstFrames_=0,frames=0,timerPosts=0,tePosts=0;void *eventQueue_=this;
+ int64_t catchUpBurstStartUs_=0;
  ${debugMethods}
  ${interval}
  void run() { ${admission}
@@ -301,4 +310,133 @@ int main(){
   assert.equal(compile.status,0,compile.stderr)
   const run=spawnSync(binary,[],{encoding:'utf8'})
   assert.equal(run.status,0,run.stderr)
+})
+
+test('RGB joins preempt a busy compute task only while blocked and keep borrowed data alive', () => {
+  const join = between(rgb, 'static void joinSubmittedRows()', 'extern "C" void gea_render_parallel_wait()')
+  assert.equal(rgb.match(/\bjoinSubmittedRows\(\);/g)?.length, 2)
+  const code = `
+#include "render_worker_join.h"
+#include <initializer_list>
+#include <cassert>
+using UBaseType_t = unsigned;
+constexpr int configMAX_PRIORITIES = 25;
+#define ESP_LOGW(...) ((void)0)
+#define CONFIG_IDF_TARGET_ESP32P4 1
+struct { std::atomic<bool> done{false}; unsigned priority = 5; int task = 1; } g_renderRowWorker;
+unsigned priority = 5, switches = 0;
+long long now = 0;
+void vTaskPrioritySet(int, unsigned p) { priority = p; ++switches; }
+long long esp_timer_get_time() {
+  // The pending row can only run when it outranks the compute task.
+  if (priority > 8 || now == 1000) g_renderRowWorker.done.store(true);
+  assert(now < 16000);
+  return ++now;
+}
+${join}
+#define GEA_EMBEDDED_APP_USES_AUDIO 1
+${join.replace('joinSubmittedRows', 'joinMediaRows')}
+#undef GEA_EMBEDDED_APP_USES_AUDIO
+#define GEA_EMBEDDED_RUNTIME_TASK_PRIORITY 3
+${join.replace('joinSubmittedRows', 'joinCustomRows')}
+int main() {
+  for (auto wait : {joinMediaRows, joinCustomRows}) {
+    wait();
+    assert(g_renderRowWorker.done && now >= 1000 && switches == 0);
+    g_renderRowWorker.done.store(false);
+    now = 0;
+  }
+  joinSubmittedRows();
+  assert(g_renderRowWorker.done && switches == 2 && priority == 5 && now < 1000);
+  joinSubmittedRows();
+  assert(switches == 2);
+  g_renderRowWorker.done.store(false);
+  now = 0;
+  gea::platform::esp32::display::detail::joinRowWorker(
+    g_renderRowWorker.done, 5u, 9u, [](unsigned) { assert(false); },
+    [] { if (++now == 20) g_renderRowWorker.done.store(true); return now; },
+    [](auto, bool) { assert(false); });
+  assert(now < 100);
+}`
+  const binary = `${build}/frame-cadence${exe}`
+  const compile = spawnSync(process.env.CXX || 'clang++', ['-std=c++20', '-O2', '-I', root, '-x', 'c++', '-', '-o', binary], { input: code, encoding: 'utf8' })
+  assert.equal(compile.status, 0, compile.stderr)
+  const run = spawnSync(binary, [], { encoding: 'utf8', timeout: 5000 })
+  assert.equal(run.status, 0, run.stderr || String(run.error))
+})
+
+// Exercise the shared bare-metal scheduling code with a fake microsecond
+// clock. Substitute only the architecture-specific stack switch and sleep.
+test('cooperative workers respect frame deadlines, lock ownership and fair turns', () => {
+  const threads = readFileSync(`${root}/../rp2350/shared/gea_cooperative_threads.cpp`, 'utf8').replace(/\r\n/g, '\n')
+  for (const board of ['pimoroni/tufty-2350', 'waveshare/touch-amoled-2.41']) {
+    assert.match(readFileSync(`${root}/../rp2350/${board}/CMakeLists.txt`, 'utf8'), /--cooperative-workers/)
+  }
+  assert.match(readFileSync(`${root}/../rp2350/shared/app.cpp`, 'utf8'), /gea_worker_tick = true;/)
+  const code = `
+#include <cassert>
+#include <cstdint>
+#include <functional>
+#include <vector>
+${between(threads, 'struct Thread {', 'std::uint32_t readStackLimit()')}
+volatile bool gea_worker_tick = false;
+std::uint64_t clockUs = 0;
+std::uint64_t time_us_64() { return clockUs; }
+bool locked = false;
+bool gea_worker_holds_mutex() { return locked; }
+void sleep_us(std::uint64_t duration) { clockUs += duration; }
+void switchTo(Thread &next) {
+  gCurrent = &next;
+  if (&next != &gMain) next.body();
+}
+${between(threads, 'bool ready(', '[[noreturn]] void threadEntry()')}
+${between(threads, 'extern "C" void gea_worker_checkpoint()', 'namespace gea::host::cooperative {')}
+${between(threads, 'void runThreadsUntil(', '}  // namespace gea::rp2350')}
+int main() {
+  Thread a, b;
+  int visits = 0;
+  a.body = [&] {
+    assert(++visits == 1);
+    assert(!gea_worker_tick);
+    gea_worker_tick = true;
+    clockUs = 1499;
+    gea_worker_checkpoint();
+    assert(gCurrent == &a);
+    assert(!gea_worker_tick);
+    gea_worker_tick = true;
+    locked = true;
+    ++clockUs;
+    gea_worker_checkpoint();
+    assert(gCurrent == &a);
+    locked = false;
+    gea_worker_checkpoint();
+    assert(gCurrent == &gMain);
+  };
+  b.body = [&] {
+    assert(++visits == 2);
+    // A worker gets no more than one 4 ms slice before its peer.
+    clockUs += 4000;
+    gea_worker_checkpoint();
+    assert(gCurrent == &gMain);
+    b.waiting = true;
+  };
+  gThreads = {&a, &b};
+  runThreadsUntil(1500);
+  assert(visits == 1);
+  a.waiting = true;
+  std::uint32_t generation = 0;
+  a.waitGeneration = &generation;
+  b.waitGeneration = &generation;
+  runThreadsUntil(16000);
+  assert(visits == 2 && clockUs == 16000);
+  ++generation;
+  a.body = b.body = [&] { ++visits; assert(gea_worker_tick); gea_worker_checkpoint(); assert(gCurrent == &gMain); };
+  runThreadsUntil(15999);
+  assert(visits == 3);
+}`
+  const binary = `${build}/frame-cadence${exe}`
+  const compile = spawnSync(process.env.CXX || 'clang++', ['-std=c++20', '-O2', '-x', 'c++', '-', '-o', binary], { input: code, encoding: 'utf8' })
+  assert.equal(compile.status, 0, compile.stderr)
+  const run = spawnSync(binary, [], { encoding: 'utf8', timeout: 5000 })
+  assert.equal(run.status, 0, run.stderr || String(run.error))
 })

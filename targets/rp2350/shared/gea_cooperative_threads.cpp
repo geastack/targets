@@ -21,6 +21,7 @@
 
 extern "C" {
 extern void *gea_tls_current;
+extern volatile bool gea_worker_tick;
 extern char __gea_tls_thread_pointer[];
 extern char __gea_tdata_start[];
 extern char __tdata_end[];
@@ -51,6 +52,8 @@ struct Thread {
 Thread gMain;
 Thread *gCurrent = &gMain;
 std::vector<Thread *> gThreads;
+std::uint64_t gSliceEndUs = 0;
+std::size_t gNextThread = 0;
 
 std::uint32_t readStackLimit()
 {
@@ -89,16 +92,23 @@ void reapFinished()
 	}
 }
 
-// One turn for every ready thread. Main only. Threads started meanwhile join
-// this same pass.
-bool runReadyThreads()
+// Keep the next worker first in line if this pass exhausts a frame.
+// An over-budget frame still gives one ready worker a bounded turn.
+bool runReadyThreads(std::uint64_t deadlineUs = 0)
 {
 	bool ran = false;
-	for (std::size_t i = 0; i < gThreads.size(); ++i) {
-		Thread &thread = *gThreads[i];
-		if (!ready(thread, time_us_64())) continue;
+	for (std::size_t left = gThreads.size(); left; --left) {
+		const auto now = time_us_64();
+		if (ran && deadlineUs && now >= deadlineUs) break;
+		if (gNextThread >= gThreads.size()) gNextThread = 0;
+		Thread &thread = *gThreads[gNextThread++];
+		if (!ready(thread, now)) continue;
 		thread.waiting = false;
+		gSliceEndUs = now + 4000;
+		if (deadlineUs && deadlineUs < gSliceEndUs) gSliceEndUs = deadlineUs;
+		gea_worker_tick = now >= gSliceEndUs;
 		switchTo(thread);
+		gSliceEndUs = 0;
 		ran = true;
 	}
 	reapFinished();
@@ -153,6 +163,18 @@ extern "C" __attribute__((naked)) void gea_cooperative_switch(void **, void *, s
 	    "vpop {s16-s31}\n"
 #endif
 	    "pop {r4-r11, pc}\n");
+}
+
+// Called only by generated worker code, never by the render core. The
+// stack switch preserves the active callback, its TLS and its local state.
+extern "C" void gea_worker_checkpoint()
+{
+	if (gCurrent == &gMain) return;
+	if (time_us_64() < gSliceEndUs) {
+		gea_worker_tick = false;
+		return;
+	}
+	if (!gea_worker_holds_mutex()) switchTo(gMain);
 }
 
 namespace gea::host::cooperative {
@@ -246,7 +268,7 @@ void runThreadsUntil(std::uint64_t deadlineUs)
 	// must not starve its workers. Each turn ends at the worker's next wait or
 	// its loop's yield, after at most one bounded dispatch turn.
 	do {
-		if (!runReadyThreads()) sleepUntilNextWake(deadlineUs);
+		if (!runReadyThreads(deadlineUs)) sleepUntilNextWake(deadlineUs);
 	} while (time_us_64() < deadlineUs);
 }
 

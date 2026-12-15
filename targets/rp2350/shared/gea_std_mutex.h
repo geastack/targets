@@ -11,6 +11,8 @@
 #include <mutex>
 
 #if !defined(_GLIBCXX_HAS_GTHREADS)
+bool gea_worker_holds_mutex() noexcept;
+
 namespace std {
 
 class mutex {

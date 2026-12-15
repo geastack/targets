@@ -71,7 +71,7 @@ constexpr int kAppMainTaskStack = CONFIG_ESP_MAIN_TASK_STACK_SIZE;
 // isochronous host) sets gea.defines.GEA_EMBEDDED_RUNTIME_TASK_PRIORITY to place
 // this below them; the default is what this board needs on its own.
 #ifndef GEA_EMBEDDED_RUNTIME_TASK_PRIORITY
-#define GEA_EMBEDDED_RUNTIME_TASK_PRIORITY 5
+#define GEA_EMBEDDED_RUNTIME_TASK_PRIORITY GEA_P4_DEFAULT_RUNTIME_PRIORITY
 #endif
 constexpr UBaseType_t kRuntimeTaskPriority = GEA_EMBEDDED_RUNTIME_TASK_PRIORITY;
 

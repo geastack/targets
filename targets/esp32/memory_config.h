@@ -24,6 +24,10 @@
 #define GEA_EMBEDDED_GEA_INIT_TASK_STACK_BYTES 65536
 #endif
 
+// Shared by the P4 runtime and the persistent RGB replay task. A mutex
+// holder's transient inherited priority must not become the replay default.
+#define GEA_P4_DEFAULT_RUNTIME_PRIORITY 5
+
 // A task that uses floating point can be pinned implicitly by FreeRTOS. Apps
 // with asymmetric real-time work can choose an initialization core explicitly
 // so first-use scheduling does not change startup latency between boots.

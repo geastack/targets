@@ -29,4 +29,22 @@ void joinRenderWorker(const std::atomic<bool> &done, Park park, Clock now, Repor
   }
 }
 
+// A compute task can outrank the renderer on the other CPU. Keep the
+// normal priority (including the idle spin) except during a blocked join.
+// Short, uncontended bands avoid touching the scheduler entirely.
+template <typename Priority, typename SetPriority, typename Clock, typename Report>
+void joinRowWorker(const std::atomic<bool> &done, Priority normal, Priority urgent,
+                   SetPriority setPriority, Clock now, Report report) {
+  if (done.load(std::memory_order_acquire)) return;
+  const auto start = now();
+  bool raised = false;
+  joinRenderWorker(done, [&] {
+    if (!raised && normal < urgent && now() - start >= 100) {
+      setPriority(urgent);
+      raised = true;
+    }
+  }, now, report);
+  if (raised) setPriority(normal);
+}
+
 } // namespace gea::platform::esp32::display::detail

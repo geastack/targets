@@ -25,6 +25,9 @@ i2c_master_dev_handle_t device = nullptr;
 Touchscreen::Observer observer = nullptr;
 Touchscreen::PointerObserver pointerObserver = nullptr;
 bool pressed = false;
+std::atomic<bool> secondPressed{false};
+int secondX = 0;
+int secondY = 0;
 int cachedX = 0;
 int cachedY = 0;
 int latestMs = 0;
@@ -46,7 +49,7 @@ void IRAM_ATTR touchInterrupt(void*) {
   portYIELD_FROM_ISR(woken);
 }
 
-void notify(Phase phase, bool touching, int x, int y) {
+void notify(Phase phase, bool touching, int x, int y, int pointer = 0) {
   Touchscreen::Observer currentObserver;
   Touchscreen::PointerObserver currentPointerObserver;
   {
@@ -55,10 +58,22 @@ void notify(Phase phase, bool touching, int x, int y) {
     currentPointerObserver = pointerObserver;
   }
   if (currentPointerObserver) {
-    currentPointerObserver(phase, touching, x, y, 0);
-  } else if (currentObserver) {
+    currentPointerObserver(phase, touching, x, y, pointer);
+  } else if (!pointer && currentObserver) {
     currentObserver(phase, touching, x, y);
   }
+}
+
+void updateSecond(bool active, int x, int y) {
+  const bool wasActive = secondPressed.load();
+  if (!active && !wasActive) return;
+  if (active && wasActive && x == secondX && y == secondY) return;
+  if (active) {
+    secondX = x;
+    secondY = y;
+  }
+  secondPressed.store(active);
+  notify(!active ? Phase::Up : wasActive ? Phase::Move : Phase::Down, active, secondX, secondY, 1);
 }
 
 void update(Phase phase, bool touching, int x, int y) {
@@ -135,7 +150,7 @@ bool Touchscreen::init() {
   auto sample = [](void*) {
     for (;;) {
       int x, y;
-      const bool held = Touchscreen::readCached(&x, &y) != 0;
+      const bool held = Touchscreen::readCached(&x, &y) != 0 || secondPressed.load();
       ulTaskNotifyTake(pdTRUE, held ? pdMS_TO_TICKS(20) : portMAX_DELAY);
       readReport();
     }
@@ -165,33 +180,39 @@ static void readReport() {
   reportPending.exchange(false, std::memory_order_acq_rel);
   const auto now = static_cast<std::uint32_t>(esp_timer_get_time() / 1000);
   const std::uint8_t reg = 0x00;
-  std::uint8_t report[7] = {};
+  std::uint8_t report[13] = {};
   if (i2c_master_transmit_receive(device, &reg, 1, report, sizeof(report), 10) != ESP_OK) {
     // The controller sleeps after idle. A missed final report followed by
     // NACKs must not leave a finger permanently held in the runtime.
-    if (pressed && now - lastReport >= 60) {
-      update(Phase::Up, false, cachedX, cachedY);
+    if (now - lastReport >= 60) {
+      updateSecond(false, 0, 0);
+      if (pressed) update(Phase::Up, false, cachedX, cachedY);
     }
     return;
   }
   lastReport = now;
-  // The CST820 report is not the CST92xx protocol. Decode the factory
-  // firmware's seven-byte report, including its explicit lift event.
-  const unsigned event = report[3] >> 6;
-  const bool touching = (report[2] & 0x0F) != 0 && (event == 0 || event == 2);
-  if (!touching) {
-    if (pressed) {
-      update(Phase::Up, false, cachedX, cachedY);
-    }
-    return;
+  // The factory reader stops at 0x06. The second XY record starts at
+  // 0x09. YH's upper nibble identifies the finger even if records reorder.
+  const int count = std::min(int(report[2] & 15), 2);
+  bool active[2] = {};
+  int x[2] = {}, y[2] = {};
+  for (int i = 0; i < count; ++i) {
+    const auto* point = report + 3 + 6 * i;
+    const int event = point[0] >> 6;
+    const int id = point[2] >> 4;
+    if (id > 1 || (event != 0 && event != 2)) continue;
+    active[id] = true;
+    x[id] = std::clamp(((point[0] & 15) << 8) | point[1], 0, display::kWidth - 1);
+    y[id] = std::clamp(((point[2] & 15) << 8) | point[3], 0, display::kHeight - 1);
   }
-  const int x = std::clamp(((report[3] & 0x0F) << 8) | report[4], 0, display::kWidth - 1);
-  const int y = std::clamp(((report[5] & 0x0F) << 8) | report[6], 0, display::kHeight - 1);
-  if (!pressed) {
-    update(Phase::Down, true, x, y);
-  } else if (x != cachedX || y != cachedY) {
-    update(Phase::Move, true, x, y);
+  if (!active[0]) {
+    if (pressed) update(Phase::Up, false, cachedX, cachedY);
+  } else if (!pressed) {
+    update(Phase::Down, true, x[0], y[0]);
+  } else if (x[0] != cachedX || y[0] != cachedY) {
+    update(Phase::Move, true, x[0], y[0]);
   }
+  updateSecond(active[1], x[1], y[1]);
 }
 
 int Touchscreen::read(int* x, int* y) {
@@ -229,6 +250,7 @@ int Touchscreen::consumeTimedMove(int* x, int* y, int queuedMs) {
 void Touchscreen::injectEvent(Phase phase, bool touching, int x, int y) {
   const std::lock_guard<std::mutex> guard(streamMutex);
   if (phase == Phase::Down) {
+    updateSecond(false, 0, 0);
     injectedGestureActive.store(true, std::memory_order_release);
   }
   update(phase, touching, x, y);
