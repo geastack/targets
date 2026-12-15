@@ -107,6 +107,17 @@ public:
 	bool midiBound() const override;
 	void midiSend(const uint8_t *packet, int length) override;
 
+	// App data service: one custom GATT service named by the app, with a
+	// notify characteristic out and a write characteristic in. Unlike MIDI it
+	// is registered only when the app enabled it before Bluetooth first started
+	// this boot (BLE OTA at boot, or an earlier app, starts it), and then LAST,
+	// so every handle in front of it is unchanged. It stays for the rest of
+	// the boot.
+	bool peripheralEnable(const char *service, const char *notify, const char *write) override;
+	bool peripheralBound() const override;
+	bool peripheralSend(const uint8_t *bytes, int length) override;
+	std::vector<uint8_t> peripheralRead() override;
+
 	// Live registry of every link this device holds, across all roles.
 	int connectionCount() const override;
 	int connectionKindAt(int index) const override;
@@ -186,6 +197,12 @@ public:
 	                              struct ble_gatt_access_ctxt *ctxt, void *arg)
 	{
 		return instance().handleMidiAccess(conn_handle, attr_handle, ctxt, arg);
+	}
+
+	static int peripheralAccessCallback(uint16_t conn_handle, uint16_t attr_handle,
+	                                    struct ble_gatt_access_ctxt *ctxt, void *arg)
+	{
+		return instance().handlePeripheralAccess(conn_handle, attr_handle, ctxt, arg);
 	}
 
 	static int configCtrlAccessCallback(uint16_t conn_handle, uint16_t attr_handle,
@@ -278,6 +295,8 @@ private:
 	                    struct ble_gatt_access_ctxt *ctxt, void *arg);
 	int handleMidiAccess(uint16_t conn_handle, uint16_t attr_handle,
 	                     struct ble_gatt_access_ctxt *ctxt, void *arg);
+	int handlePeripheralAccess(uint16_t conn_handle, uint16_t attr_handle,
+	                           struct ble_gatt_access_ctxt *ctxt, void *arg);
 	int handleConfigCtrlAccess(uint16_t conn_handle, uint16_t attr_handle,
 	                           struct ble_gatt_access_ctxt *ctxt, void *arg);
 	int handleConfigDataAccess(uint16_t conn_handle, uint16_t attr_handle,
@@ -443,6 +462,29 @@ private:
 
 	bool midiEnabled_ = false;
 
+	// App data service (peripheralEnable): UUIDs chosen by the app, the two
+	// value handles, the subscribed centrals, and the writes the peers made that
+	// the app has not drained yet (guarded by stateMux_; when full, the oldest
+	// whole writes make room, so a slow reader sees the newest data and never
+	// half a write). A write is at most kPeripheralInboundMax bytes.
+	static constexpr int kPeripheralInboundMax = 256;
+	static constexpr int kPeripheralWritesMax = 64;
+	static constexpr int kPeripheralSubscribersMax = 4;  // CONFIG_BT_NIMBLE_MAX_CONNECTIONS
+	bool peripheralEnabled_ = false;
+	ble_uuid128_t peripheralServiceUuid_ = {};
+	ble_uuid128_t peripheralNotifyUuid_ = {};
+	ble_uuid128_t peripheralWriteUuid_ = {};
+	uint16_t peripheralNotifyHandle_ = 0;
+	uint16_t peripheralWriteHandle_ = 0;
+	uint16_t peripheralSubscribers_[kPeripheralSubscribersMax] = {kNoConn, kNoConn, kNoConn, kNoConn};
+	uint8_t peripheralInbound_[kPeripheralInboundMax] = {};
+	int peripheralInboundLen_ = 0;
+	uint16_t peripheralWriteLengths_[kPeripheralWritesMax] = {};  // oldest first
+	int peripheralWriteCount_ = 0;
+	void peripheralSubscribe(uint16_t conn, bool on);
+	struct ble_gatt_chr_def peripheralCharacteristics_[3] = {};  // notify, write, terminator
+	struct ble_gatt_svc_def peripheralService_ = {};
+
 	uint8_t protocolMode_ = hid::kReportProtocol;
 	hid::KeyboardMouseReports reports_;
 	uint8_t batteryLevel_ = 100;
@@ -455,7 +497,7 @@ private:
 	struct ble_gatt_chr_def midiCharacteristics_[2] = {};
 	struct ble_gatt_chr_def configCharacteristics_[3] = {};  // CTRL, DATA, terminator
 	struct ble_gatt_chr_def otaCharacteristics_[3] = {};  // CTRL, DATA, terminator
-	struct ble_gatt_svc_def gattServices_[7] = {};
+	struct ble_gatt_svc_def gattServices_[8] = {};  // six fixed, the app data service, terminator
 
 	// ---- config service state (host-task callbacks vs app-task getters) -------
 	// All config buffers are guarded by stateMux_. The doc is what the portal
@@ -1013,6 +1055,188 @@ int HidServer::handleMidiAccess(uint16_t conn_handle, uint16_t attr_handle,
 	}
 	if (ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR) {
 		// Inbound BLE-MIDI from a connected DAW: no consumer yet — absorb.
+		return 0;
+	}
+	return BLE_ATT_ERR_UNLIKELY;
+}
+
+// ---- app data service ------------------------------------------------------
+
+namespace {
+int hexValue(char c)
+{
+	if (c >= '0' && c <= '9') return c - '0';
+	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+	return -1;
+}
+
+// "27D09841-A3F5-4D15-8738-7FED1E796131" -> NimBLE's little-endian value.
+bool parseUuid128(const char *text, ble_uuid128_t &out)
+{
+	if (!text) return false;
+	uint8_t bytes[16];
+	int digits = 0;
+	for (const char *c = text; *c; c++) {
+		if (*c == '-') continue;
+		const int v = hexValue(*c);
+		if (v < 0 || digits >= 32) return false;
+		if ((digits & 1) == 0) bytes[digits >> 1] = static_cast<uint8_t>(v << 4);
+		else bytes[digits >> 1] |= static_cast<uint8_t>(v);
+		digits++;
+	}
+	if (digits != 32) return false;
+	out.u.type = BLE_UUID_TYPE_128;
+	for (int i = 0; i < 16; i++) out.value[i] = bytes[15 - i];
+	return true;
+}
+}  // namespace
+
+bool HidServer::peripheralEnable(const char *service, const char *notify, const char *write)
+{
+	if (nimblePortInited_) {
+		// Bluetooth already started this boot (BLE OTA at boot, or an earlier
+		// app), and the GATT database is fixed from then on.
+		ESP_LOGE(kTag, "peripheral.enable() after Bluetooth started this boot: the GATT database is already fixed");
+		return false;
+	}
+	ble_uuid128_t serviceUuid, notifyUuid, writeUuid;
+	if (!parseUuid128(service, serviceUuid) || !parseUuid128(notify, notifyUuid) || !parseUuid128(write, writeUuid)) {
+		ESP_LOGE(kTag, "peripheral.enable(): expected three 128-bit UUIDs");
+		return false;
+	}
+	peripheralServiceUuid_ = serviceUuid;
+	peripheralNotifyUuid_ = notifyUuid;
+	peripheralWriteUuid_ = writeUuid;
+
+	// Read on the notify characteristic returns nothing; it is there so a
+	// client that reads before subscribing does not get an error.
+	peripheralCharacteristics_[0] = {
+		.uuid = &peripheralNotifyUuid_.u,
+		.access_cb = peripheralAccessCallback,
+		.arg = nullptr,
+		.descriptors = nullptr,
+		.flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY,
+		.min_key_size = 0,
+		.val_handle = &peripheralNotifyHandle_,
+	};
+	peripheralCharacteristics_[1] = {
+		.uuid = &peripheralWriteUuid_.u,
+		.access_cb = peripheralAccessCallback,
+		.arg = nullptr,
+		.descriptors = nullptr,
+		.flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP,
+		.min_key_size = 0,
+		.val_handle = &peripheralWriteHandle_,
+	};
+	peripheralCharacteristics_[2] = {};
+	peripheralService_ = {
+		.type = BLE_GATT_SVC_TYPE_PRIMARY,
+		.uuid = &peripheralServiceUuid_.u,
+		.includes = nullptr,
+		.characteristics = peripheralCharacteristics_,
+	};
+	peripheralEnabled_ = true;
+	return true;
+}
+
+bool HidServer::peripheralBound() const
+{
+	static_assert(kPeripheralSubscribersMax >= kMaxLinks, "a subscriber slot per link");
+	portENTER_CRITICAL(&stateMux_);
+	bool any = false;
+	for (uint16_t conn : peripheralSubscribers_) any = any || conn != kNoConn;
+	portEXIT_CRITICAL(&stateMux_);
+	return any;
+}
+
+// Host task: a central (un)subscribed to the notify characteristic, or left.
+void HidServer::peripheralSubscribe(uint16_t conn, bool on)
+{
+	portENTER_CRITICAL(&stateMux_);
+	int free = -1;
+	bool found = false;
+	for (int i = 0; i < kPeripheralSubscribersMax; i++) {
+		if (peripheralSubscribers_[i] == conn) {
+			found = true;
+			if (!on) peripheralSubscribers_[i] = kNoConn;
+		} else if (peripheralSubscribers_[i] == kNoConn && free < 0) {
+			free = i;
+		}
+	}
+	if (on && !found && free >= 0) peripheralSubscribers_[free] = conn;
+	portEXIT_CRITICAL(&stateMux_);
+}
+
+// One notification to every subscribed central. Sends nothing and returns
+// false when nobody is subscribed or the bytes do not fit one notification
+// (ATT_MTU - 3) on every subscriber's link, rather than letting NimBLE cut
+// them short.
+bool HidServer::peripheralSend(const uint8_t *bytes, int length)
+{
+	if (!bytes || length <= 0 || peripheralNotifyHandle_ == 0) return false;
+	uint16_t conns[kPeripheralSubscribersMax];
+	int n = 0;
+	portENTER_CRITICAL(&stateMux_);
+	for (uint16_t conn : peripheralSubscribers_) {
+		if (conn != kNoConn) conns[n++] = conn;
+	}
+	portEXIT_CRITICAL(&stateMux_);
+	if (n == 0) return false;
+	for (int i = 0; i < n; i++) {
+		const int mtu = ble_att_mtu(conns[i]);
+		if (mtu > 0 && length > mtu - 3) return false;
+	}
+	bool sent = false;
+	for (int i = 0; i < n; i++) {
+		if (ble_att_mtu(conns[i]) == 0) continue;  // left since
+		struct os_mbuf *om = ble_hs_mbuf_from_flat(bytes, static_cast<uint16_t>(length));
+		if (om && ble_gatts_notify_custom(conns[i], peripheralNotifyHandle_, om) == 0) sent = true;
+	}
+	return sent;
+}
+
+std::vector<uint8_t> HidServer::peripheralRead()
+{
+	uint8_t bytes[kPeripheralInboundMax];
+	portENTER_CRITICAL(&stateMux_);
+	const int length = peripheralInboundLen_;
+	if (length > 0) std::memcpy(bytes, peripheralInbound_, length);
+	peripheralInboundLen_ = 0;
+	peripheralWriteCount_ = 0;
+	portEXIT_CRITICAL(&stateMux_);
+	return std::vector<uint8_t>(bytes, bytes + length);
+}
+
+int HidServer::handlePeripheralAccess(uint16_t conn_handle, uint16_t attr_handle,
+                                      struct ble_gatt_access_ctxt *ctxt, void *arg)
+{
+	(void)conn_handle;
+	(void)arg;
+
+	if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
+		return 0;  // the data travels in notifications
+	}
+	if (ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR && attr_handle == peripheralWriteHandle_) {
+		uint8_t data[kPeripheralInboundMax];
+		uint16_t length = 0;
+		if (OS_MBUF_PKTLEN(ctxt->om) > sizeof(data)) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+		if (ble_hs_mbuf_to_flat(ctxt->om, data, sizeof(data), &length) != 0) return BLE_ATT_ERR_UNLIKELY;
+		if (length == 0) return 0;
+		portENTER_CRITICAL(&stateMux_);
+		// Make room by dropping the oldest whole writes, never part of one.
+		while (peripheralWriteCount_ > 0 &&
+		       (peripheralInboundLen_ + length > kPeripheralInboundMax || peripheralWriteCount_ == kPeripheralWritesMax)) {
+			const int drop = peripheralWriteLengths_[0];
+			std::memmove(peripheralInbound_, peripheralInbound_ + drop, peripheralInboundLen_ - drop);
+			peripheralInboundLen_ -= drop;
+			std::memmove(peripheralWriteLengths_, peripheralWriteLengths_ + 1, (peripheralWriteCount_ - 1) * sizeof(peripheralWriteLengths_[0]));
+			peripheralWriteCount_--;
+		}
+		std::memcpy(peripheralInbound_ + peripheralInboundLen_, data, length);
+		peripheralInboundLen_ += length;
+		peripheralWriteLengths_[peripheralWriteCount_++] = length;
+		portEXIT_CRITICAL(&stateMux_);
 		return 0;
 	}
 	return BLE_ATT_ERR_UNLIKELY;
@@ -1656,6 +1880,8 @@ int HidServer::handleGapEvent(struct ble_gap_event *event)
 		} else if (attr == midiAttrHandle_) {
 			bind(midiSrvConn_);
 			if (on) linkSetKind(conn, kLinkMidiServed);  // a DAW, not a HID host
+		} else if (peripheralEnabled_ && attr == peripheralNotifyHandle_) {
+			peripheralSubscribe(conn, on);  // a companion (un)subscribed to the app's data
 		} else if (attr == configCtrlAttrHandle_) {
 			bind(configCtrlConn_);  // portal subscribed to CTRL status notifications
 		} else if (attr == otaCtrlAttrHandle_) {
@@ -1813,8 +2039,10 @@ void HidServer::startAdvertising()
 	// The AD packet is full (flags+name+appearance+16-bit UUIDs), so the 128-bit
 	// BLE-MIDI service UUID rides in the scan response — active scanners
 	// (macOS/iOS MIDI browsers) see it and list this device as a MIDI port.
-	if (midiEnabled_) {
-		ble_uuid128_t midi_uuid[1] = {kMidiServiceUuid};
+	// A scan response holds one 128-bit UUID next to nothing else, so an app
+	// that enables both is found by its own data service.
+	if (peripheralEnabled_ || midiEnabled_) {
+		ble_uuid128_t midi_uuid[1] = {peripheralEnabled_ ? peripheralServiceUuid_ : kMidiServiceUuid};
 		struct ble_hs_adv_fields rsp = {0};
 		rsp.uuids128 = midi_uuid;
 		rsp.num_uuids128 = 1;
@@ -2024,6 +2252,7 @@ void HidServer::forgetLinkState(uint16_t h)
 	if (batteryConn_ == h) batteryConn_ = kNoConn;
 	if (imuConn_ == h) imuConn_ = kNoConn;
 	if (midiSrvConn_ == h) midiSrvConn_ = kNoConn;
+	peripheralSubscribe(h, false);
 	if (configCtrlConn_ == h) configCtrlConn_ = kNoConn;
 	if (otaCtrlConn_ == h) otaCtrlConn_ = kNoConn;
 	configClearConn(h);  // drop this conn's AUTH unlock
@@ -3037,6 +3266,21 @@ void HidServer::init(const char *device_name, uint16_t appearance, const char *m
 		// A HID app's table is unchanged. A host that bonded with the board while
 		// it served HID and then meets a non-HID app sees the later handles move,
 		// and may have to forget the board once (it would offer to pair anyway).
+		// The app data service goes last in whichever table is used, so it
+		// moves no other handle.
+		if (peripheralEnabled_) {
+			constexpr int kCap = sizeof(gattServices_) / sizeof(gattServices_[0]);
+			int n = 0;
+			bool added = false;  // by an earlier attempt of this init
+			while (n < kCap - 1 && gattServices_[n].type != 0) {
+				added = added || gattServices_[n].uuid == &peripheralServiceUuid_.u;
+				n++;
+			}
+			if (!added && n < kCap - 1) {
+				gattServices_[n] = peripheralService_;
+				gattServices_[n + 1] = {};
+			}
+		}
 		const struct ble_gatt_svc_def *services = gattServices_;
 		hidServicesRegistered_ = appearance_ != 0;
 		if (!hidServicesRegistered_) services = gattServices_ + 2;
@@ -3220,6 +3464,7 @@ const struct ble_gatt_svc_def *HidServer::buildExtensionTable()
 	if (const struct ble_gatt_svc_def *extra = ext_->gattServices()) {
 		for (int i = 0; extra[i].type != 0 && n < kCap - 1; i++) extTable_[n++] = extra[i];
 	}
+	if (peripheralEnabled_ && n < kCap - 1) extTable_[n++] = peripheralService_;
 	extTable_[n] = {};
 	return extTable_;
 }
