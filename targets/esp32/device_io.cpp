@@ -2,9 +2,14 @@
 #include "i2c.h"
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
+#include "esp_sleep.h"
+#include "soc/soc_caps.h"
 #include <mutex>
 
 extern "C" void *gea_board_i2c_bus(int, int, bool *) __attribute__((weak));
+extern "C" bool gea_board_prepare_sleep() __attribute__((weak));
+extern "C" bool gea_board_radio_sleep() __attribute__((weak));
+extern "C" bool gea_board_external_power(bool) __attribute__((weak));
 
 namespace gea::host::device_io {
 namespace {
@@ -84,5 +89,45 @@ bool transfer(int handle, const uint8_t *tx, size_t n, uint8_t *rx, size_t m) {
 	if (n) return i2c_master_transmit(d->dev, tx, n, timeout) == ESP_OK;
 	if (m) return i2c_master_receive(d->dev, rx, m, timeout) == ESP_OK;
 	return i2c_master_probe(d->bus, d->address, timeout) == ESP_OK;
+}
+
+bool external(bool on) { return gea_board_external_power && gea_board_external_power(on); }
+bool radioSleep() { return gea_board_radio_sleep && gea_board_radio_sleep(); }
+int reason() {
+	switch (esp_sleep_get_wakeup_cause()) {
+	case ESP_SLEEP_WAKEUP_UNDEFINED: return 0;
+	case ESP_SLEEP_WAKEUP_TIMER: return 1;
+	case ESP_SLEEP_WAKEUP_EXT0:
+	case ESP_SLEEP_WAKEUP_EXT1:
+	case ESP_SLEEP_WAKEUP_GPIO: return 2;
+	default: return 3;
+	}
+}
+
+bool sleep(double seconds, int pin, bool high) {
+	if (pin < 0 && seconds <= 0) return false;
+	if (pin >= 0) {
+#if SOC_PM_SUPPORT_EXT1_WAKEUP
+		if (pin >= 64 || !esp_sleep_is_valid_wakeup_gpio(static_cast<gpio_num_t>(pin))) return false;
+		const auto level = high ? ESP_EXT1_WAKEUP_ANY_HIGH : static_cast<esp_sleep_ext1_wakeup_mode_t>(0);
+		if (esp_sleep_enable_ext1_wakeup_io(1ULL << pin, level) != ESP_OK) return false;
+#elif SOC_GPIO_SUPPORT_HP_PERIPH_PD_SLEEP_WAKEUP
+		if (pin >= 64 || !esp_sleep_is_valid_wakeup_gpio(static_cast<gpio_num_t>(pin))) return false;
+		if (esp_sleep_enable_gpio_wakeup_on_hp_periph_powerdown(1ULL << pin,
+		    high ? ESP_GPIO_WAKEUP_GPIO_HIGH : ESP_GPIO_WAKEUP_GPIO_LOW) != ESP_OK) return false;
+#else
+		return false;
+#endif
+	}
+	const bool timer = seconds > 0;
+	if ((!timer || esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(seconds * 1e6)) == ESP_OK) &&
+	    (!gea_board_prepare_sleep || gea_board_prepare_sleep())) esp_deep_sleep_start();
+	if (timer) esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
+#if SOC_PM_SUPPORT_EXT1_WAKEUP
+	if (pin >= 0) esp_sleep_disable_ext1_wakeup_io(1ULL << pin);
+#elif SOC_GPIO_SUPPORT_HP_PERIPH_PD_SLEEP_WAKEUP
+	if (pin >= 0) esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
+#endif
+	return false;
 }
 }

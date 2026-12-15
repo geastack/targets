@@ -31,6 +31,7 @@ test('v1.2 has a 16 MiB layout with aligned, equally sized OTA slots', () => {
 test('v1.2 landscape uses the native panel scan order and independent radio bus', () => {
   assert.deepEqual(board.buttons.map(b => [b.code, b.pin, b.activeLevel]), [['Boot', 0, 0], ['User', 21, 0]])
   const component = read('main/CMakeLists.txt')
+  assert.match(component, /GEA_SPI_LCD_INITIAL_BRIGHTNESS=50\b/)
   assert.match(component, /DISPLAY_WIDTH 320/)
   assert.match(component, /DISPLAY_HEIGHT 170/)
   assert.match(component, /DISPLAY_NATIVE_WIDTH 170/)

@@ -17,6 +17,7 @@ endif()
 set(GEA_EMBEDDED_TARGET_EXTRA_REQUIRES bootloader_support esp_driver_ledc spi_flash esp_psram esp_driver_i2c esp_adc RadioLib mbedtls nvs_flash)
 set(GEA_EMBEDDED_TARGET_COMPILE_DEFINITIONS
     GEA_BOARD_EARLY_INIT=initVisionMaster
+    GEA_ST7789_PANEL_SLEEP=1 GEA_SPI_LCD_INITIAL_BRIGHTNESS=50
     GEA_ST7789_LOG_TAG="t190_display"
     GEA_ST7789_PCLK_HZ=${t190_clock} GEA_ST7789_SPI_MODE=0
     GEA_ST7789_GAP_X=35 GEA_ST7789_GAP_Y=0

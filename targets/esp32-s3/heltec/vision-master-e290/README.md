@@ -85,10 +85,12 @@ with the same status. Compare `rx`, `accepted` and `delivered` to distinguish
 a received frame, inbox admission and application retrieval. The sender's
 `tx` counter only records local transmission completion.
 
-## QuickLink I²C
+
+## QuickLink and power
 
 ```ts
 import I2C from 'embedded:io/i2c'
+import { Display, Power } from '@geastack/core'
 
 // Example for an attached BME280 at 0x76.
 const sensor = new I2C(0x76)
@@ -98,6 +100,10 @@ try {
 } finally {
   sensor.close()
 }
+
+Display.sleep()
+Display.wake()
+if (Power.wakeReason() === 'cold') Power.deepSleep({ seconds: 60, wakePin: 21 })
 ```
 
 The synchronous ECMA-419 subset also exports `I2C` from `@geastack/core`.
@@ -110,3 +116,12 @@ Use Uint8Array views for writes and in-place reads. A numeric read length
 returns an ArrayBuffer. Use `writeRead` for repeated START. Standalone
 `stop: false` transactions and I2C.Async are unsupported. Close devices
 before cutting power. The example sensor is external.
+
+Deep sleep restarts the app. A timer or a wake-capable pin is required.
+The default wake level is low (USER on GPIO21). Release the button before
+sleep. With both sources, either can wake the board. USB disconnects during
+sleep. Close any active LoRa or LoRaWAN session first. Shutdown puts
+the panel to sleep and disables the external rail. With a radio present, shutdown
+requires a radio sleep hook and fails if it is unavailable or refuses sleep.
+
+The panel shares Vext with QuickLink. `Power.setExternalPower(false)` sleeps the panel first. `Display.wake()` restores Vext and performs a full refresh.

@@ -15,10 +15,10 @@ Two 7 MiB OTA slots share flash with NVS, OTA metadata, PHY data and SPIFFS.
 | Function | Wiring and behavior |
 | --- | --- |
 | ST7789V3 LCD | SPI3 mode 0, SCLK 38, MOSI 48, CS 39, DC 47, reset 40. Native 170 × 320, X offset 35 in 240 × 320 GRAM. |
-| Display power | GPIO7 low enables TFT, GPIO17 drives active-high PWM backlight via Display.setBrightness. |
+| Display power | GPIO7 low enables TFT, GPIO17 drives active-high PWM backlight via Display.setBrightness. Boot brightness is 50%. |
 | Keys | BOOT on GPIO0 (Boot / Escape, also the system launcher), USER on GPIO21 (User / Enter). Both active low. |
 | HT-RA62 | SPI2 SCLK 9, MISO 11, MOSI 10, NSS 8, reset 12, BUSY 13, DIO1 14. DIO3 supplies the 1.8 V TCXO, DIO2 switches RF. |
-| QuickLink | Primary I²C SDA 2, SCL 1. GPIO5 high enables Vext. Native code can call gea::platform::t190::setExternalPower. |
+| QuickLink | Primary I²C SDA 2, SCL 1. GPIO5 high enables Vext. Use Power.setExternalPower(enabled). |
 | Battery | GPIO46 enables the 390 kΩ / 100 kΩ divider. GPIO6 is ADC1 channel 5. The calibrated reading is averaged over 16 samples. |
 | Expansion | GPIO3, 4, 15, 16 and UART TX 43 / RX 44. Check strapping restrictions before adding pull resistors. GPIO8–14 are shared with the fitted radio. |
 | Connectivity | ESP32-S3 Wi-Fi and BLE enabled by app capabilities. USB-C uses native USB Serial/JTAG on GPIO19/20. |
@@ -225,10 +225,12 @@ Neither image automatically transmits LoRa packets.
   Gea switches the rails on before initializing the buses, leaves backlight
   control to LEDC and initializes the external I²C bus on demand.
 
-## QuickLink I²C
+
+## QuickLink and power
 
 ```ts
 import I2C from 'embedded:io/i2c'
+import { Display, Power } from '@geastack/core'
 
 // Example for an attached BME280 at 0x76.
 const sensor = new I2C(0x76)
@@ -238,6 +240,10 @@ try {
 } finally {
   sensor.close()
 }
+
+Display.sleep()
+Display.wake()
+if (Power.wakeReason() === 'cold') Power.deepSleep({ seconds: 60, wakePin: 21 })
 ```
 
 The synchronous ECMA-419 subset also exports `I2C` from `@geastack/core`.
@@ -250,3 +256,12 @@ Use Uint8Array views for writes and in-place reads. A numeric read length
 returns an ArrayBuffer. Use `writeRead` for repeated START. Standalone
 `stop: false` transactions and I2C.Async are unsupported. Close devices
 before cutting power. The example sensor is external.
+
+Deep sleep restarts the app. A timer or a wake-capable pin is required.
+The default wake level is low (USER on GPIO21). Release the button before
+sleep. With both sources, either can wake the board. USB disconnects during
+sleep. Close any active LoRa or LoRaWAN session first. Shutdown puts
+the panel to sleep and disables the external rail. With a radio present, shutdown
+requires a radio sleep hook and fails if it is unavailable or refuses sleep.
+
+Panel sleep turns off the backlight and puts the controller into sleep mode. Wake restores the selected brightness and redraws the framebuffer.

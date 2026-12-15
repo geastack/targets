@@ -20,6 +20,15 @@ adc_oneshot_unit_handle_t adc;
 adc_cali_handle_t calibration;
 VisionRadio *availableRadio;
 int radioStatus = RADIOLIB_ERR_CHIP_NOT_FOUND;
+// Retain the disabled rails and radio chip select until the next boot.
+constexpr gpio_num_t retainedPins[] = {
+	GPIO_NUM_8, GPIO_NUM_46, board::externalPower,
+#ifdef GEA_FRAMEBUFFER_PANEL
+	GPIO_NUM_45,
+#else
+	GPIO_NUM_7,
+#endif
+};
 constexpr auto channel = static_cast<adc_channel_t>(board::batteryPin - 1);
 
 void output(gpio_num_t pin, bool high)
@@ -98,6 +107,8 @@ int batteryMillivolts()
 void initVisionMaster()
 {
 	using namespace gea::platform::heltec;
+	for (auto pin : retainedPins) gpio_hold_dis(pin);
+	gpio_deep_sleep_hold_dis();
 	setExternalPower(true);
 	output(GPIO_NUM_46, true); // ADC_CTRL
 	gea::platform::board::initPanelPower();
@@ -132,4 +143,40 @@ int Power::batteryPercent()
 	if (mv >= 4200) return 100;
 	return (mv - 3300) / 9;
 }
+}
+
+extern "C" void gea_display_set_powered(int);
+extern "C" int gea_display_powered();
+extern "C" bool gea_board_radio_sleep() __attribute__((weak));
+
+extern "C" bool gea_board_external_power(bool on)
+{
+#ifdef GEA_FRAMEBUFFER_PANEL
+	// EPD shares Vext. Never remove its supply during a waveform.
+	if (!on) {
+		gea_display_set_powered(0);
+		if (gea_display_powered()) return false;
+	}
+#endif
+	gea::platform::heltec::setExternalPower(on);
+	return true;
+}
+
+extern "C" bool gea_board_prepare_sleep()
+{
+	using namespace gea::platform::heltec;
+	if (radio() && (!gea_board_radio_sleep || !gea_board_radio_sleep())) return false;
+	gea_display_set_powered(0);
+	if (gea_display_powered()) return false;
+	setExternalPower(false);
+	output(GPIO_NUM_46, false);
+#ifdef GEA_FRAMEBUFFER_PANEL
+	output(GPIO_NUM_45, false);
+#else
+	output(GPIO_NUM_7, true);
+#endif
+	output(GPIO_NUM_8, true);
+	for (auto pin : retainedPins) gpio_hold_en(pin);
+	gpio_deep_sleep_hold_en();
+	return true;
 }

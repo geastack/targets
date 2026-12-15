@@ -631,6 +631,24 @@ public:
 		return count;
 	}
 
+#ifdef GEA_ST7789_PANEL_SLEEP
+	bool awake() const { return awake_; }
+	void setPowered(bool on)
+	{
+		take();
+		waitPanelPushIdle();
+		if (panel_ && on != awake_) {
+			if (!on) esp_lcd_panel_disp_on_off(panel_, false);
+			if (esp_lcd_panel_disp_sleep(panel_, !on) == ESP_OK) {
+				awake_ = on;
+				updateBacklightDuty();
+			}
+			if (awake_) esp_lcd_panel_disp_on_off(panel_, true);
+		}
+		give();
+		if (on && awake_) flushNativeLogicalRect({0, 0, logicalWidth(), logicalHeight()});
+	}
+#endif
 	void setBrightness(int brightness)
 	{
 		if (brightness < 0) brightness = 0;
@@ -758,7 +776,7 @@ private:
 
 	void updateBacklightDuty()
 	{
-		const std::uint32_t duty = static_cast<std::uint32_t>((kBacklightLedcMaxDuty * brightness_) / 100);
+		const std::uint32_t duty = static_cast<std::uint32_t>((kBacklightLedcMaxDuty * (awake_ ? brightness_ : 0)) / 100);
 		const esp_err_t setErr = ledc_set_duty(LEDC_LOW_SPEED_MODE, kBacklightLedcChannel, duty);
 		const esp_err_t updateErr = ledc_update_duty(LEDC_LOW_SPEED_MODE, kBacklightLedcChannel);
 		if (setErr != ESP_OK || updateErr != ESP_OK) {
@@ -1081,6 +1099,7 @@ private:
 
 		take();
 		bindCanvasLocked();
+		if (!awake_) { give(); return true; }
 		if (!panel_ || !frameBuffer_ || !stagingPixels_[0]) {
 			give();
 			return false;
@@ -1118,6 +1137,7 @@ private:
 	{
 		take();
 		bindCanvasLocked();
+		if (!awake_) { give(); return true; }
 		if (!panel_ || !frameBuffer_ || !stagingPixels_[0]) {
 			give();
 			return false;
@@ -1190,6 +1210,7 @@ private:
 	}
 
 	SemaphoreHandle_t mutex_ = nullptr;
+	bool awake_ = true;
 	esp_lcd_panel_handle_t panel_ = nullptr;
 	esp_lcd_panel_io_handle_t io_ = nullptr;
 	SemaphoreHandle_t flushDoneSem_ = nullptr;
@@ -1473,3 +1494,12 @@ void applyOrientation(gea::framework::display::DisplayOrientation)
 }
 
 }  // namespace gea::platform::display
+
+#ifdef GEA_ST7789_PANEL_SLEEP
+extern "C" void gea_display_set_powered(int on) {
+	gea::platform::esp32::st7789_spi_lcd::DisplayBackend::instance().setPowered(on != 0);
+}
+extern "C" int gea_display_powered() {
+	return gea::platform::esp32::st7789_spi_lcd::DisplayBackend::instance().awake();
+}
+#endif

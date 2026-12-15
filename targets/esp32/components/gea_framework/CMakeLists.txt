@@ -65,7 +65,7 @@ idf_component_register(
         esp_driver_gpio
         esp_driver_rmt
         esp_driver_uart
-        esp_driver_i2c
+        esp_driver_i2c esp_hw_support
         ${GEA_EMBEDDED_FRAMEWORK_2D_REQUIRES}
         # gea.targets.esp32.componentRequires: the components an app's own native
         # sources need headers or PUBLIC definitions from. REQUIRES is transitive,
