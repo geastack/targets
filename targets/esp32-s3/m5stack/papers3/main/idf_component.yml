@@ -2,10 +2,6 @@
 # solves into its build directory (esp32/app_project.cmake), so a range would let
 # a re-solve for another app's capabilities move them.
 dependencies:
-  # PCM <-> Opus at the WebRTC media-track boundary.
-  78/esp-opus: '^1.0.5'
-  # 1.5.0 requires LWIP IPv6 (sockaddr_in6); this target disables IPv6.
-  espressif/esp_peer: '==1.4.2'
   espressif/esp_lcd_touch_gt911: '==1.2.0~2'
   # Required even though this board has no speaker: the shared e-paper recipe
   # appends esp_codec_dev to the audio REQUIRES whenever the APP declares an

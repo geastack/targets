@@ -21,7 +21,6 @@ const cmakeLists = readFileSync(resolve(repoRoot, 'targets/esp32/board/board_com
 
 // This board carries no audio codec; the shared board component adds the
 // echo-cancellation library only for an app that asks for aec, never by default.
-// 78/esp-opus IS used (host/rtc_esp.cpp), behind the NETWORK capability rule.
 assert.ok(gatedBy('espressif/esp-sr', 'aec'), 'esp-sr is selected only by the aec capability')
 const unusedDirectDependencies = []
 
@@ -50,13 +49,10 @@ assert.doesNotMatch(
   'Standalone geatsc app output should not depend on a generated program.cpp wrapper'
 )
 
-assert.ok(gatedBy('78/esp-opus', 'network'), 'esp-opus is selected only by the network capability')
-
 for (const requiredDependency of [
   'espressif/esp_h264',
   'espressif/esp_lcd_sh8601',
   'esp_lcd_panel_io_additions',
-  'espressif/esp_peer',
   'espressif/esp_websocket_client'
 ]) {
   assert.ok(declared(requiredDependency), `ESP32 target should still declare required dependency ${requiredDependency}`)

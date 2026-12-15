@@ -362,8 +362,6 @@ idf_component_register(
         # @geastack framework C/C++ sources — single source of truth: @geastack/core/gea_sources.sh
         # (resolved via node_modules, shared with the web build).
         ${GEA_FW_APP_SENSITIVE_SOURCES}
-        # esp32-specific host shims (generic host + services come from the manifest):
-        "${GEA_HOST}/host/rtc_esp.cpp"
         "${GEA_EMBEDDED_ROOT}/targets/esp32/services/app_runner.cpp"
         "${GEA_EMBEDDED_ROOT}/targets/esp32/services/app_state.cpp"
         "${GEA_EMBEDDED_ROOT}/targets/esp32/services/battery_service.cpp"
