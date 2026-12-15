@@ -58,7 +58,13 @@ constexpr int kNativeWidth = platform_display::kNativeWidth;    // 135
 constexpr int kNativeHeight = platform_display::kNativeHeight;  // 240
 constexpr int kMaxLogicalWidth = kNativeHeight > kNativeWidth ? kNativeHeight : kNativeWidth;
 constexpr int kMaxPixels = kNativeWidth * kNativeHeight;
+// On a combined Wi-Fi/BLE image even the last 64-row DMA band (21,760
+// bytes on a T190) crowds out the Wi-Fi driver and radio worker stacks.
+#if !defined(GEA_EMBEDDED_WIFI_DISABLED) && !defined(GEA_EMBEDDED_BLE_DISABLED)
+constexpr int kFlushRowsDefault = 16;
+#else
 constexpr int kFlushRowsDefault = 64;
+#endif
 // ST7789V2 SPI panel (M5Stack StickS3): 135x240 on a 240x320 GRAM, SPI mode 0,
 // 8-bit command/parameter, color-inverted, RGB element order. 80 MHz pixel
 // clock — over the ST7789V2's spec'd ~62 MHz write cycle, but overclocking
@@ -261,6 +267,7 @@ public:
 		}
 		bool ok = true;
 		flushStats_.callCount++;
+		++odometerCalls_;
 		for (int i = 0; i < dirtyCount; ++i) {
 			const auto &rect = dirtyRects[i];
 			if (!flushNativeLogicalRect({rect.x0, rect.y0, rect.x1, rect.y1})) {
@@ -282,6 +289,7 @@ public:
 		if (needsFullPhysicalFlush_) {
 			const std::int64_t started = esp_timer_get_time();
 			flushStats_.callCount++;
+			++odometerCalls_;
 			ESP_LOGI(kTag, "first physical flush covers full logical frame %dx%d", logicalWidth(), logicalHeight());
 			const bool ok = flushNativeLogicalRect({0, 0, logicalWidth() - 1, logicalHeight() - 1});
 			flushStats_.totalUs += esp_timer_get_time() - started;
@@ -294,6 +302,7 @@ public:
 		const std::int64_t started = esp_timer_get_time();
 		bool ok = true;
 		flushStats_.callCount++;
+		++odometerCalls_;
 		for (int i = 0; i < count; ++i) {
 			const auto &rect = rects[i];
 			if (!flushNativeLogicalRect({rect.x0, rect.y0, rect.x1, rect.y1})) {
@@ -376,6 +385,7 @@ public:
 		const std::int64_t started = esp_timer_get_time();
 		bool ok = true;
 		flushStats_.callCount++;
+		++odometerCalls_;
 		for (int i = 0; i < regionCount; ++i) {
 			present::Rect region = clampLogicalRect(regions[i], logicalWidth(), logicalHeight());
 			if (!present::valid(region)) continue;
@@ -458,6 +468,7 @@ public:
 
 		const std::int64_t started = esp_timer_get_time();
 		flushStats_.callCount++;
+		++odometerCalls_;
 		const std::int64_t rasterStartUs = esp_timer_get_time();
 		if (canIncremental && !needsFullPhysicalFlush_) {
 			drawCircleBatchRaw(previousPresentFrame_.commands[1], clear.color, true);
@@ -551,8 +562,46 @@ public:
 	}
 
 	int flushChunkRows() const { return flushRows_; }
-	int flushQueueDepth() const { return flushDepth_; }
-	int flushBufferBytes() const { return kStagingBytes * kStagingDepth; }
+	int flushQueueDepth() const { return std::min(flushDepth_, stagingDepth_); }
+	int flushBufferBytes() const { return kStagingBytes * stagingDepth_; }
+
+	void reserveInternal(std::size_t bytes)
+	{
+		const auto bands = std::min<std::size_t>(bytes, kStagingDepth * kStagingBytes);
+		requestedDepth_.store(std::max(1, kStagingDepth - static_cast<int>((bands + kStagingBytes - 1) / kStagingBytes)));
+	}
+
+	void applyPendingInternalReserve()
+	{
+		const int wanted = requestedDepth_.exchange(0);
+		if (!wanted) return;
+		take();
+		if (!slotFree_) {
+			requestedDepth_.store(wanted);
+			give();
+			return;
+		}
+		// With the producer locked, drain the push task before changing
+		// either ring index. Keep slotReady_ alive while it sleeps on it.
+		waitPanelPushIdle();
+		stagingSlot_ = pushConsumeIdx_ = 0;
+		while (stagingDepth_ > wanted) {
+			xSemaphoreTake(slotFree_, portMAX_DELAY);
+			heap_caps_free(stagingPixels_[--stagingDepth_]);
+			stagingPixels_[stagingDepth_] = nullptr;
+		}
+		while (stagingDepth_ < wanted) {
+			// A temporary reservation ending must not exhaust the internal
+			// heap just as the network starts allocating tasks and packets.
+			if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < kStagingBytes + 20 * 1024) break;
+			auto *band = static_cast<std::uint16_t *>(heap_caps_malloc(kStagingBytes,
+				MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+			if (!band) break;
+			stagingPixels_[stagingDepth_++] = band;
+			xSemaphoreGive(slotFree_);
+		}
+		give();
+	}
 
 	bool copySnapshotRgb565(std::uint16_t *dst, int pixelCapacity, int *width, int *height)
 	{
@@ -593,6 +642,7 @@ public:
 	int brightness() const { return brightness_; }
 
 	platform_display::DisplayFlushPerfStats flushStats() const { return flushStats_; }
+	void flushOdometerRead(uint32_t &calls, uint64_t &pixels) const { calls = odometerCalls_; pixels = odometerPixels_; }
 	void flushStatsReset() { flushStats_ = {}; }
 
 	const char *flushStageName() const { return "idle"; }
@@ -874,8 +924,8 @@ private:
 		// a time), plus the staging ring's producer/consumer semaphores sized to
 		// the actual band count.
 		flushDoneSem_ = xSemaphoreCreateBinary();
-		slotFree_ = xSemaphoreCreateCounting(stagingDepth_, stagingDepth_);
-		slotReady_ = xSemaphoreCreateCounting(stagingDepth_, 0);
+		slotFree_ = xSemaphoreCreateCounting(kStagingDepth, stagingDepth_);
+		slotReady_ = xSemaphoreCreateCounting(kStagingDepth, 0);
 		if (!flushDoneSem_ || !slotFree_ || !slotReady_) {
 			ESP_LOGE(kTag, "failed to allocate flush semaphores");
 			return false;
@@ -1008,6 +1058,7 @@ private:
 		stagingSlot_ = (stagingSlot_ + 1) % stagingDepth_;
 		flushStats_.chunkCount++;
 		flushStats_.pixelCount += pixels;
+		odometerPixels_ += pixels;
 		xSemaphoreGive(slotReady_);
 	}
 
@@ -1164,6 +1215,7 @@ private:
 	int pushConsumeIdx_ = 0;
 	// Number of staging bands actually allocated (<= kStagingDepth); set in
 	// initPanel, which degrades the ring under internal-RAM pressure.
+	std::atomic<int> requestedDepth_{0};
 	int stagingDepth_ = kStagingDepth;
 	// Landscape-on-portrait-panel flush rotation (see applyPanelOrientation).
 	int flushRotation_ = kFlushRotationNone;
@@ -1174,6 +1226,8 @@ private:
 	bool backgroundCacheAttempted_ = false;
 	bool backdropCacheAttempted_ = false;
 	platform_display::DisplayFlushPerfStats flushStats_{};
+	uint32_t odometerCalls_ = 0;
+	uint64_t odometerPixels_ = 0;
 	present::Frame previousPresentFrame_{};
 	bool previousPresentValid_ = false;
 	bool needsFullPhysicalFlush_ = true;
@@ -1354,10 +1408,10 @@ void Display::rebindCanvasToFramebuffer() { gea::platform::esp32::st7789_spi_lcd
 bool Display::streamRect(int x, int y, int w, int h, DisplayStreamRasterFn raster, void *user) { return gea::platform::esp32::st7789_spi_lcd::DisplayBackend::instance().streamRect(x, y, w, h, raster, user); }
 bool Display::present(const DisplayPresentCommand *commands, int command_count) { return gea::platform::esp32::st7789_spi_lcd::DisplayBackend::instance().presentCommands(commands, command_count); }
 void Display::setFlushConfig(int chunk_rows, int queue_depth) { gea::platform::esp32::st7789_spi_lcd::DisplayBackend::instance().setFlushConfig(chunk_rows, queue_depth); }
-void Display::reserveInternal(std::size_t) {}
+void Display::reserveInternal(std::size_t bytes) { gea::platform::esp32::st7789_spi_lcd::DisplayBackend::instance().reserveInternal(bytes); }
 bool Display::setHighBrightnessMode(bool) { return false; }
 bool Display::highBrightnessMode() { return false; }
-void Display::applyPendingInternalReserve() {}
+void Display::applyPendingInternalReserve() { gea::platform::esp32::st7789_spi_lcd::DisplayBackend::instance().applyPendingInternalReserve(); }
 int Display::flushChunkRows() { return gea::platform::esp32::st7789_spi_lcd::DisplayBackend::instance().flushChunkRows(); }
 int Display::flushQueueDepth() { return gea::platform::esp32::st7789_spi_lcd::DisplayBackend::instance().flushQueueDepth(); }
 int Display::flushBufferBytes() { return gea::platform::esp32::st7789_spi_lcd::DisplayBackend::instance().flushBufferBytes(); }
@@ -1405,6 +1459,7 @@ void Display::flushStatsRead(std::int64_t *total_us, int *call_count, int *pixel
 	if (pixel_count) *pixel_count = stats.pixelCount;
 }
 DisplayFlushPerfStats Display::flushPerfStatsRead() { return gea::platform::esp32::st7789_spi_lcd::DisplayBackend::instance().flushStats(); }
+void Display::flushOdometerRead(uint32_t &calls, uint64_t &pixels) { gea::platform::esp32::st7789_spi_lcd::DisplayBackend::instance().flushOdometerRead(calls, pixels); }
 void Display::flushStatsReset() { gea::platform::esp32::st7789_spi_lcd::DisplayBackend::instance().flushStatsReset(); }
 const char *Display::flushStageName() { return gea::platform::esp32::st7789_spi_lcd::DisplayBackend::instance().flushStageName(); }
 int Display::flushStageChunk() { return gea::platform::esp32::st7789_spi_lcd::DisplayBackend::instance().flushStageChunk(); }

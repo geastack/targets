@@ -20,7 +20,7 @@ endif()
 # The remaining per-board pieces default to a file of that name in the board's
 # main/ dir. A board whose piece is a shared chip or chip-family implementation
 # points the variable at it (never at another board's directory).
-foreach(_gea_piece DISPLAY:display I2C:i2c LAUNCHER_BUTTON:launcher_button POWER:power SDCARD:sdcard_mount TOUCH:touch)
+foreach(_gea_piece APP_MAIN:app_main BUTTONS:buttons DISPLAY:display I2C:i2c LAUNCHER_BUTTON:launcher_button POWER:power SDCARD:sdcard_mount TOUCH:touch)
     string(REPLACE ":" ";" _gea_piece "${_gea_piece}")
     list(GET _gea_piece 0 _gea_piece_var)
     list(GET _gea_piece 1 _gea_piece_file)
@@ -423,8 +423,8 @@ endif()
 set(GEA_EMBEDDED_TARGET_LAUNCHER_BUTTON_SOURCES "${GEA_EMBEDDED_TARGET_LAUNCHER_BUTTON_SOURCE}")
 idf_component_register(
     SRCS
-        "app_main.cpp"
-        "buttons.cpp"
+        "${GEA_EMBEDDED_TARGET_APP_MAIN_SOURCE}"
+        "${GEA_EMBEDDED_TARGET_BUTTONS_SOURCE}"
         "${GEA_EMBEDDED_TARGET_DISPLAY_SOURCE}"
         "${GEA_EMBEDDED_TARGET_I2C_SOURCE}"
         "${GEA_EMBEDDED_TARGET_IMU_SOURCE}"
