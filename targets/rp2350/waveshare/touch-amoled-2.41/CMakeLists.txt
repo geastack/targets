@@ -199,6 +199,7 @@ if(GEA_EMBEDDED_APP)
             --out-dir "${GEA_APP_BUILD_DIR}"
             --geatsc-bin "${GEA_GEATSC_BIN}"
             --gea-ir-backend
+            --cooperative-workers
             --cpp-prelude-symbol gea_plugin_cpp_register_prelude
             --pixel-panel-endian 1
             --font-viewport-width ${GEA_EMBEDDED_DISPLAY_WIDTH}
@@ -209,6 +210,7 @@ if(GEA_EMBEDDED_APP)
         COMMAND "${CMAKE_COMMAND}" -E touch "${GEA_APP_STAMP}"
         DEPENDS
             "${GEA_BUILD_CONFIG_JSON}"
+            "${GEA_CORE}/scripts/gea-worker-modules.mjs"
             "${GEA_CORE}/scripts/build-gea-vite-geatsc.mjs"
             "${GEA_CORE}/scripts/generate-gea-embedded-fonts.mjs"
             ${GEA_APP_INPUTS}

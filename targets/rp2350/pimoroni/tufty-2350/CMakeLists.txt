@@ -181,6 +181,7 @@ if(GEA_EMBEDDED_APP)
             --out-dir "${GEA_APP_BUILD_DIR}"
             --geatsc-bin "${GEA_GEATSC_BIN}"
             --gea-ir-backend
+            --cooperative-workers
             --pixel-panel-endian 1
             --font-viewport-width ${GEA_RP2350_TUFTY_DISPLAY_WIDTH}
             --font-viewport-height ${GEA_RP2350_TUFTY_DISPLAY_HEIGHT}
@@ -189,6 +190,7 @@ if(GEA_EMBEDDED_APP)
         COMMAND "${CMAKE_COMMAND}" -E touch "${GEA_APP_STAMP}"
         DEPENDS
             "${GEA_BUILD_CONFIG_JSON}"
+            "${GEA_CORE}/scripts/gea-worker-modules.mjs"
             "${GEA_CORE}/scripts/build-gea-vite-geatsc.mjs"
             ${GEA_APP_INPUTS}
             "${GEA_GEATSC_BIN}"

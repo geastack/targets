@@ -560,6 +560,7 @@ public:
 Ft6336Bus gTouchBus;
 gea::chips::ft6336::ControllerCore gTouchCore;
 gea::platform::touch::Touchscreen::Observer gTouchObserver = nullptr;
+gea::platform::touch::Touchscreen::PointerObserver gPointerObserver = nullptr;
 bool gTouchInitialized = false;
 bool gTouching = false;
 int gTouchX = 0;
@@ -1557,22 +1558,50 @@ void pollTouch()
 		return;
 	}
 	gea::chips::ft6336::MultiTouchSample sample{};
-	const bool ok = gTouchCore.readMulti(gTouchBus, sample);
-	if (ok && sample.count > 0) {
-		const int x = std::clamp(sample.x[0], 0, kPanelWidth - 1);
-		const int y = std::clamp(sample.y[0], 0, kPanelHeight - 1);
-		const auto phase = gTouching ? gea::platform::touch::Phase::Move : gea::platform::touch::Phase::Down;
-		if (!gTouching || x != gTouchX || y != gTouchY) {
-			gTouchObserver(phase, true, x, y);
+	gTouchCore.readMulti(gTouchBus, sample);
+	using gea::platform::touch::Phase;
+	// Record order can change when a contact lifts. Keep each hardware ID
+	// bound to the same logical pointer until that contact ends.
+	static int ids[2] = {-1, -1};
+	static int secondX = 0, secondY = 0;
+	int records[2] = {-1, -1};
+	for (int i = 0; i < sample.count; ++i) {
+		for (int slot = 0; slot < 2; ++slot) {
+			if (ids[slot] == sample.id[i]) records[slot] = i;
 		}
-		gTouching = true;
-		gTouchX = x;
-		gTouchY = y;
-		return;
 	}
-	if (gTouching) {
-		gTouchObserver(gea::platform::touch::Phase::Up, false, gTouchX, gTouchY);
-		gTouching = false;
+	for (int slot = 0; slot < 2; ++slot) {
+		if (ids[slot] < 0 || records[slot] >= 0) continue;
+		if (slot == 0) {
+			gTouching = false;
+			gTouchObserver(Phase::Up, false, gTouchX, gTouchY);
+		} else if (gPointerObserver) {
+			gPointerObserver(Phase::Up, false, secondX, secondY, 1);
+		}
+		ids[slot] = -1;
+	}
+	for (int i = 0; i < sample.count; ++i) {
+		if (records[0] == i || records[1] == i) continue;
+		records[records[0] < 0 ? 0 : 1] = i;
+	}
+	for (int slot = 0; slot < 2; ++slot) {
+		const int i = records[slot];
+		if (i < 0) continue;
+		const int x = std::clamp(sample.x[i], 0, kPanelWidth - 1);
+		const int y = std::clamp(sample.y[i], 0, kPanelHeight - 1);
+		const Phase phase = ids[slot] < 0 ? Phase::Down : Phase::Move;
+		ids[slot] = sample.id[i];
+		int &lastX = slot ? secondX : gTouchX;
+		int &lastY = slot ? secondY : gTouchY;
+		if (phase == Phase::Move && x == lastX && y == lastY) continue;
+		lastX = x;
+		lastY = y;
+		if (slot == 0) {
+			gTouching = true;
+			gTouchObserver(phase, true, x, y);
+		} else if (gPointerObserver) {
+			gPointerObserver(phase, true, x, y, 1);
+		}
 	}
 #endif
 }
@@ -2053,7 +2082,7 @@ bool Display::present(const DisplayPresentCommand *commands, int commandCount)
 			gDisplayCanvas.drawImage(command.drawImageScaled.pixels, command.drawImageScaled.alphaPixels,
 			                         command.drawImageScaled.srcWidth, command.drawImageScaled.srcHeight,
 			                         command.drawImageScaled.x, command.drawImageScaled.y,
-			                         command.drawImageScaled.w, command.drawImageScaled.h);
+			                         command.drawImageScaled.w, command.drawImageScaled.h, command.drawImageScaled.pixelDouble);
 			break;
 		case DisplayPresentCommandType::DrawImageRotated90CW:
 			gDisplayCanvas.setGlobalAlpha(command.drawImageRotated90CW.alpha);
@@ -2283,6 +2312,15 @@ void Touchscreen::setObserver(Observer observer)
 {
 #if GEA_RP2350_HAS_TOUCH
 	gTouchObserver = observer;
+#else
+	(void)observer;
+#endif
+}
+
+void Touchscreen::setPointerObserver(PointerObserver observer)
+{
+#if GEA_RP2350_HAS_TOUCH
+	gPointerObserver = observer;
 #else
 	(void)observer;
 #endif

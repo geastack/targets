@@ -57,10 +57,13 @@ extern "C" void gea_touch_trace_consumed(int phase, bool touching, int x, int y,
   input::consumed(deviceUs, phase, touching, x, y, pointerId, handlerX, handlerY);
 }
 enum class TouchPhase { Down = 1, Move = 2, Up = 3 };
-struct Event { TouchPhase touchPhase; bool touching; int x, y, pointerId; };
+// data: the sample time core's dispatch carries with each touch (touch_runtime.cpp).
+struct Event { TouchPhase touchPhase; bool touching; int x, y, pointerId; int data; };
 namespace gea::platform::touch {
 struct Touchscreen {
   static void consumeLatestMove(int *x, int *y) { *x = 60; *y = 70; }
+  // Dispatch takes the latest cached move and its sample time together.
+  static int consumeTimedMove(int *x, int *y, int queuedMs) { consumeLatestMove(x, y); return queuedMs; }
 };
 }
 struct TouchRuntime {
@@ -86,7 +89,8 @@ public:
   bool dispatchSecondary(const Event &) { return false; }
   bool retireInvalidPrimary(bool) { return false; }
   ${method('static void recordConsumed(const Event &event, bool touching, int x, int y,')}
-  bool consume(const Event &event) { ${consume} return changed; }
+  // The excerpt starts after dispatch reads the event's sample time.
+  bool consume(const Event &event) { [[maybe_unused]] int sampleMs = event.data; ${consume} return changed; }
 };
 int main() {
   input::Entry storage[3]{};
