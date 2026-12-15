@@ -1,4 +1,5 @@
 #include "board.h"
+#include "../../common/vision_master.h"
 #include "host/display_orientation.h"
 #include "framebuffer_panel.h"
 #include "epaper_pixels.h"
@@ -18,7 +19,10 @@ namespace {
 constexpr auto pins = gea::platform::board::display;
 spi_device_handle_t spi;
 TaskHandle_t worker;
-std::mutex lock;
+std::mutex lock, panelLock;
+std::atomic<bool> awake{true};
+std::atomic<bool> powered{false};
+bool needsReset = false, queued = false;
 uint8_t pending[bytes], active[bytes];
 std::atomic<int> updates{}, failures{}, partials{}, fullMs{}, partialMs{}, changedPixels{}, planeBytes{};
 
@@ -120,13 +124,19 @@ void run(void *)
 	enabled = false;
 #endif
 	int consecutive = 0, retries = 0;
-	bool powered = false, usingIcon = false;
+	bool usingIcon = false;
 #ifdef GEA_E290_FAST_LUT
 	int64_t firstIcon = 0;
 #endif
 	for (;;) {
 		// 03 switches off the analog supply and clock between bursts.
-		if (!ulTaskNotifyTake(pdTRUE, powered ? pdMS_TO_TICKS(usingIcon ? 230 : 40) : portMAX_DELAY)) {
+		const auto notified = ulTaskNotifyTake(pdTRUE, powered ? pdMS_TO_TICKS(usingIcon ? 230 : 40) : portMAX_DELAY);
+		std::lock_guard panelGuard(panelLock);
+		if (!awake) continue;
+		if (needsReset) {
+			needsReset = ready = false;
+			retries = consecutive = 0;
+		} else if (!notified) {
 			powered = false;
 			if (activate(0x03)) continue;
 			++failures;
@@ -139,6 +149,7 @@ void run(void *)
 		{
 			std::lock_guard guard(lock);
 			ulTaskNotifyTake(pdTRUE, 0);
+			queued = false;
 			if (ready) {
 				const auto changed = changedWindow(active, pending, bits);
 				if (!bits && !powered) continue;
@@ -208,6 +219,38 @@ void run(void *)
 }
 }
 
+extern "C" int gea_display_powered() { return awake.load(); }
+extern "C" void gea_display_set_powered(int on)
+{
+	std::lock_guard guard(panelLock);
+	if (!worker || awake == bool(on)) return;
+	if (on) {
+		gea::platform::heltec::setExternalPower(true);
+		needsReset = true;
+		awake = true;
+		xTaskNotifyGive(worker);
+		return;
+	}
+	// Preserve the final frame if present() beat the worker to the panel lock.
+	bool flush = false;
+	{
+		std::lock_guard frameGuard(lock);
+		flush = queued && (needsReset || !updates || std::memcmp(active, pending, bytes));
+		if (flush) std::memcpy(active, pending, bytes);
+		queued = false;
+	}
+	if ((powered && !activate(0x03)) ||
+	    (flush && (!reset() || !refresh(full, false, false, false))) ||
+	    !idle(true) || !reg(0x10, {0x01})) {
+		++failures;
+		needsReset = true;
+		return;
+	}
+	if (flush) ++updates;
+	powered = false;
+	awake = false;
+}
+
 int refreshCount() { return updates.load(); }
 int errorCount() { return failures.load(); }
 void printRefreshStats()
@@ -252,6 +295,7 @@ void present(const uint16_t *pixels)
 	default: break;
 	}
 	pack(pixels, pending, rotation);
+	queued = true;
 	xTaskNotifyGive(worker);
 }
 }
