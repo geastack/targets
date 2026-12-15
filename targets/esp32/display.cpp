@@ -84,6 +84,8 @@ namespace present = gea::framework::display_present;
 
 // Persistent transfer evidence, independent of serial logging or perf builds.
 static std::atomic<uint32_t> gCompletedDisplayChunks{0};
+extern "C" bool gea_display_vertical_runs() { return true; }
+
 extern "C" uint32_t gea_display_completed_chunks() {
   return gCompletedDisplayChunks.load(std::memory_order_relaxed);
 }
@@ -270,6 +272,11 @@ namespace gea::platform::esp32::display
 // every pixel it shows each frame. Every other panel access waits for the
 // present task to go idle (see panel()), so panel commands stay serialized
 // behind the colour DMA exactly as on the synchronous path.
+// Optional three-plane RGB565 cache. Async presentation alone must not
+// reserve its six bytes per screen pixel or its internal overlap mask.
+#ifndef GEA_EMBEDDED_DISPLAY_LAYER_CACHE
+#define GEA_EMBEDDED_DISPLAY_LAYER_CACHE 0
+#endif
 #ifndef GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT
 #define GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT 0
 #endif
@@ -2483,7 +2490,7 @@ namespace gea::platform::esp32::display
 #if GEA_EMBEDDED_DISPLAY_PRESENT_SPLIT_LOG
       const int64_t splitExStart = esp_timer_get_time();
 #endif
-      const bool extracted = present::extractFrame(commands, commandCount, current);
+      const bool extracted = present::extractFrame(commands, commandCount, current, false, true);
 #if GEA_EMBEDDED_DISPLAY_PRESENT_SPLIT_LOG
       splitExtractUs_ += esp_timer_get_time() - splitExStart;
 #endif
@@ -2496,7 +2503,8 @@ namespace gea::platform::esp32::display
       if (!present::frameHasOpaqueBase(current, __obW, __obH))
         return false;
 
-      // Flush on the calling (app) frame task. When the app opted into tearing sync
+      // Except for owned snapshots on the serialized async presenter,
+      // flush on the calling (app) frame task. When the app opted into tearing sync
       // (Display.setVSync(true)) the flush aligns its GRAM write to the panel's VBlank
       // (TE) edge; otherwise it flushes immediately (the pre-vsync behavior). The flush
       // MUST stay on this task: the CO5300 serializes all panel SPI (CS held across the
@@ -2618,7 +2626,11 @@ namespace gea::platform::esp32::display
       const bool skipDiff = invalidateRequested_ || presentScale_ == 2;
       invalidateRequested_ = false;
       int regionCount;
-      if (skipDiff)
+      bool fullUpload = skipDiff;
+#if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT && GEA_EMBEDDED_DISPLAY_LAYER_CACHE
+      fullUpload |= layerEnd_ && layersValid_;
+#endif
+      if (fullUpload)
       {
         regions[0] = present::clampAndAlign(
             present::Rect{0, 0, platform_display::kWidth - 1, platform_display::kHeight - 1},
@@ -2695,6 +2707,10 @@ namespace gea::platform::esp32::display
       }
       if (regionCount <= 0)
       {
+#if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT && GEA_EMBEDDED_DISPLAY_LAYER_CACHE
+        layerEnd_ = 0;
+        layersValid_ = false;
+#endif
         std::swap(previousPresentFrame_, current);
         previousPresentValid_ = true;
         lastPanelUpdateWasPresent_ = true;
@@ -2705,6 +2721,38 @@ namespace gea::platform::esp32::display
         return true;
       }
 
+#if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT && GEA_EMBEDDED_DISPLAY_LAYER_CACHE
+      prepareLayer(current);
+      if (!layerEnd_ && layerPixels_) releaseLayers();
+      // Only a self-contained snapshot may outlive the calling frame. Keep
+      // ownership on the app task. The next panel access drains the reader
+      // before replacing previousPresentFrame_ or its cached backdrop.
+      if (layerEnd_ && layersValid_ && !skipDiff && presentTask_ && presentAsyncOn_.load(std::memory_order_acquire)
+          && !presentKeep_.load(std::memory_order_acquire))
+      {
+        std::swap(previousPresentFrame_, current);
+        previousPresentValid_ = true;
+        lastPanelUpdateWasPresent_ = true;
+        externalPresentDamageCount_ = 0;
+        canvas_.resetDirty();
+        const bool updating = firstChangedRow_ < layerH;
+        if (updating) xSemaphoreTake(layerReady_, 0);
+        streamBatch_ = true;
+        presentBusy_.store(true, std::memory_order_release);
+        xTaskNotifyGive(presentTask_);
+        // The panel can start sending the unchanged top rows while we
+        // rebuild lower layers. The first intersecting strip joins us.
+        if (updating) {
+          paintChanges(previousPresentFrame_);
+          xSemaphoreGive(layerReady_);
+        }
+        return true;
+      }
+      if (firstChangedRow_ < layerH) {
+        paintChanges(current);
+        firstChangedRow_ = layerH;
+      }
+#endif
       long long flushedPx = 0;
       for (int i = 0; i < regionCount; i++)
         flushedPx += present::area(regions[i]);
@@ -3800,12 +3848,44 @@ namespace gea::platform::esp32::display
       return false;
     }
 
+    bool externalPresenter_ = false;
+#if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT && GEA_EMBEDDED_DISPLAY_LAYER_CACHE
+    bool streamBatch_ = false;
+    bool canStreamBatch(const present::Frame &f) const
+    {
+      using T = platform_display::DisplayPresentCommandType;
+      for (const auto &c : f.commands)
+      {
+        if (c.type == T::DrawImage) {
+          if (c.imageReference.id() < 0 || !present::imagePixelsStable(c)) return false;
+        } else if (c.type != T::FillRectRgb565 && c.type != T::FillCircleRgb565 && c.type != T::FillText)
+          return false;
+      }
+      return true;
+    }
+
+#endif
     static void presentTaskEntry(void *arg)
     {
       auto *self = static_cast<DisplayBackend *>(arg);
       for (;;)
       {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+#if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT && GEA_EMBEDDED_DISPLAY_LAYER_CACHE
+        if (self->streamBatch_) {
+          self->streamBatch_ = false;
+          self->streamStats_ = {};
+          if (!self->presentRegion(present::fullScreen(platform_display::kWidth, platform_display::kHeight),
+                                   self->previousPresentFrame_)) {
+            ESP_LOGW(kTag, "streaming canvas upload failed");
+            self->previousPresentValid_ = false;
+          }
+          self->presentDone_.fetch_add(1, std::memory_order_release);
+          self->presentBusy_.store(false, std::memory_order_release);
+          xSemaphoreGive(self->presentIdle_);
+          continue;
+        }
+#endif
         const present::Rect job = self->presentJob_;
         self->planPrefill();
         const int rows = job.y1 - job.y0 + 1;
@@ -4049,7 +4129,17 @@ namespace gea::platform::esp32::display
     {
       presentAsyncOn_.store(on, std::memory_order_release);
       if (!on)
+      {
         waitPresentIdleUnlessPresenter();
+#if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT && GEA_EMBEDDED_DISPLAY_LAYER_CACHE
+        releaseLayers();
+#endif
+        // Synchronous drawing overwrites frameBuffer_ without swapping it.
+        // Its old prefill must not suppress the first draw after resuming.
+        backdropDraw_ = Backdrop{};
+        backdropDrawHasImage_ = false;
+        backdropWanted_ = Backdrop{};
+      }
     }
 
     // Tears down what presentAsyncReady set up: the present task, its GDMA
@@ -4062,6 +4152,10 @@ namespace gea::platform::esp32::display
     // up again.
     void releaseAsyncPresent()
     {
+      waitPresentIdleUnlessPresenter();
+#if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT && GEA_EMBEDDED_DISPLAY_LAYER_CACHE
+      releaseLayers();
+#endif
       if (!presentTask_ || xTaskGetCurrentTaskHandle() == presentTask_)
       {
         presentFailed_ = false;
@@ -4069,7 +4163,8 @@ namespace gea::platform::esp32::display
       }
       presentAsyncOn_.store(false, std::memory_order_release);
       waitPresentIdleUnlessPresenter();
-      vTaskDelete(presentTask_);
+      if (externalPresenter_) vTaskDeleteWithCaps(presentTask_);
+      else vTaskDelete(presentTask_);
       presentTask_ = nullptr;
       if (presentTe_)
       {
@@ -4085,6 +4180,10 @@ namespace gea::platform::esp32::display
       if (presentMcpDone_)
         vSemaphoreDelete(presentMcpDone_);
       presentMcpDone_ = nullptr;
+#if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT && GEA_EMBEDDED_DISPLAY_LAYER_CACHE
+      if (layerReady_) vSemaphoreDelete(layerReady_);
+      layerReady_ = nullptr;
+#endif
       if (presentIdle_)
         vSemaphoreDelete(presentIdle_);
       presentIdle_ = nullptr;
@@ -4204,6 +4303,9 @@ namespace gea::platform::esp32::display
       const std::size_t bytes =
           static_cast<std::size_t>(kFramebufferStridePx) * platform_display::kHeight * sizeof(std::uint16_t);
       presentBuffer_ = static_cast<std::uint16_t *>(heap_caps_aligned_alloc(64, (bytes + 63U) & ~static_cast<std::size_t>(63U), MALLOC_CAP_SPIRAM));
+#if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT && GEA_EMBEDDED_DISPLAY_LAYER_CACHE
+      if (!layerReady_) layerReady_ = xSemaphoreCreateBinary();
+#endif
       presentIdle_ = presentBuffer_ ? xSemaphoreCreateBinary() : nullptr;
       if (!presentBuffer_ || !presentIdle_)
       {
@@ -4212,8 +4314,13 @@ namespace gea::platform::esp32::display
       }
       std::memcpy(presentBuffer_, frameBuffer_, bytes);
       TaskHandle_t task = nullptr;
-      if (xTaskCreatePinnedToCore(presentTaskEntry, "gea_present", 6144, this, uxTaskPriorityGet(nullptr), &task,
-                                  tskNO_AFFINITY) != pdPASS)
+      externalPresenter_ = false;
+      BaseType_t created = xTaskCreatePinnedToCore(presentTaskEntry, "gea_present", 6144, this, uxTaskPriorityGet(nullptr), &task, tskNO_AFFINITY);
+#if CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY
+      if (created != pdPASS) { externalPresenter_ = true; created = xTaskCreatePinnedToCoreWithCaps(presentTaskEntry, "gea_present", 6144, this, uxTaskPriorityGet(nullptr), &task, tskNO_AFFINITY, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+      }
+#endif
+      if (created != pdPASS)
       {
         ESP_LOGW(kTag, "async present task not created; presenting synchronously");
         return false;
@@ -4659,6 +4766,273 @@ namespace gea::platform::esp32::display
       return width >= (platform_display::kWidth * 3) / 4;
     }
 
+#if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT && GEA_EMBEDDED_DISPLAY_LAYER_CACHE
+    // Cache the result with no stroke and with one stroke of each paint.
+    // The paint stays BELOW all later text, icons and translucent controls.
+    // Overlaps replay a single pixel in painter order.
+    std::uint16_t *layerPixels_ = nullptr;
+    std::size_t layerEnd_ = 0;
+    bool layersValid_ = false;
+    std::vector<present::Rect> layerBoxes_;
+    static bool touches(const present::Rect &a, const present::Rect &b)
+    {
+      return a.x0 <= b.x1 && a.x1 >= b.x0 && a.y0 <= b.y1 && a.y1 >= b.y0;
+    }
+    static constexpr int layerW = platform_display::kWidth, layerH = platform_display::kHeight;
+    static constexpr int layerSize = layerW * layerH;
+    present::Rect layerChanges_[16];
+    int layerChangeCount_ = 0;
+    int firstChangedRow_ = layerH;
+    SemaphoreHandle_t layerReady_ = nullptr;
+    void releaseLayers()
+    {
+      heap_caps_free(layerPixels_);
+      layerPixels_ = nullptr;
+      layerEnd_ = 0;
+      layersValid_ = false;
+    }
+    void prepareLayer(const present::Frame &f)
+    {
+      layerChangeCount_ = 0;
+      firstChangedRow_ = layerH;
+      const auto oldEnd = layerEnd_;
+      layerEnd_ = 0;
+      if (!presentTask_ || !presentAsyncOn_.load(std::memory_order_acquire))
+        return;
+      using T = platform_display::DisplayPresentCommandType;
+      const auto &v = f.commands;
+      const auto &last = previousPresentFrame_.commands;
+      if (presentScale_ != 1 || v.empty() || v[0].type != T::DrawImage)
+        return;
+      std::size_t end = 0;
+      while (end < v.size() && v[end].verticalRuns.empty())
+        ++end;
+      if (!end || end + 1 >= v.size() || v[end + 1].verticalRuns.empty() || !canStreamBatch(f))
+        return;
+      for (std::size_t i = end + 2; i < v.size(); ++i)
+        if (!v[i].verticalRuns.empty())
+          return;
+      for (auto i : {end, end + 1})
+      {
+        if (v[i].verticalRuns.size() < 16 || !v[i].alpha)
+          return;
+        for (const auto &run : v[i].verticalRuns)
+          if (run.height >= 48)
+            return;
+      }
+      layerEnd_ = end;
+      bool same = previousPresentValid_ && oldEnd == end && last.size() == v.size();
+      if (same)
+        for (auto i : {end, end + 1})
+        {
+          if (v[i].color != last[i].color || v[i].alpha != last[i].alpha)
+            same = false;
+        }
+      if (!same)
+      {
+        layersValid_ = false;
+        return;
+      }
+      // Avoid caching transitions or rapidly changing full-screen material.
+      if (!present::commandsEqual(v[0], last[0]))
+      {
+        layersValid_ = false;
+        return;
+      }
+      int area = 0;
+      auto damage = [&](present::Rect box) {
+        box.x0 = std::max(0, box.x0);
+        box.y0 = std::max(0, box.y0);
+        box.x1 = std::min(layerW - 1, box.x1);
+        box.y1 = std::min(layerH - 1, box.y1);
+        if (!present::valid(box)) return true;
+        if (layerChangeCount_ == 16) return false;
+        area += present::area(box);
+        layerChanges_[layerChangeCount_++] = box;
+        return true;
+      };
+      if (!layersValid_) layerBoxes_.resize(v.size());
+      for (std::size_t i = 0; i < v.size(); ++i)
+      {
+        if (i == end || i == end + 1) continue;
+        if (layersValid_ && present::commandsEqual(v[i], last[i])) continue;
+        const auto before = layerBoxes_[i];
+        auto &box = layerBoxes_[i];
+        box = present::commandBounds(v[i], layerW, layerH);
+        if (v[i].type == T::FillText)
+        {
+          using gea::framework::graphics::Canvas;
+          const auto &c = v[i];
+          int l, r, t, bt;
+          if (c.fontFamilyId >= 0 &&
+              Canvas::measureTextInkX(c.text.c_str(), c.fontFamilyId, c.fontSizePx, l, r) &&
+              Canvas::measureTextInkY(c.text.c_str(), c.fontFamilyId, c.fontSizePx, t, bt))
+            box = {c.x + l, c.y + t, c.x + r, c.y + bt};
+          else
+            box = present::fullScreen(layerW, layerH);
+        }
+        if (!layersValid_) continue;
+        // A wrapping sprite can disappear at one edge and reappear at
+        // the other. The gap between its footprints hasn't changed.
+        if (v[i].type != last[i].type ||
+            !(touches(before, box) ? damage(present::unite(before, box)) : damage(before) && damage(box)))
+        {
+          layersValid_ = false;
+          return;
+        }
+      }
+      if (area > layerSize / 4)
+      {
+        layersValid_ = false;
+        return;
+      }
+      if (!layerPixels_)
+        layerPixels_ = static_cast<std::uint16_t *>(
+            heap_caps_malloc(layerSize * 6, MALLOC_CAP_SPIRAM));
+      if (!layerPixels_)
+      {
+        layersValid_ = false;
+        return;
+      }
+      if (layersValid_ && !layerChangeCount_)
+        return;
+      if (!layersValid_)
+      {
+        layerChanges_[0] = present::fullScreen(layerW, layerH);
+        layerChangeCount_ = 1;
+      }
+      if (layersValid_ && layerChangeCount_ && layerReady_)
+      {
+        for (int j = 0; j < layerChangeCount_; ++j)
+          firstChangedRow_ = std::min(firstChangedRow_, layerChanges_[j].y0);
+        if (firstChangedRow_ >= 32)
+          return;
+        firstChangedRow_ = layerH;
+      }
+      paintChanges(f);
+      layersValid_ = true;
+    }
+
+    void paintChanges(const present::Frame &f)
+    {
+      const auto &v = f.commands;
+      const auto end = layerEnd_;
+      for (int j = 0; j < layerChangeCount_; ++j)
+      {
+        const auto box = layerChanges_[j];
+        const int x = box.x0, y = box.y0, w = box.x1 - x + 1, h = box.y1 - y + 1;
+        gea::framework::graphics::Canvas canvas;
+        canvas.bindPixels(layerPixels_, layerW, layerH);
+        canvas.pushClip(x, y, w, h);
+        for (std::size_t i = 0; i < end; ++i)
+          if (touches(box, layerBoxes_[i]))
+            present::rasterCommandRows(canvas, layerPixels_, 0, layerW, 0, layerH, layerH, v[i]);
+        canvas.popClip();
+        // A span of equal background pixels only needs one pair of blends.
+        // Match the narrow stroke kernel, including its rounding.
+        const auto &a = v[end];
+        const auto &b = v[end + 1];
+        int prev = -1;
+        std::uint16_t ca = 0, cb = 0;
+        for (int r = y; r < y + h; ++r)
+        {
+          const int begin = r * layerW + x;
+          for (int k = begin; k < begin + w; ++k)
+          {
+            const auto bg = layerPixels_[k];
+            if (prev != bg)
+            {
+              prev = bg;
+              ca = a.alpha == 255 ? a.color : pixel::blendNative(a.color, bg, a.alpha);
+              cb = b.alpha == 255 ? b.color : pixel::blendNative(b.color, bg, b.alpha);
+            }
+            layerPixels_[k + layerSize] = ca;
+            layerPixels_[k + 2 * layerSize] = cb;
+          }
+        }
+        for (int variant = 2; variant >= 0; --variant)
+        {
+          auto *dst = layerPixels_ + variant * layerSize;
+          canvas.bindPixels(dst, layerW, layerH);
+          canvas.pushClip(x, y, w, h);
+          for (auto i = end + 2; i < v.size(); ++i)
+            if (touches(box, layerBoxes_[i]))
+              present::rasterCommandRows(canvas, dst, 0, layerW, 0, layerH, layerH, v[i]);
+          canvas.popClip();
+        }
+      }
+    }
+
+    bool copyLayer(std::uint16_t *dst, int row, int rows, int width, int left, const present::Frame &f)
+    {
+      if (!layerEnd_ || !layersValid_ || width != layerW || left || rows > kFlushChunkLimit)
+        return false;
+      if (row + rows > firstChangedRow_)
+      {
+        xSemaphoreTake(layerReady_, portMAX_DELAY);
+        firstChangedRow_ = layerH;
+      }
+      const int offset = row * width;
+      std::memcpy(dst, layerPixels_ + offset, width * rows * 2);
+      std::memset(touched_, 0, ((rows + 31) / 32) * sizeof(touched_[0]));
+      for (int i = 0; i < 2; ++i)
+      {
+        const auto *pixels = layerPixels_ + (i + 1) * layerSize + offset;
+        for (const auto &r : f.commands[layerEnd_ + i].verticalRuns)
+        {
+          if (r.x < 0 || r.x >= width || r.y >= row + rows || r.y + r.height <= row)
+            continue;
+          const int stop = std::min(rows, r.y + r.height - row);
+          for (int dy = std::max(0, r.y - row); dy < stop; ++dy)
+          {
+            const int k = dy * width + r.x;
+            auto &bits = touched_[dy >> 5][r.x];
+            const auto mask = 1u << (dy & 31);
+            if (bits & mask)
+            {
+              // Re-evaluate only this pixel, including every intersecting
+              // stroke in painter order. Do not double-blend the top layers.
+              const int y = row + dy;
+              const present::Rect one{r.x, y, r.x, y};
+              gea::framework::graphics::Canvas single;
+              std::uint16_t pixelValue = 0;
+              single.bindPixels(&pixelValue, 1, 1);
+              for (std::size_t j = 0; j < f.commands.size(); ++j)
+              {
+                const auto &c = f.commands[j];
+                if (!c.verticalRuns.empty())
+                {
+                  for (const auto &run : c.verticalRuns)
+                    if (run.x == r.x && run.y <= y && y < run.y + run.height)
+                      pixelValue = pixel::blendNative(c.color, pixelValue, c.alpha);
+                }
+                else if (c.type == platform_display::DisplayPresentCommandType::FillRectRgb565 &&
+                         touches(one, layerBoxes_[j]) && c.alpha && c.alpha != 255 &&
+                         (std::min(width, c.x + c.w) - std::max(0, c.x)) *
+                                 (std::min(row + rows, c.y + c.h) - std::max(row, c.y)) >=
+                             48)
+                {
+                  pixel::ConstBlend565 table;
+                  table.prepare(c.color, c.alpha);
+                  pixelValue = table.apply(pixelValue);
+                }
+                else if (touches(one, layerBoxes_[j]))
+                  present::rasterCommandRows(single, &pixelValue, r.x, 1, y, 1, layerH, c);
+              }
+              dst[k] = pixelValue;
+              continue;
+            }
+            bits |= mask;
+            dst[k] = pixels[k];
+          }
+        }
+      }
+      return true;
+    }
+    // A column mask keeps all pixels of a short vertical run in one word.
+    std::uint32_t touched_[(kFlushChunkLimit + 31) / 32][layerW]{};
+
+#endif
     // Raster one present chunk into `buffer` — the fill work presentRegion used to
     // do inline, extracted so the cross-core worker can run it on the idle core
     // while the present task streams the previous chunk. presentScale_==2 fills a
@@ -4703,6 +5077,9 @@ namespace gea::platform::esp32::display
         gea::framework::graphics::Canvas __rasterCanvas;
         __rasterCanvas.bindPixels(buffer, width, chunkRows);
         const int __chunkY1 = row + chunkRows - 1;
+#if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT && GEA_EMBEDDED_DISPLAY_LAYER_CACHE
+        if (copyLayer(buffer, row, chunkRows, width, regionX0, frame)) return;
+#endif
         for (std::size_t __ci = 0; __ci < presentCommandCount; __ci++)
         {
           if (presentCmdRowY1_[__ci] < row || presentCmdRowY0_[__ci] > __chunkY1)
@@ -4728,6 +5105,7 @@ namespace gea::platform::esp32::display
           }
 #endif
         }
+
       }
     }
 
@@ -4749,6 +5127,11 @@ namespace gea::platform::esp32::display
 
     bool presentRegion(const present::Rect &dirtyRegion, const present::Frame &frame)
     {
+#if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT && GEA_EMBEDDED_DISPLAY_LAYER_CACHE
+      auto &stats = &frame == &previousPresentFrame_ ? streamStats_ : flushStats_;
+#else
+      auto &stats = flushStats_;
+#endif
       present::Rect region = present::clampAndAlign(dirtyRegion, platform_display::kWidth, platform_display::kHeight);
       if (!present::valid(region))
         return true;
@@ -4798,7 +5181,7 @@ namespace gea::platform::esp32::display
         csHeldStream = panel().setWindow(region.x0, region.y0, region.x1, region.y1) == ESP_OK &&
                        panel().beginColorStream(LCD_CMD_RAMWR) == ESP_OK;
         const int64_t windowDeltaUs = esp_timer_get_time() - setWindowStartUs;
-        flushStats_.setWindowUs += windowDeltaUs;
+        stats.setWindowUs += windowDeltaUs;
 #if GEA_EMBEDDED_DISPLAY_PRESENT_SPLIT_LOG
         splitWindowUs_ += windowDeltaUs;
 #endif
@@ -4822,7 +5205,7 @@ namespace gea::platform::esp32::display
         setFlushStage(FlushStage::PresentSetWindow, 0);
         const int64_t setWindowStartUs = esp_timer_get_time();
         streamFlush = panel().setWindow(region.x0, region.y0, region.x1, region.y1) == ESP_OK;
-        flushStats_.setWindowUs += esp_timer_get_time() - setWindowStartUs;
+        stats.setWindowUs += esp_timer_get_time() - setWindowStartUs;
         if (!streamFlush)
           ESP_LOGW(kTag, "CO5300 present window setup failed, falling back to draw_bitmap");
 #else
@@ -4847,6 +5230,21 @@ namespace gea::platform::esp32::display
         int cy0 = 0;
         int cy1 = platform_display::kHeight - 1;
         present::commandRowExtent(frame.commands[ci], platform_display::kHeight, cy0, cy1);
+        const auto &cmd = frame.commands[ci];
+        // Resolve baked text once; otherwise every DMA strip walks every glyph.
+#if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT && GEA_EMBEDDED_DISPLAY_LAYER_CACHE
+        if (layerEnd_ && layersValid_ && cmd.type == platform_display::DisplayPresentCommandType::FillText) { cy0 = layerBoxes_[ci].y0; cy1 = layerBoxes_[ci].y1; }
+        else
+#endif
+        if (cmd.type == platform_display::DisplayPresentCommandType::FillText && cmd.fontFamilyId >= 0)
+        {
+          int top, bottom;
+          if (gea::framework::graphics::Canvas::measureTextInkY(cmd.text.c_str(), cmd.fontFamilyId, cmd.fontSizePx, top, bottom))
+          {
+            cy0 = cmd.y + top;
+            cy1 = cmd.y + bottom;
+          }
+        }
         presentCmdRowY0_[ci] = cy0;
         presentCmdRowY1_[ci] = cy1;
       }
@@ -4938,7 +5336,7 @@ namespace gea::platform::esp32::display
         const esp_err_t err = panel().queueColorStreamData(gea3dStreamFrame_, frameBytes,
                                                            /*keepCsActiveAfter=*/false,
                                                            /*signalCompletion=*/true);
-        flushStats_.chunkCount++;
+        stats.chunkCount++;
 #if GEA_EMBEDDED_DISPLAY_PRESENT_SPLIT_LOG
         splitTxKickUs_ += esp_timer_get_time() - txStart;
         splitTxKickN_++;
@@ -4986,7 +5384,7 @@ namespace gea::platform::esp32::display
           return false;
         }
         const int64_t slotWaitDeltaUs = esp_timer_get_time() - slotWaitStartUs;
-        flushStats_.slotWaitUs += slotWaitDeltaUs;
+        stats.slotWaitUs += slotWaitDeltaUs;
 #if GEA_EMBEDDED_DISPLAY_PRESENT_SPLIT_LOG
         splitSlotWaitUs_ += slotWaitDeltaUs;
 #endif
@@ -4996,7 +5394,7 @@ namespace gea::platform::esp32::display
         setFlushStage(FlushStage::PresentRaster, row);
         const int64_t rasterStartUs = esp_timer_get_time();
         rasterPresentChunkInto(buffer, row, chunkRows, width, frame, presentCommandCount, region.x0);
-        flushStats_.rasterUs += esp_timer_get_time() - rasterStartUs;
+        stats.rasterUs += esp_timer_get_time() - rasterStartUs;
 
 #if !GEA_EMBEDDED_PIXEL_PANEL_ENDIAN
         const int64_t byteSwapStartUs = esp_timer_get_time();
@@ -5004,7 +5402,7 @@ namespace gea::platform::esp32::display
         {
           buffer[i] = pixel::byteSwap16(buffer[i]);
         }
-        flushStats_.byteSwapUs += esp_timer_get_time() - byteSwapStartUs;
+        stats.byteSwapUs += esp_timer_get_time() - byteSwapStartUs;
 #endif
 
         const int64_t txStartUs = esp_timer_get_time();
@@ -5041,7 +5439,7 @@ namespace gea::platform::esp32::display
         esp_err_t err = panel().drawBitmap(region.x0, row, region.x1 + 1, row + chunkRows, buffer);
 #endif
         const int64_t txKickDelta = esp_timer_get_time() - txStartUs;
-        flushStats_.txUs += txKickDelta;
+        stats.txUs += txKickDelta;
 #if GEA_EMBEDDED_DISPLAY_PRESENT_SPLIT_LOG
         splitTxKickUs_ += txKickDelta;
         splitTxKickN_++;
@@ -5050,7 +5448,7 @@ namespace gea::platform::esp32::display
         if (splitProbeArm_ && splitKickN_ < kSplitProbeSlots)
           splitKickTs_[splitKickN_++] = esp_timer_get_time();
 #endif
-        flushStats_.chunkCount++;
+        stats.chunkCount++;
         if (err != ESP_OK)
         {
           ESP_LOGE(kTag, "LCD present failed: %s", esp_err_to_name(err));
@@ -5095,7 +5493,7 @@ namespace gea::platform::esp32::display
               setFlushStage(FlushStage::Idle, 0);
               return false;
             }
-            flushStats_.completeWaitUs += esp_timer_get_time() - paceWaitStartUs;
+            stats.completeWaitUs += esp_timer_get_time() - paceWaitStartUs;
             streamChunksSincePace = 0;
           }
         }
@@ -5126,7 +5524,7 @@ namespace gea::platform::esp32::display
             setFlushStage(FlushStage::Idle, 0);
             return false;
           }
-          flushStats_.completeWaitUs += esp_timer_get_time() - chunkDrainStartUs;
+          stats.completeWaitUs += esp_timer_get_time() - chunkDrainStartUs;
         }
       }
 
@@ -5146,7 +5544,7 @@ namespace gea::platform::esp32::display
       // acquired bus without waiting for in-flight transactions itself.
       closePresentCsStream();
       const int64_t completeWaitDeltaUs = esp_timer_get_time() - waitStartUs;
-      flushStats_.completeWaitUs += completeWaitDeltaUs;
+      stats.completeWaitUs += completeWaitDeltaUs;
 #if GEA_EMBEDDED_DISPLAY_PRESENT_SPLIT_LOG
       splitCompleteWaitUs_ += completeWaitDeltaUs;
       // [chunk.probe] tail: the region tail drain above guarantees every chunk's
@@ -5171,7 +5569,7 @@ namespace gea::platform::esp32::display
         s_splitProbeRuns++;
       }
 #endif
-      flushStats_.pixelCount += width * (region.y1 - region.y0 + 1);
+      stats.pixelCount += width * (region.y1 - region.y0 + 1);
       setFlushStage(FlushStage::Idle, 0);
       return true;
     }
@@ -6255,6 +6653,9 @@ namespace gea::platform::esp32::display
     }
 
     platform_display::DisplayFlushPerfStats flushStats_{};
+#if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT && GEA_EMBEDDED_DISPLAY_LAYER_CACHE
+    platform_display::DisplayFlushPerfStats streamStats_{};
+#endif
     std::atomic<std::uint32_t> flushOdometerCalls_{0};
     std::atomic<std::uint64_t> flushOdometerPixels_{0};
     gea::framework::graphics::Canvas canvas_{};
