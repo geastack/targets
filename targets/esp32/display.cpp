@@ -4808,7 +4808,8 @@ namespace gea::platform::esp32::display
     {
       const std::size_t slotBytes = static_cast<std::size_t>(kFlushScanlineWidth) * chunkRows * sizeof(std::uint16_t);
 #if GEA_EMBEDDED_DISPLAY_BANDED_UI
-      if (chunkRows >= platform_display::kHeight) return ESP_ERR_NO_MEM;
+      if (slotBytes >= static_cast<std::size_t>(platform_display::kWidth) * platform_display::kHeight * sizeof(std::uint16_t))
+        return ESP_ERR_NO_MEM;
 #endif
       const std::size_t totalBytes = slotBytes * depth;
       if (totalBytes > g_flushBudgetBytes)

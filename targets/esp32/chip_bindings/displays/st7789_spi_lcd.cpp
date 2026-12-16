@@ -1,13 +1,16 @@
 #include "display.h"
 
 #include "board.h"
+#ifndef GEA_EMBEDDED_DISPLAY_BANDED_UI
+#define GEA_EMBEDDED_DISPLAY_BANDED_UI 0
+#endif
 #ifndef GEA_ST7789_HARDWARE_ROTATION
 #define GEA_ST7789_HARDWARE_ROTATION GEA_EMBEDDED_DISPLAY_BANDED_UI
 #endif
 #if GEA_ST7789_HARDWARE_ROTATION && GEA_EMBEDDED_DISPLAY_ROTATE_LANDSCAPE
 #error "Choose either ST7789 hardware rotation or Canvas rotation"
 #endif
-#if GEA_EMBEDDED_DISPLAY_BANDED_UI && GEA_EMBEDDED_DISPLAY_ROTATE_LANDSCAPE
+#if GEA_EMBEDDED_DISPLAY_BANDED_UI && !GEA_ST7789_HARDWARE_ROTATION
 #error "Banded rendering requires panel rotation"
 #endif
 #ifndef GEA_SPI_LCD_JD9855
@@ -110,6 +113,9 @@ constexpr int kFlushRotationLandscapeSecondary = 2;
 // Internal-RAM bounce band for CPU-composed flushes. Wider hardware
 // landscape bands fit fewer rows in this same allocation.
 constexpr int kStagingBytes = kNativeWidth * kFlushRowsDefault * static_cast<int>(sizeof(std::uint16_t));
+#if GEA_EMBEDDED_DISPLAY_BANDED_UI
+static_assert(kFlushRowsDefault < kNativeHeight, "A DMA band must be smaller than the panel");
+#endif
 constexpr ledc_channel_t kBacklightLedcChannel = LEDC_CHANNEL_1;
 constexpr ledc_timer_t kBacklightLedcTimer = LEDC_TIMER_1;
 #ifndef GEA_SPI_LCD_BACKLIGHT_8_BIT
