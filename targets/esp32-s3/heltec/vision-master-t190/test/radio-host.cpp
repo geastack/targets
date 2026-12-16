@@ -99,6 +99,15 @@ int main()
 	assert(!LoRaWAN.join(id, id, id, empty));
 	assert(!LoRaWAN.join(id, id, key, id));
 	assert(LoRaWAN.join(id, id, key, empty));
+	assert(!LoRaWAN.join(id, id, key, empty, "US915", 2)); // old EU-only backend
+	wan.joinRegion = [](const uint8_t *, const uint8_t *, const uint8_t *, const uint8_t *,
+	                    const std::string &region, uint8_t bank) {
+		return region == "EU868" || (region == "US915" && bank == 2);
+	};
+	assert(LoRaWAN.join(id, id, key, empty, "US915", 2));
+	assert(!LoRaWAN.join(id, id, key, empty, "EU868", 1));
+	assert(!LoRaWAN.join(id, id, key, empty, "US915", 2.5));
+	assert(!LoRaWAN.join(id, id, key, empty, "US915", 258));
 	key[0] = 7;
 	assert(LoRaWAN.join(id, id, key, key));
 	for (double port : {-1., 0., 0.5, 1.5, 224., 257.}) assert(!LoRaWAN.send(port, id, true));
@@ -106,4 +115,31 @@ int main()
 	assert(LoRaWAN.send(1, id, true) && LoRaWAN.send(223, id, true));
 	assert(LoRaWAN.receive(key) == -1 && LoRaWAN.receive(view) == 1);
 	assert(view.storage.values[5] == 11 && view.storage.values[0] == 0);
+
+	// Mixed completions drain in submission order in one frame, including wraparound.
+	static int resultIndex = 0;
+	raw.pending = wan.pending = [] { return false; };
+	raw.takeResult = [](int &status) {
+		if (resultIndex % 3 == 1) return false;
+		status = resultIndex++;
+		return true;
+	};
+	wan.takeResult = [](int &status) {
+		if (resultIndex % 3 != 1) return false;
+		status = resultIndex++;
+		return true;
+	};
+	int delivered = 0;
+	for (int round = 0; round < 4; ++round) {
+		for (int i = 0; i < 9; ++i) {
+			auto cb = [&, expected = round * 9 + i](double status) {
+				assert(delivered == expected && status == expected);
+				++delivered;
+			};
+			if (i % 3 == 1) LoRaWAN.complete(cb);
+			else LoRa.complete(cb);
+		}
+		pumpRadioEvents();
+		assert(delivered == (round + 1) * 9);
+	}
 }
