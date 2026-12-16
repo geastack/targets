@@ -1,7 +1,6 @@
 #include "connectivity/ble_hid.h"
-#include "connectivity/peripheral_channel_links.h"
+#include "connectivity/peripheral_channel.h"
 #include "connectivity/phone_link.h"
-#include "connectivity/stored_subscriptions.h"
 
 #include "ble.h"
 #include "bluetooth/hid_profile.h"
@@ -455,16 +454,9 @@ private:
 	// Tells bonded hosts when the table differs from the one they last saw (a
 	// HID app's has two more services, so every later handle moves); they
 	// cache it and would otherwise use stale handles. Kept in NVS across boots.
+	// It also forgets the stored subscriptions to the peripheral data channel
+	// that the table no longer vouches for (PeripheralChannelState::checkLayout()).
 	void noteGattLayout();
-	// The first noteGattLayout() of the boot also forgets every stored
-	// subscription to the channel: which app they were made under is unknown.
-	bool storedChannelSubscriptionsChecked_ = false;
-	// Nonzero while stored subscriptions from this value handle up may have
-	// outlived a cleanup that failed: until one succeeds, a subscription
-	// NimBLE restores to the channel is refused. Retried at every peripheral
-	// event and layout check; next boot's starts here too. Host task.
-	uint16_t storedStaleFrom_ = 0;
-	bool cleanStoredSubscriptions(uint16_t from);
 	bool forgetStoredSubscriptions(uint16_t from, uint16_t to);
 	void beginHidRegistration();
 	void finishHidRegistration();
@@ -494,8 +486,8 @@ private:
 	// Peripheral data channel (peripheralChannelOpen). The service definition
 	// and its UUIDs (peripheralEnabled_: defined; the registered table points
 	// at them, so they change only between a reset and the re-add of a
-	// rebuild), the two value handles, the links it serves (peripheralLinks_:
-	// subscribers, peers to drop on close, links being dropped), and the
+	// rebuild), the two value handles, the links it serves and the stored
+	// subscriptions to it (peripheralChannel_), and the
 	// writes the app has not drained yet (when full, the oldest whole writes
 	// make room, so a slow reader sees the newest data and never half a
 	// write). A write is at most kPeripheralInboundMax bytes. Open state, the
@@ -536,21 +528,27 @@ private:
 	ble_uuid128_t peripheralWriteUuid_ = {};
 	uint16_t peripheralNotifyHandle_ = 0;
 	uint16_t peripheralWriteHandle_ = 0;
-	// A subscription belongs to the open() it was made under: see
-	// peripheral_channel_links.h.
-	PeripheralChannelLinks<kPeripheralSubscribersMax> peripheralLinks_;
+	// The links the channel serves and the bonds' stored subscriptions to it:
+	// a subscription belongs to the open() it was made under (see
+	// peripheral_channel.h). Its port is NimBLE and stateMux_.
+	struct PeripheralPort {
+		HidServer &server;
+		void lock() { portENTER_CRITICAL(&server.stateMux_); }
+		void unlock() { portEXIT_CRITICAL(&server.stateMux_); }
+		bool openLocked() const { return server.peripheralOpen_; }
+		void post() { server.postPeripheralEvent(); }
+		bool terminate(uint16_t conn);
+		bool forgetStored(uint16_t from) { return server.forgetStoredSubscriptions(from, 0xFFFF); }
+		StoredDelete forgetPeerStored(const ble_addr_t &peer, uint16_t handle);
+		void note(PeripheralChannelNote what, unsigned value);
+	};
+	PeripheralChannelState<kPeripheralSubscribersMax, PeripheralPort> peripheralChannel_{PeripheralPort{*this}};
 	static_assert(PeripheralChannelLinks<kPeripheralSubscribersMax>::kNone == BLE_HS_CONN_HANDLE_NONE,
 	              "the links' empty slot is NimBLE's no-connection handle");
-	// Set by a close: the host task deletes the bonds' stored subscriptions to
-	// the channel, so none is restored under the next app.
-	bool peripheralForgetStored_ = false;
 	uint8_t peripheralInbound_[kPeripheralInboundMax] = {};
 	int peripheralInboundLen_ = 0;
 	uint16_t peripheralWriteLengths_[kPeripheralWritesMax] = {};  // oldest first
 	int peripheralWriteCount_ = 0;
-	void peripheralSubscribe(uint16_t conn, bool on, bool restored);
-	void peripheralForgetLink(uint16_t conn);
-	void peripheralLinkDisconnected(uint16_t conn, const ble_addr_t &peer);
 	void peripheralDefine(const PeripheralSpec &spec);
 	bool peripheralSetInTable(bool on);
 	// Host task, after an open or a close: drops the closed channel's peers
@@ -1337,7 +1335,7 @@ bool HidServer::peripheralChannelOpen(const char *service, const char *notify, c
 		if (coming && same(*coming) && !peripheralPending_ && !peripheralBuilding_) {
 			// The table already holds this service (an earlier app opened it).
 			peripheralOpen_ = true;
-			peripheralLinks_.opened();
+			peripheralChannel_.openedLocked();
 			opened = true;
 		} else {
 			if (!coming || !same(*coming)) {
@@ -1378,10 +1376,9 @@ void HidServer::peripheralChannelClose()
 	peripheralPending_ = false;  // not taken yet: nobody wants that service now
 	peripheralInboundLen_ = 0;
 	peripheralWriteCount_ = 0;
-	const bool drop = peripheralLinks_.close();
-	if (wasOpen) peripheralForgetStored_ = true;
+	const bool post = peripheralChannel_.closeLocked(wasOpen);
 	portEXIT_CRITICAL(&stateMux_);
-	if (wasOpen || drop) postPeripheralEvent();
+	if (post) postPeripheralEvent();
 }
 
 bool HidServer::peripheralChannelBound() const
@@ -1390,75 +1387,55 @@ bool HidServer::peripheralChannelBound() const
 	static_assert(kPeripheralSubscribersMax >= kMaxLinks, "a subscriber slot per link");
 	static_assert(kPeripheralSubscribersMax >= CONFIG_BT_NIMBLE_MAX_CONNECTIONS, "a peer slot per connection");
 	portENTER_CRITICAL(&stateMux_);
-	const bool any = peripheralOpen_ && peripheralLinks_.anySubscriber();
+	const bool any = peripheralOpen_ && peripheralChannel_.anySubscriberLocked();
 	portEXIT_CRITICAL(&stateMux_);
 	return any;
 }
 
-// Host task: a link went away. One being dropped that had no DISCONNECT
-// (peripheralLinkDisconnected()) -- NimBLE no longer had it, or its handle came
-// back in a CONNECT -- may have left a stored subscription, and its address is
-// gone: delete every stored subscription to the channel instead.
-void HidServer::peripheralForgetLink(uint16_t conn)
+// The peripheral channel's port (peripheral_channel.h), host task.
+
+bool HidServer::PeripheralPort::terminate(uint16_t conn)
 {
-	portENTER_CRITICAL(&stateMux_);
-	const bool wasDropping = peripheralLinks_.forget(conn);
-	portEXIT_CRITICAL(&stateMux_);
-	if (wasDropping && peripheralNotifyHandle_ != 0) {
-		ESP_LOGW(kTag, "peripheral channel: link %u left without a DISCONNECT; forgetting the channel's stored subscriptions", conn);
-		cleanStoredSubscriptions(peripheralNotifyHandle_);
-	}
+	return ble_gap_terminate(conn, BLE_ERR_REM_USER_CONN_TERM) != BLE_HS_ENOTCONN;
 }
 
-// Host task, at a link's DISCONNECT, before peripheralForgetLink(): a link
-// that was being dropped may have subscribed while the channel was closed, or
-// bonded after the close deleted the stored subscriptions; NimBLE stored its
-// subscription then. Delete it, or it would be restored under the next app.
-void HidServer::peripheralLinkDisconnected(uint16_t conn, const ble_addr_t &peer)
+StoredDelete HidServer::PeripheralPort::forgetPeerStored(const ble_addr_t &peer, uint16_t handle)
 {
-	portENTER_CRITICAL(&stateMux_);
-	const bool dropping = peripheralLinks_.dropping(conn);
-	portEXIT_CRITICAL(&stateMux_);
-	if (!dropping || peripheralNotifyHandle_ == 0) return;
 	struct ble_store_key_cccd key = {};
 	key.peer_addr = peer;
-	key.chr_val_handle = peripheralNotifyHandle_;
+	key.chr_val_handle = handle;
 	key.idx = 0;
 	const int rc = ble_store_delete_cccd(&key);
 	if (rc == 0) {
 		ESP_LOGI(kTag, "peripheral channel: forgot a dropped link's stored subscription");
-	} else if (rc != BLE_HS_ENOENT) {
-		ESP_LOGE(kTag, "peripheral channel: forgetting a dropped link's stored subscription failed: %d", rc);
-		storedStaleFrom_ = cleanupFrom(peripheralNotifyHandle_, storedStaleFrom_);
+		return StoredDelete::Removed;
 	}
-	// Its stored subscription is handled: peripheralForgetLink() is not to
-	// clean up for it again.
-	portENTER_CRITICAL(&stateMux_);
-	peripheralLinks_.forget(conn);
-	portEXIT_CRITICAL(&stateMux_);
+	if (rc == BLE_HS_ENOENT) return StoredDelete::Absent;
+	ESP_LOGE(kTag, "peripheral channel: forgetting a dropped link's stored subscription failed: %d", rc);
+	return StoredDelete::Failed;
 }
 
-// Host task: a central (un)subscribed to the notify characteristic, by
-// writing its CCCD or by NimBLE restoring a bond's. Only a subscription made
-// while the channel is open counts; one made while it is closed drops the
-// link, and a restored one is refused while the stored subscriptions may be
-// stale (see peripheral_channel_links.h).
-void HidServer::peripheralSubscribe(uint16_t conn, bool on, bool restored)
+void HidServer::PeripheralPort::note(PeripheralChannelNote what, unsigned value)
 {
-	using Links = PeripheralChannelLinks<kPeripheralSubscribersMax>;
-	const bool trusted = !restored || restoredTrusted(storedStaleFrom_, peripheralNotifyHandle_);
-	portENTER_CRITICAL(&stateMux_);
-	// A close whose cleanup has not run yet (the next app may have opened the
-	// same channel already): a restored subscription may be the closed app's,
-	// so it counts as made while closed.
-	const bool open = peripheralOpen_ && !(restored && peripheralForgetStored_);
-	const auto result = peripheralLinks_.subscribe(conn, on, open, trusted);
-	portEXIT_CRITICAL(&stateMux_);
-	if (result == Links::Subscription::Drop) {
-		ESP_LOGW(kTag, "peripheral channel: conn=%d subscribed while it was closed; dropping it", conn);
-		postPeripheralEvent();
-	} else if (result == Links::Subscription::Refused) {
-		ESP_LOGW(kTag, "peripheral channel: refused conn=%d's restored subscription: stored ones may be stale", conn);
+	switch (what) {
+	case PeripheralChannelNote::SubscribedWhileClosed:
+		ESP_LOGW(kTag, "peripheral channel: conn=%u subscribed while it was closed; dropping it", value);
+		break;
+	case PeripheralChannelNote::RestoredRefused:
+		ESP_LOGW(kTag, "peripheral channel: refused conn=%u's restored subscription: stored ones may be stale", value);
+		break;
+	case PeripheralChannelNote::LeftWithoutDisconnect:
+		ESP_LOGW(kTag, "peripheral channel: link %u left without a DISCONNECT; forgetting the channel's stored subscriptions", value);
+		break;
+	case PeripheralChannelNote::Dropping:
+		ESP_LOGI(kTag, "peripheral channel: dropping %u link(s)", value);
+		break;
+	case PeripheralChannelNote::CleanedUp:
+		ESP_LOGI(kTag, "peripheral channel: stored subscriptions cleaned up");
+		break;
+	case PeripheralChannelNote::Stale:
+		ESP_LOGE(kTag, "peripheral channel: stored subscriptions from handle %u may be stale; refusing restored ones", value);
+		break;
 	}
 }
 
@@ -1473,7 +1450,7 @@ bool HidServer::peripheralChannelSend(const uint8_t *bytes, int length)
 	int n = 0;
 	portENTER_CRITICAL(&stateMux_);
 	const PeripheralChannelSecurity security = peripheralRegisteredSpec_.security;
-	if (peripheralOpen_) n = peripheralLinks_.subscriberList(conns);
+	if (peripheralOpen_) n = peripheralChannel_.subscriberListLocked(conns);
 	portEXIT_CRITICAL(&stateMux_);
 	// The stack refused subscriptions from links below the channel's
 	// security; this drops any that got past it.
@@ -1536,7 +1513,7 @@ int HidServer::handlePeripheralAccess(uint16_t conn_handle, uint16_t attr_handle
 			                                                                       : BLE_ATT_ERR_INSUFFICIENT_ENC;
 		}
 		portENTER_CRITICAL(&stateMux_);
-		if (!peripheralLinks_.write(conn_handle, peripheralOpen_)) {
+		if (!peripheralChannel_.writeLocked(conn_handle, peripheralOpen_)) {
 			// Closed, or a link being dropped: nothing is kept for the next app.
 			portEXIT_CRITICAL(&stateMux_);
 			return BLE_ATT_ERR_WRITE_NOT_PERMITTED;
@@ -1584,27 +1561,7 @@ void HidServer::peripheralEventTrampoline(struct ble_npl_event *ev)
 
 void HidServer::runPeripheralEvent()
 {
-	portENTER_CRITICAL(&stateMux_);
-	const bool forgetStored = peripheralForgetStored_;
-	portEXIT_CRITICAL(&stateMux_);
-	// The closed channel's subscriptions end with it, the bonds' stored ones
-	// too: NimBLE would restore them by handle when the bond reconnects, onto
-	// the next app's channel if it has the same service. A cleanup that
-	// failed before is tried again. First, so the links it drops go now.
-	if (forgetStored || storedStaleFrom_ != 0) cleanStoredSubscriptions(forgetStored ? peripheralNotifyHandle_ : 0);
-	uint16_t drop[kPeripheralSubscribersMax];
-	portENTER_CRITICAL(&stateMux_);
-	// Restored subscriptions count again only now (peripheralSubscribe()).
-	if (forgetStored) peripheralForgetStored_ = false;
-	// They stay in peripheralLinks_ until their DISCONNECT (peripheralForgetLink).
-	const int n = peripheralLinks_.dropList(drop);
-	portEXIT_CRITICAL(&stateMux_);
-	if (n > 0) ESP_LOGI(kTag, "peripheral channel: dropping %d link(s)", n);
-	for (int i = 0; i < n; i++) {
-		// Gone already, with no DISCONNECT to come: forget it now, or the
-		// next link that reuses its handle would stay barred.
-		if (ble_gap_terminate(drop[i], BLE_ERR_REM_USER_CONN_TERM) == BLE_HS_ENOTCONN) peripheralForgetLink(drop[i]);
-	}
+	peripheralChannel_.runEvent(peripheralNotifyHandle_);
 	// The scan response names the channel's service only while it is open.
 	if (hostSynced_ && !extensionActive() && ble_gap_adv_active()) {
 		ble_gap_adv_stop();
@@ -2202,7 +2159,7 @@ int HidServer::handleGapEvent(struct ble_gap_event *event)
 			centralRetryKind_ = 0;
 		}
 #endif
-		peripheralLinkDisconnected(h, event->disconnect.conn.peer_id_addr);
+		peripheralChannel_.linkDisconnected(h, event->disconnect.conn.peer_id_addr, peripheralNotifyHandle_);
 		forgetLink(h, wasInbound, event->disconnect.reason);
 		if (hidRegistrationPending_) {
 			finishHidRegistration();
@@ -2253,7 +2210,8 @@ int HidServer::handleGapEvent(struct ble_gap_event *event)
 			if (on) linkSetKind(conn, kLinkMidiServed);  // a DAW, not a HID host
 		} else if (peripheralRegistered_ && attr == peripheralNotifyHandle_) {
 			// a companion (un)subscribed to the app's data
-			peripheralSubscribe(conn, on, event->subscribe.reason == BLE_GAP_SUBSCRIBE_REASON_RESTORE);
+			peripheralChannel_.subscribe(conn, on, event->subscribe.reason == BLE_GAP_SUBSCRIBE_REASON_RESTORE,
+			                             peripheralNotifyHandle_);
 		} else if (attr == configCtrlAttrHandle_) {
 			bind(configCtrlConn_);  // portal subscribed to CTRL status notifications
 		} else if (attr == otaCtrlAttrHandle_) {
@@ -2579,7 +2537,7 @@ void HidServer::finishHidRegistration()
 		peripheralPending_ = false;
 		if (peripheralOpenPending_) {
 			peripheralOpen_ = peripheralRegistered_ && specEqual(peripheralRegisteredSpec_, peripheralWanted_);
-			if (peripheralOpen_) peripheralLinks_.opened();
+			if (peripheralOpen_) peripheralChannel_.openedLocked();
 			peripheralOpenPending_ = false;
 		}
 		portEXIT_CRITICAL(&stateMux_);
@@ -2700,7 +2658,7 @@ void HidServer::finishHidRegistration()
 	// it asked for. One that asked for another since waits for its rebuild.
 	if (peripheralOpenPending_ && !peripheralPending_) {
 		peripheralOpen_ = registered && specEqual(peripheralRegisteredSpec_, peripheralWanted_);
-		if (peripheralOpen_) peripheralLinks_.opened();
+		if (peripheralOpen_) peripheralChannel_.openedLocked();
 		opened = peripheralOpen_;
 		peripheralOpenPending_ = false;
 	}
@@ -2739,75 +2697,33 @@ void HidServer::noteGattLayout()
 	if (peripheralRegistered_ && ble_gatts_find_svc(&peripheralServiceUuid_.u, &channelStart) != 0) channelStart = 0;
 	nvs_handle_t nvs;
 	if (nvs_open("gea_ble", NVS_READWRITE, &nvs) != ESP_OK) {
-		// Neither the last channel nor where it started is known: every check
-		// cleans from this channel's start, the only handles a stored
-		// subscription could be restored onto the channel by.
-		storedChannelSubscriptionsChecked_ = true;
-		cleanStoredSubscriptions(channelStart);
+		peripheralChannel_.checkLayout(nullptr, layout, channel, channelStart);
 		return;
 	}
-	uint8_t last = 0;
-	uint32_t lastChannel = 0;
-	uint16_t lastChannelStart = 0;
-	const bool known = nvs_get_u8(nvs, "gatt_layout", &last) == ESP_OK;
-	nvs_get_u32(nvs, "gatt_channel", &lastChannel);  // absent: no channel then
-	nvs_get_u16(nvs, "gatt_chan_start", &lastChannelStart);
-	// Stored subscriptions to the channel: at boot, made under an app this boot
-	// cannot name (power may have gone before it closed the channel); else,
-	// to another channel (another app's, or none), restored by handle onto
-	// whatever characteristic now has it -- likely the new channel's, so the
-	// new app's data would reach the old app's companion. The channel's
-	// service is last in the table: forget every stored subscription from
-	// where the old or the new one starts (layoutCleanupFrom()). A close()
-	// forgot the open channel's already.
-	// If that fails, the new channel is not recorded: the next check in this
-	// boot sees the change again, and the next boot cleans from the lowest
-	// start that is still to be cleaned.
-	// Another layout moves the channel too (a HID app's table has two more
-	// services): its stored subscriptions would be restored onto other
-	// characteristics.
-	const bool boot = !storedChannelSubscriptionsChecked_;
-	storedChannelSubscriptionsChecked_ = true;
-	const bool tableChanged = known && (last != layout || lastChannel != channel);
-	const bool clean =
-	    cleanStoredSubscriptions(layoutCleanupFrom(boot, tableChanged, lastChannelStart, channelStart));
-	if (!known || last != layout || lastChannel != channel) {
-		// Bonded hosts that subscribed to Service Changed get the indication
-		// now, or when they next connect (NimBLE stores the flag per bond).
-		if (known) ble_svc_gatt_changed(0x0001, 0xFFFF);
-		nvs_set_u8(nvs, "gatt_layout", layout);
-		if (clean) nvs_set_u32(nvs, "gatt_channel", channel);
-		nvs_commit(nvs);
+	GattLayoutRecord last;
+	last.known = nvs_get_u8(nvs, "gatt_layout", &last.layout) == ESP_OK;
+	nvs_get_u32(nvs, "gatt_channel", &last.channel);  // absent: no channel then
+	nvs_get_u16(nvs, "gatt_chan_start", &last.channelStart);
+	const auto check = peripheralChannel_.checkLayout(&last, layout, channel, channelStart);
+	// Bonded hosts that subscribed to Service Changed get the indication now,
+	// or when they next connect (NimBLE stores the flag per bond).
+	if (check.tableChanged) ble_svc_gatt_changed(0x0001, 0xFFFF);
+	const GattLayoutRecord &next = check.record;
+	bool changed = false;
+	if (next.known && (!last.known || next.layout != last.layout)) {
+		nvs_set_u8(nvs, "gatt_layout", next.layout);
+		changed = true;
 	}
-	const uint16_t recordStart = recordedChannelStart(clean, channelStart, storedStaleFrom_);
-	if (lastChannelStart != recordStart) {
-		nvs_set_u16(nvs, "gatt_chan_start", recordStart);
-		nvs_commit(nvs);
+	if (next.channel != last.channel) {
+		nvs_set_u32(nvs, "gatt_channel", next.channel);
+		changed = true;
 	}
+	if (next.channelStart != last.channelStart) {
+		nvs_set_u16(nvs, "gatt_chan_start", next.channelStart);
+		changed = true;
+	}
+	if (changed) nvs_commit(nvs);
 	nvs_close(nvs);
-}
-
-// Host task. Deletes the stored subscriptions from `from` up (the channel's
-// service is last in the table), and from where an earlier cleanup failed.
-// 0: only the latter, if any. Returns whether none is left.
-bool HidServer::cleanStoredSubscriptions(uint16_t from)
-{
-	from = cleanupFrom(from, storedStaleFrom_);
-	if (from == 0) return true;
-	if (forgetStoredSubscriptions(from, 0xFFFF)) {
-		if (storedStaleFrom_ != 0) ESP_LOGI(kTag, "peripheral channel: stored subscriptions cleaned up");
-		storedStaleFrom_ = 0;
-		// The links whose restored subscriptions were refused meanwhile still
-		// have their CCCDs set, which a bonding would store again: drop them.
-		portENTER_CRITICAL(&stateMux_);
-		const bool drop = peripheralLinks_.dropRefused();
-		portEXIT_CRITICAL(&stateMux_);
-		if (drop) postPeripheralEvent();
-		return true;
-	}
-	storedStaleFrom_ = from;
-	ESP_LOGE(kTag, "peripheral channel: stored subscriptions from handle %u may be stale; refusing restored ones", from);
-	return false;
 }
 
 // Deletes the bonded centrals' stored subscriptions (CCCDs) to every
@@ -2872,7 +2788,7 @@ void HidServer::forgetLinkState(uint16_t h)
 	if (batteryConn_ == h) batteryConn_ = kNoConn;
 	if (imuConn_ == h) imuConn_ = kNoConn;
 	if (midiSrvConn_ == h) midiSrvConn_ = kNoConn;
-	peripheralForgetLink(h);
+	peripheralChannel_.forgetLink(h, peripheralNotifyHandle_);
 	if (configCtrlConn_ == h) configCtrlConn_ = kNoConn;
 	if (otaCtrlConn_ == h) otaCtrlConn_ = kNoConn;
 	configClearConn(h);  // drop this conn's AUTH unlock

@@ -16,14 +16,12 @@ namespace gea::targets::esp32::ble {
 // whose CCCD stayed set could not subscribe afresh to the next app; after the
 // drop it reconnects with the CCCD clear.
 //
-// The driver also deletes the bonds' stored subscriptions (CCCDs) to the
-// channel when it closes, and a dropped link's when it disconnects (it may
-// have bonded, or subscribed, after that), so no stored subscription outlives
-// the open() it was made under. At boot it deletes them all: the app that
-// made them is unknown. When a deletion fails, a subscription NimBLE restores
-// to the channel is refused (untrusted) until a cleanup succeeds; then the
-// links it was refused to are dropped, since NimBLE still holds their CCCD
-// and would store it again if they bonded.
+// The bonds' stored subscriptions (CCCDs) to the channel, which NimBLE
+// restores, are handled around these links by PeripheralChannelState
+// (peripheral_channel.h). While a deletion has failed, a subscription NimBLE
+// restores to the channel is refused (untrusted) until a cleanup succeeds;
+// then the links it was refused to are dropped, since NimBLE still holds
+// their CCCD and would store it again if they bonded.
 template <int N>
 class PeripheralChannelLinks {
 public:
