@@ -292,9 +292,29 @@ Use `readRegister` for one byte, `readRegisters` for a Uint8Array and
 8-bit register addresses. For custom protocols use `writeRead` directly.
 `new I2C(0x76)` is shorthand for `new I2C({ address: 0x76 })`.
 Omit both pins to use QuickLink at 100 kHz, or pass `data`, `clock` and `hz`.
-Use Uint8Array views for writes and in-place reads. A numeric read length
-returns an ArrayBuffer. Use `writeRead` for repeated START. Standalone
-`stop: false` transactions are unsupported. The example sensor is external.
+Writes and in-place reads accept `ArrayBuffer`, `SharedArrayBuffer`,
+`Uint8Array`, `Int8Array` and `DataView`. Views transfer only the selected
+bytes. A numeric read length returns an `ArrayBuffer`.
+
+Use `writeRead` for one combined transaction. To keep the bus across
+separate calls, pass `false` as the second argument to `write` or `read`.
+The next transfer on the same handle starts with a repeated START. This
+works for both synchronous and asynchronous devices.
+
+```ts
+const device = new I2C.Async(0x76)
+try {
+  await device.write(new Uint8Array([0xd0]), false)
+  const id = await device.read(1)
+} finally {
+  device.close()
+}
+```
+
+A held bus rejects other Geastack I²C devices on that bus. Finish the chain
+promptly. A final STOP (the default), a transfer error or closing the device
+releases it. After 250 ms idle the driver aborts the chain and the next
+transfer on that handle reports an error. The example sensor is external.
 
 On ESP32, use `new I2C.Async(0x76)` in place of the synchronous constructor
 to queue transfers on a native worker. The application thread receives
