@@ -39,6 +39,10 @@
 #include "host/util/util.h"
 #include "services/gap/ble_svc_gap.h"
 #include "services/gatt/ble_svc_gatt.h"
+// NimBLE's attribute-pool counts (ble_hs_max_attrs and the like): plain
+// globals or fields of a context, by configuration. A rebuild puts them back
+// after re-adding GAP and GATT; see finishHidRegistration().
+#include "host/../../src/ble_hs_priv.h"
 #include "store/config/ble_store_config.h"
 
 #include "sdkconfig.h"
@@ -2581,10 +2585,10 @@ void HidServer::finishHidRegistration()
 	}
 	// The reset dropped the whole table, GAP and GATT services included, and
 	// ble_gatts_start() forgets the definitions, so add everything again.
-	// ble_svc_gap_init() and ble_svc_gatt_init() count their services each
-	// time, so every rebuild grows the attribute pool a little (some 15
-	// attributes); our table is counted only when it holds a service no
-	// earlier count covered.
+	// Pool counts only grow (ble_gatts_reset() keeps them), and
+	// ble_gatts_start() allocates by them: GAP and GATT, counted at host
+	// start, keep their counts (see addGapGatt), and our table is counted only
+	// when it holds a service no earlier count covered.
 	// A channel's new UUIDs are applied now, between the reset and the re-add:
 	// the registered attributes pointed at the old ones.
 	PeripheralSpec pendingSpec;
@@ -2600,13 +2604,38 @@ void HidServer::finishHidRegistration()
 	peripheralBuildingSpec_ = newChannel ? pendingSpec : definedSpec;
 	portEXIT_CRITICAL(&stateMux_);
 	if (newChannel) peripheralDefine(pendingSpec);
-	ble_svc_gap_init();
-	ble_svc_gatt_init();
+	// ble_svc_gap_init() and ble_svc_gatt_init() count their services again
+	// each time; the counts from host start cover them, so they are put back,
+	// or every rebuild (one per app switch between two channels) would grow
+	// the internal-RAM pools for good, some 20 attributes each.
+	const auto addGapGatt = []() {
+		const uint16_t attrs = ble_hs_max_attrs;
+		const uint16_t services = ble_hs_max_services;
+		const uint16_t configs = ble_hs_max_client_configs;
+		ble_svc_gap_init();
+		ble_svc_gatt_init();
+		ble_hs_max_attrs = attrs;
+		ble_hs_max_services = services;
+		ble_hs_max_client_configs = configs;
+	};
 	// Each attempt adds less than the one before: the table asked for, then
-	// without the HID it was to add, then without the channel's service.
+	// without the HID it was to add, then without the channel's service. Most
+	// failures show only at ble_gatts_start(), which allocates the pools
+	// (ble_gatts_add_svcs() only keeps the definitions): a failed start, too,
+	// resets and tries the next, smaller table.
 	const bool hidBefore = hidServicesRegistered_;
-	bool withHid = hidBefore || rebuildWantsHid();
-	bool withChannel = peripheralEnabled_;
+	const bool wantHid = hidBefore || rebuildWantsHid();
+	struct Attempt {
+		bool hid;
+		bool channel;
+	};
+	Attempt attempts[3];
+	int attemptCount = 0;
+	attempts[attemptCount++] = {wantHid, peripheralEnabled_};
+	if (wantHid != hidBefore) attempts[attemptCount++] = {hidBefore, peripheralEnabled_};
+	if (peripheralEnabled_) attempts[attemptCount++] = {hidBefore, false};
+	bool withHid = false;
+	bool withChannel = false;
 	bool channelAdded = false;
 	const auto addTable = [&]() {
 		channelAdded = peripheralSetInTable(withChannel);
@@ -2625,22 +2654,29 @@ void HidServer::finishHidRegistration()
 		if (added == 0) added = ble_gatts_add_svcs(services);
 		return added;
 	};
-	rc = addTable();
-	if (rc != 0 && withHid != hidBefore) {
-		ESP_LOGE(kTag, "adding the HID services failed: %d; keeping the table without them", rc);
-		withHid = hidBefore;
+	int startRc = BLE_HS_EUNKNOWN;
+	for (int i = 0; i < attemptCount; i++) {
+		if (i > 0) {
+			const Attempt &next = attempts[i];
+			ESP_LOGE(kTag, "rebuilding the GATT table failed (add %d, start %d); trying again without %s", rc,
+			         startRc, next.hid != withHid ? "the HID services" : "the peripheral data channel's service");
+			const int resetRc = ble_gatts_reset();
+			if (resetRc != 0) {
+				ESP_LOGE(kTag, "ble_gatts_reset failed: %d", resetRc);
+				break;
+			}
+		}
+		withHid = attempts[i].hid;
+		withChannel = attempts[i].channel;
+		addGapGatt();
 		rc = addTable();
+		startRc = ble_gatts_start();
+		if (rc == 0 && startRc == 0) break;
 	}
-	if (rc != 0 && withChannel) {
-		ESP_LOGE(kTag, "adding the peripheral data channel's service failed: %d; leaving it out", rc);
-		withChannel = false;
-		rc = addTable();
-	}
-	if (rc != 0) ESP_LOGE(kTag, "restoring the table failed: %d", rc);
-	const int startRc = ble_gatts_start();
-	if (startRc != 0) {
-		ESP_LOGE(kTag, "ble_gatts_start failed: %d", startRc);
-	} else if (rc == 0 && withHid && !hidBefore) {
+	if (rc != 0 || startRc != 0) {
+		ESP_LOGE(kTag, "the GATT table could not be rebuilt (add %d, start %d): no GATT service until reboot", rc,
+		         startRc);
+	} else if (withHid && !hidBefore) {
 		hidServicesRegistered_ = true;
 		ESP_LOGI(kTag, "HID and battery services added");
 	}
