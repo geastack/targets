@@ -59,6 +59,7 @@ private:
 
 	struct MultiSample {
 		int count = 0;
+		int track[kMaxFingers] = {0, 1};
 		int x[kMaxFingers] = {0, 0};
 		int y[kMaxFingers] = {0, 0};
 	};
