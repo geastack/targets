@@ -82,7 +82,8 @@ bool armWatchdog() {
 }
 }
 
-int open(int address, int data, int clock, int hz) {
+int open(int address, int data, int clock, int hz, int port) {
+	if (port < -1 || port >= SOC_I2C_NUM) return 0;
 	std::lock_guard guard(busLock);
 	bool primary = data == -1 && clock == -1;
 	void *native = nullptr;
@@ -101,11 +102,12 @@ int open(int address, int data, int clock, int hz) {
 		}
 		if (bus == d.bus && address == d.address) return 0;
 	}
+	if (bus && port >= 0 && gea_i2c_port(bus) != port) return 0;
 	if (!slot || owner(bus)) return 0;
 	const bool fresh = !bus;
 	if (fresh) {
 		i2c_master_bus_config_t cfg{};
-		cfg.i2c_port = -1;
+		cfg.i2c_port = static_cast<i2c_port_num_t>(port);
 		cfg.sda_io_num = static_cast<gpio_num_t>(data);
 		cfg.scl_io_num = static_cast<gpio_num_t>(clock);
 		cfg.clk_source = I2C_CLK_SRC_DEFAULT;
@@ -134,13 +136,16 @@ void close(int handle) {
 	else removeDevice(*slot);
 }
 
-bool transfer(int handle, const uint8_t *tx, size_t n, uint8_t *rx, size_t m, bool stop) {
+bool transfer(int handle, const uint8_t *tx, size_t n, uint8_t *rx, size_t m, bool stop, int operation) {
 	std::lock_guard guard(busLock);
 	auto *d = lookup(handle);
 	if (!d || d->closing || std::exchange(d->expired, false)) return false;
 	auto *held = owner(d->bus);
 	if (held && held != d) return false;
-	if (held || !stop) {
+	// A zero count alone cannot distinguish a read probe from a write
+	// probe. Keep the operation kind even when both spans are empty.
+	if (held || !stop || (operation == 1 && !m) ||
+	    (operation == 2 && (!n || !m)) || operation == 3) {
 		if (!held) {
 			if (!gea_i2c_acquire(d->dev)) return false;
 			if (!armWatchdog()) {
@@ -151,7 +156,7 @@ bool transfer(int handle, const uint8_t *tx, size_t n, uint8_t *rx, size_t m, bo
 			releaseBus(*d, true);
 			return false;
 		}
-		const bool ok = gea_i2c_segment(d->dev, tx, n, rx, m, stop);
+		const bool ok = gea_i2c_segment(d->dev, tx, n, rx, m, stop, operation);
 		if (!ok || stop) releaseBus(*d, !ok);
 		else d->until = esp_timer_get_time() + 250000;
 		return ok;
@@ -172,6 +177,7 @@ struct Request {
     size_t n, m;
     unsigned slot, generation;
     bool stop;
+    int operation;
     std::unique_ptr<uint8_t[]> bytes;
 };
 QueueHandle_t requests{};
@@ -185,7 +191,7 @@ void runTransfers(void *) {
         xQueueReceive(requests, &raw, portMAX_DELAY);
         std::shared_ptr<Request> job(raw);
         auto *bytes = job->bytes.get();
-        const bool ok = transfer(job->handle, bytes, job->n, bytes + job->n, job->m, job->stop);
+        const bool ok = transfer(job->handle, bytes, job->n, bytes + job->n, job->m, job->stop, job->operation);
         auto main = workers::Context::main();
         // Preserve FIFO under event-loop backpressure. Posting wakes the
         // main task even if no animation frame is due.
@@ -198,7 +204,7 @@ void runTransfers(void *) {
 }
 }
 
-bool submit(int handle, const uint8_t *tx, size_t n, size_t m, bool stop, Completion done) {
+bool submit(int handle, const uint8_t *tx, size_t n, size_t m, bool stop, int operation, Completion done) {
     if (workers::Context::isWorkerCurrent() || !done) return false;
     unsigned slot = 0;
     while (slot < depth && callbacks[slot]) ++slot;
@@ -220,7 +226,7 @@ bool submit(int handle, const uint8_t *tx, size_t n, size_t m, bool stop, Comple
         });
         registered = true;
     }
-    std::unique_ptr<Request> job(new (std::nothrow) Request{handle, n, m, slot, epoch, stop, {}});
+    std::unique_ptr<Request> job(new (std::nothrow) Request{handle, n, m, slot, epoch, stop, operation, {}});
     if (!job || n > SIZE_MAX - m) return false;
     job->bytes.reset(new (std::nothrow) uint8_t[n + m]);
     if (!job->bytes) return false;
