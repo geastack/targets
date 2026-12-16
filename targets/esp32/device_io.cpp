@@ -5,6 +5,13 @@
 #include "esp_sleep.h"
 #include "soc/soc_caps.h"
 #include <mutex>
+#include <memory>
+#include <utility>
+#include <cstring>
+#include "host/worker.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/task.h"
 
 extern "C" void *gea_board_i2c_bus(int, int, bool *) __attribute__((weak));
 extern "C" bool gea_board_prepare_sleep() __attribute__((weak));
@@ -89,6 +96,75 @@ bool transfer(int handle, const uint8_t *tx, size_t n, uint8_t *rx, size_t m) {
 	if (n) return i2c_master_transmit(d->dev, tx, n, timeout) == ESP_OK;
 	if (m) return i2c_master_receive(d->dev, rx, m, timeout) == ESP_OK;
 	return i2c_master_probe(d->bus, d->address, timeout) == ESP_OK;
+}
+
+namespace {
+// An admission owns a slot until delivery on the application thread. Only
+// copied bytes and a slot identity cross to the worker, never JS handles.
+constexpr unsigned depth = 8;
+struct Request {
+    int handle;
+    size_t n, m;
+    unsigned slot, generation;
+    std::unique_ptr<uint8_t[]> bytes;
+};
+QueueHandle_t requests{};
+Completion callbacks[depth];
+unsigned epoch = 0;
+bool registered = false;
+
+void runTransfers(void *) {
+    for (;;) {
+        Request *raw = nullptr;
+        xQueueReceive(requests, &raw, portMAX_DELAY);
+        std::shared_ptr<Request> job(raw);
+        auto *bytes = job->bytes.get();
+        const bool ok = transfer(job->handle, bytes, job->n, bytes + job->n, job->m);
+        auto main = workers::Context::main();
+        // Preserve FIFO under event-loop backpressure. Posting wakes the
+        // main task even if no animation frame is due.
+        while (!main->stopped() && !main->post([job, ok] {
+            if (job->generation != epoch) return;
+            auto done = std::exchange(callbacks[job->slot], {});
+            if (done) done(ok, job->bytes.get() + job->n);
+        })) vTaskDelay(1);
+    }
+}
+}
+
+bool submit(int handle, const uint8_t *tx, size_t n, size_t m, Completion done) {
+    if (workers::Context::isWorkerCurrent() || !done) return false;
+    unsigned slot = 0;
+    while (slot < depth && callbacks[slot]) ++slot;
+    if (slot == depth) return false;
+    if (!requests) {
+        requests = xQueueCreate(depth, sizeof(Request *));
+        if (!requests) return false;
+        if (xTaskCreate(runTransfers, "gea_i2c", 4096, nullptr, 5, nullptr) != pdPASS) {
+            vQueueDelete(requests);
+            requests = nullptr;
+            return false;
+        }
+    }
+    if (!registered) {
+        workers::Context::main()->addCleanup([] {
+            ++epoch;
+            for (auto &callback : callbacks) callback = {};
+            registered = false;
+        });
+        registered = true;
+    }
+    std::unique_ptr<Request> job(new (std::nothrow) Request{handle, n, m, slot, epoch, {}});
+    if (!job || n > SIZE_MAX - m) return false;
+    job->bytes.reset(new (std::nothrow) uint8_t[n + m]);
+    if (!job->bytes) return false;
+    if (n) std::memcpy(job->bytes.get(), tx, n);
+    callbacks[slot] = std::move(done);
+    auto *raw = job.release();
+    if (xQueueSend(requests, &raw, 0) == pdTRUE) return true;
+    delete raw;
+    callbacks[slot] = {};
+    return false;
 }
 
 bool external(bool on) { return gea_board_external_power && gea_board_external_power(on); }
