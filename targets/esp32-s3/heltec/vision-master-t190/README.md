@@ -34,21 +34,13 @@ The board boots in `landscape-primary` (320 × 170). Use
 `Display.setOrientation('portrait-primary')` or either secondary orientation
 to change it. No motion sensor is fitted for automatic rotation.
 
-The T190 uses ST7789 hardware rotation and banded rendering by default.
-The driver renders retained scenes directly into DMA buffers. The panel
-holds the displayed pixels. USB screenshots replay the scene into a temporary
-buffer, so they cannot detect transfer errors or panel tearing.
-
-A display-backed canvas, a standalone pixel patch, or an effect that needs
-the full backdrop (such as CSS blur) can request persistent drawing storage.
-The driver then allocates 108,800 bytes of PSRAM and keeps it for the
-lifetime of the app. Alpha blending inside a band needs no full framebuffer.
-
-To start with a framebuffer, set `bandedUi` to `false` under
+The T190 uses ST7789 hardware rotation and a 108,800-byte RGB565 framebuffer
+in PSRAM by default. To render retained scenes directly into DMA strips, set
+`framebuffer` to `"none"` under
 `gea.targets.esp32.boards.esp32-s3-heltec-vision-master-t190.build.renderer`
-in package.json. Hardware rotation remains enabled. If motion tears, set
-`GEA_EMBEDDED_DISPLAY_ROTATE_LANDSCAPE` to `true` in the board's `defines`
-to use a framebuffer in panel scan order instead.
+in package.json. Banded mode keeps the displayed pixels on the panel and
+replays screenshots in strips. It never switches to a framebuffer. Use the
+default mode for direct Canvas, full-screen pixel storage or CSS blur.
 
 The target enables an 80 MHz SPI overclock. This exceeds the
 [ST7789V3 16 ns minimum write cycle](https://files.waveshare.com/wiki/common/ST7789V3_V0.1.pdf#page=38).
