@@ -286,7 +286,7 @@ Display.wake()
 if (Power.wakeReason() === 'cold') Power.deepSleep({ seconds: 60, wakePin: 21 })
 ```
 
-The synchronous ECMA-419 subset also exports `I2C` from `@geastack/core`.
+The ECMA-419 subset also exports `I2C` from `@geastack/core`.
 Use `readRegister` for one byte, `readRegisters` for a Uint8Array and
 `writeRegister(register, value)` for a one-byte write. These helpers use
 8-bit register addresses. For custom protocols use `writeRead` directly.
@@ -294,8 +294,30 @@ Use `readRegister` for one byte, `readRegisters` for a Uint8Array and
 Omit both pins to use QuickLink at 100 kHz, or pass `data`, `clock` and `hz`.
 Use Uint8Array views for writes and in-place reads. A numeric read length
 returns an ArrayBuffer. Use `writeRead` for repeated START. Standalone
-`stop: false` transactions and I2C.Async are unsupported. Close devices
-before cutting power. The example sensor is external.
+`stop: false` transactions are unsupported. The example sensor is external.
+
+On ESP32, use `new I2C.Async(0x76)` in place of the synchronous constructor
+to queue transfers on a native worker. The application thread receives
+completions in submission order. A callback is optional for `read`, `write`
+and `writeRead`. Without it these methods return Promises. Register helpers
+always return Promises.
+
+```ts
+const sensor = new I2C.Async(0x76)
+try {
+  const id = await sensor.readRegister(0xd0)
+  sensor.writeRead(new Uint8Array([0xf3]), 1, (error, data) => {
+    if (!error && data) console.log(new Uint8Array(data)[0])
+  })
+} finally {
+  sensor.close()
+}
+```
+
+The shared queue accepts eight outstanding operations. Overflow reports an
+error. Transmit bytes are copied at submission. Keep receive buffers attached
+until completion. Close rejects new requests and lets accepted work finish.
+Wait for completion before cutting power or entering deep sleep.
 
 Deep sleep restarts the app. A timer or a wake-capable pin is required.
 The default wake level is low (USER on GPIO21). Release the button before
