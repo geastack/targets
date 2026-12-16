@@ -1,3 +1,7 @@
+#ifndef GEA_RP2350_APP_ID
+#define GEA_RP2350_APP_ID "unknown"
+#endif
+
 #include <rp2350_gea_platform.h>
 #include <rp2350_panel.h>
 
@@ -530,6 +534,21 @@ void writeScreenshot()
 {
 	using gea::platform::display::Display;
 
+#if GEA_EMBEDDED_DISPLAY_BANDED_UI
+	auto *canvas = Display::canvas();
+	Base64Writer writer;
+	const bool ok = canvas && gea::embedded::ui::streamRetainedRle(canvas->width(), canvas->height(), [&] {
+		std::printf("GEADEV:SCREENSHOT BEGIN width=%d height=%d encoding=rgb565-rle-v1 app=" GEA_RP2350_APP_ID "\n",
+		            canvas->width(), canvas->height());
+		return true;
+	}, [&](std::uint16_t count, std::uint16_t color) {
+		writeU16(writer, count);
+		writeU16(writer, color);
+	});
+	if (ok) writer.finish();
+	std::printf(ok ? "GEADEV:SCREENSHOT END\n" : "GEADEV:ERR SCREENSHOT display-unavailable\n");
+	std::fflush(stdout);
+#else
 	std::uint16_t *pixels = nullptr;
 	int width = 0;
 	int height = 0;
@@ -540,7 +559,7 @@ void writeScreenshot()
 	}
 
 	const std::size_t pixelCount = static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
-	std::printf("GEADEV:SCREENSHOT BEGIN width=%d height=%d encoding=rgb565-rle-v1 app=css-3d-cube\n",
+	std::printf("GEADEV:SCREENSHOT BEGIN width=%d height=%d encoding=rgb565-rle-v1 app=" GEA_RP2350_APP_ID "\n",
 	            width,
 	            height);
 	std::fflush(stdout);
@@ -572,6 +591,7 @@ void writeScreenshot()
 	writer.finish();
 	std::printf("GEADEV:SCREENSHOT END\n");
 	std::fflush(stdout);
+#endif
 }
 
 // Boot-time snapshot, queryable over GEADEV BOOTSTATS: the boot prints happen
@@ -644,7 +664,7 @@ void handleDevCommand(char *line)
 	line += 6;
 	while (*line == ' ' || *line == '\t') ++line;
 	if (std::strncmp(line, "PING", 4) == 0) {
-		std::printf("GEADEV:PONG app=css-3d-cube\n");
+		std::printf("GEADEV:PONG app=" GEA_RP2350_APP_ID "\n");
 		std::fflush(stdout);
 	} else if (std::strncmp(line, "BOOTSTATS", 9) == 0) {
 		printBootStats();

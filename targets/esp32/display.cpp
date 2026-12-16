@@ -1,3 +1,6 @@
+#ifndef GEA_EMBEDDED_DISPLAY_BANDED_UI
+#define GEA_EMBEDDED_DISPLAY_BANDED_UI 0
+#endif
 #include "display.h"
 #include "render_worker_join.h"
 
@@ -62,6 +65,7 @@
 #include "ui/state_init.h"
 #include "ui/dirty_regions.h"
 #include "ui/tree_internal.h"
+#include "ui/tree_state.h"
 
 #if GEA_BOARD_PREPARE_DISPLAY_PANEL
 namespace gea::platform::board
@@ -81,6 +85,12 @@ namespace platform_display = gea::platform::display;
 namespace pixel = gea::framework::graphics::pixel;
 namespace qspi_panel = gea::platform::esp32::chip_bindings::displays;
 namespace present = gea::framework::display_present;
+static present::ColumnSource gColumnSource;
+using ColumnRange = void (*)(std::uint16_t *, int, int, int);
+static ColumnRange gColumnRange = nullptr;
+static int gLastWorkerSkewUs = 0;
+
+static std::atomic<bool> gColumnFrameDone{false};
 
 // Persistent transfer evidence, independent of serial logging or perf builds.
 static std::atomic<uint32_t> gCompletedDisplayChunks{0};
@@ -364,6 +374,21 @@ namespace gea::platform::esp32::display
 // Rollback via `git revert` or flip this define to 0.
 #ifndef GEA_EMBEDDED_DISPLAY_SOFTWARE_SCROLL_REGISTER
 #define GEA_EMBEDDED_DISPLAY_SOFTWARE_SCROLL_REGISTER 1
+#endif
+
+#if GEA_EMBEDDED_DISPLAY_BANDED_UI
+#if GEA_EMBEDDED_DISPLAY_SOFTWARE_LANDSCAPE_PRIMARY || GEA_EMBEDDED_DISPLAY_ROTATE_LANDSCAPE
+#error "Banded rendering requires native or panel-rotated display coordinates"
+#endif
+// These modes each own another full surface or depend on previous pixels.
+#undef GEA_EMBEDDED_DISPLAY_DOUBLE_BUFFER
+#define GEA_EMBEDDED_DISPLAY_DOUBLE_BUFFER 0
+#undef GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT
+#define GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT 0
+#undef GEA_EMBEDDED_DISPLAY_LAYER_CACHE
+#define GEA_EMBEDDED_DISPLAY_LAYER_CACHE 0
+#undef GEA_EMBEDDED_DISPLAY_SOFTWARE_SCROLL_REGISTER
+#define GEA_EMBEDDED_DISPLAY_SOFTWARE_SCROLL_REGISTER 0
 #endif
 
 #if GEA_EMBEDDED_DISPLAY_SOFTWARE_SCROLL_REGISTER && GEA_EMBEDDED_DISPLAY_DOUBLE_BUFFER
@@ -957,13 +982,26 @@ namespace gea::platform::esp32::display
         const int64_t write = ((px * pxNsQ8) >> 8) / 1000 + kSyncTeMarginUs;
         // Sample the write; a sign change of (scan - writer) while the scan is
         // inside the band, with no wrap between the samples, is a crossing.
+        // Fold the timestamp once per window. On a 32-bit CPU, doing
+        // four 64-bit divisions at every sample can consume the safe
+        // interval being searched for. Preserve integer truncation exactly.
         int prevSign = 0;
         int64_t prevScan = -1;
+        int64_t phase = (t - edge) % period;
+        if (phase < 0) phase += period;
+        const bool narrow = period <= UINT32_MAX / H && write > 0 && rows > 0 &&
+                            write <= UINT32_MAX / rows;
         for (int64_t dt = 0; dt <= write; dt += kSyncTeStepUs)
         {
-          const int64_t at = t + dt - edge;
-          const int64_t scan = (teLine_ + ((at % period + period) % period) * H / period) % H;
-          const int64_t writer = win[i].y0 + (rows * dt) / (write > 0 ? write : 1);
+          const int64_t offset = narrow
+              ? (uint32_t(phase) * uint32_t(H)) / uint32_t(period)
+              : (phase * H) / period;
+          const int64_t scan = teLine_ + offset >= H ? teLine_ + offset - H : teLine_ + offset;
+          const int64_t writer = win[i].y0 + (narrow
+              ? (uint32_t(rows) * uint32_t(dt)) / uint32_t(write)
+              : (rows * dt) / (write > 0 ? write : 1));
+          phase += kSyncTeStepUs;
+          if (phase >= period) phase = period >= kSyncTeStepUs ? phase - period : phase % period;
           const bool inBand = scan >= y0 && scan <= y1;
           const int sign = scan >= writer ? 1 : -1;
           if (prevScan >= 0 && scan < prevScan)
@@ -1028,8 +1066,9 @@ namespace gea::platform::esp32::display
       syncTeWaitUs_ += wait;
       const int64_t until = now + wait;
       const int64_t tickUs = static_cast<int64_t>(portTICK_PERIOD_MS) * 1000;
-      if (wait > tickUs + 500)
-        vTaskDelay(static_cast<TickType_t>((wait - 500) / tickUs));
+      const int64_t remaining = until - esp_timer_get_time();
+      if (remaining > tickUs + 500)
+        vTaskDelay(static_cast<TickType_t>((remaining - 500) / tickUs));
       const int64_t left = until - esp_timer_get_time();
       if (left > 0)
         esp_rom_delay_us(static_cast<uint32_t>(left));
@@ -2224,7 +2263,16 @@ namespace gea::platform::esp32::display
       const int64_t profileStartUs = esp_timer_get_time();
 
 #if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT
-      if (!forcedStaticTxProbeFlush && presentAsync(x0, y0, x1, y1))
+      // Retained tree replay can flush several windows of one frame.
+      // Swapping after each window loses the pixels needed for the next
+      // repair. Only a standalone canvas can hand over the whole buffer.
+#if defined(GEA_EMBEDDED_DIRECT_CANVAS_CONTEXT) && GEA_EMBEDDED_DIRECT_CANVAS_CONTEXT
+      constexpr bool standalone = true;
+#else
+      const auto *tree = gea::embedded::ui::g_treeState;
+      const bool standalone = !tree || tree->mountedRoot < 0;
+#endif
+      if (standalone && !forcedStaticTxProbeFlush && presentAsync(x0, y0, x1, y1))
       {
         canvas_.resetDirty();
         addPresentDamageRect(x0, y0, x1, y1);
@@ -2294,7 +2342,7 @@ namespace gea::platform::esp32::display
     }
 
     void flushRects(const platform_display::DisplayFlushRect *rects, int count, bool allowPerChunkDrain,
-                    platform_display::DisplayStreamRasterFn raster = nullptr, void *rasterUser = nullptr)
+                    platform_display::DisplayStreamRasterFn raster = nullptr, void *rasterUser = nullptr, bool retained = false)
     {
       if (!rects || count <= 0)
         return;
@@ -2411,10 +2459,10 @@ namespace gea::platform::esp32::display
       }
 #endif
       bool ok = true;
-      const bool streamGate = raster && streamVsync_ && !vsyncEnabled_ && n > 0;
+      const bool streamGate = !retained && raster && streamVsync_ && !vsyncEnabled_ && n > 0;
       if (streamGate)
         streamVsyncGate();
-      const bool teGate = !raster && !streamGate && syncTeGate_ && teSync_ && !vsyncEnabled_ && !presentTe_ &&
+      const bool teGate = (retained || !raster) && !streamGate && syncTeGate_ && teSync_ && !vsyncEnabled_ && !presentTe_ &&
                           n > 0 && !softwareLandscapeActive();
       if (teGate)
         syncTeGate(win, n);
@@ -2463,8 +2511,70 @@ namespace gea::platform::esp32::display
 #endif
     }
 
+    // Start the first strip while the producer records the overlay.
+    // The slot stays reserved until present joins the worker.
+    std::uint16_t *columnLead_ = nullptr;
+    bool columnRunning_ = false;
+    void finishColumnRange()
+    {
+      if (!columnRunning_) return;
+      gea_render_parallel_wait();
+      xSemaphoreGive(flushSlots_);
+      columnRunning_ = false;
+    }
+    int columnWidth()
+    {
+      constexpr int width = platform_display::kWidth;
+      constexpr int height = platform_display::kHeight;
+      const int transfer = panel().columnTransferLimit() / (height * sizeof(std::uint16_t));
+      int capacity = std::min(64, (flushBufferCapacity_ / height) & ~1);
+      if (transfer >= 2) capacity = std::min(capacity, transfer & ~1);
+      if (!capacity) return 0;
+      // Keep the strip count, distributing work evenly instead of leaving
+      // a short final transfer and crossing a DMA boundary on every strip.
+      const int strips = (width + capacity - 1) / capacity;
+      return ((width + strips - 1) / strips + 1) & ~1;
+    }
+
+    void startColumnRange(ColumnRange paint)
+    {
+      gColumnRange = paint;
+      if (!paint || !gColumnSource.paint || flushQueueDepth_ < 2 ||
+          xSemaphoreTake(flushSlots_, 0) != pdTRUE) return;
+      const int width = columnWidth();
+      auto job = [](void *dst, int, int w) {
+        gColumnRange(static_cast<std::uint16_t *>(dst), 0, w, w);
+      };
+      auto *dst = flushBuffers_[flushBufferIndex_];
+      if (gea_render_parallel_submit(job, dst, 0, width))
+      {
+        columnLead_ = dst;
+        columnRunning_ = true;
+      }
+      else xSemaphoreGive(flushSlots_);
+    }
+
+    bool setColumnSource(const std::uint16_t *image, present::ColumnSource::Paint paint, int width, int height)
+    {
+      finishColumnRange();
+      if (GEA_EMBEDDED_DISPLAY_SOFTWARE_LANDSCAPE_PRIMARY || presentScale_ != 1 ||
+          width != platform_display::kWidth || height != platform_display::kHeight ||
+          (width & 1) || !flushSlots_ || !flushBuffers_[0] || flushBufferCapacity_ < 2 * height)
+        return false;
+      columnLead_ = nullptr;
+      gColumnRange = nullptr;
+      gColumnSource = {image, paint};
+      return true;
+    }
+
     bool present(const platform_display::DisplayPresentCommand *commands, int commandCount)
     {
+      // Extraction only reads the command list. Let the worker complete
+      // the first strip concurrently, including on rejected batches.
+      struct JoinFirst {
+        DisplayBackend *backend;
+        ~JoinFirst() { backend->finishColumnRange(); }
+      } join{this};
       GEA_DISPLAY_SKIP_WHILE_ASLEEP(true);
 #if GEA_EMBEDDED_DISPLAY_SOFTWARE_LANDSCAPE_PRIMARY
 #if GEA_EMBEDDED_DISPLAY_RUNTIME_SOFTWARE_ORIENTATION
@@ -2518,6 +2628,7 @@ namespace gea::platform::esp32::display
       // compute (~1.4ms) after the TE — inside the tear-scanline lead window — and races
       // ahead of scanout tear-free WITHOUT blocking here. Blocking for the NEXT TE would
       // double the period (→30fps); the TE trigger IS the alignment.
+      finishColumnRange();
       const bool ok = flushFrame(current, /*doVsyncWait=*/false);
       // Reuse only empty storage from small command lists. Drop all pins
       // before returning, including when a display operation failed.
@@ -2617,6 +2728,101 @@ namespace gea::platform::esp32::display
       splitVsyncUs_ += esp_timer_get_time() - splitVsyncStart;
 #endif
 
+      if (gColumnSource.matches(current, platform_display::kWidth, platform_display::kHeight))
+      {
+        constexpr int height = platform_display::kHeight;
+        constexpr int width = platform_display::kWidth;
+        const int columns = columnWidth();
+        if (!columns || panel().beginColumns() != ESP_OK) return false;
+        struct EndColumns {
+          qspi_panel::QspiPanel &panel;
+          ~EndColumns() { panel.endColumns(); }
+        } transfer{panel()};
+        // Once the preceding DMA finishes its buffer can be filled again.
+        // Give the worker a head start on the next strip while this core
+        // composites the current one and programs its panel window.
+        struct Range {
+          std::uint16_t *dst;
+          int left, count, pitch;
+        } next{};
+        auto lead = [](void *ctx, int, int) {
+          auto &r = *static_cast<Range *>(ctx);
+          gColumnRange(r.dst, r.left, r.count, r.pitch);
+        };
+        // Terrain and text costs vary across the screen. Learn the split
+        // separately at each x. A two-column ray takes about 110 us;
+        // moving one between cores changes the finish skew by twice that.
+        static std::int8_t bias[64]{};
+        bool pending = false;
+        int strip = 0;
+        for (int x = 0; x < width; x += columns, ++strip)
+        {
+          const int w = std::min(columns, width - x);
+          if (xSemaphoreTake(flushSlots_, pdMS_TO_TICKS(1000)) != pdTRUE) {
+            if (pending) gea_render_parallel_wait();
+            return false;
+          }
+          auto *buffer = flushBuffers_[flushBufferIndex_];
+          flushBufferIndex_ = (flushBufferIndex_ + 1) % flushQueueDepth_;
+          if (!x && buffer == columnLead_) {
+            columnLead_ = nullptr;
+          } else if (pending) {
+            if (w > next.count) gColumnRange(buffer + next.count, x + next.count, w - next.count, w);
+            gea_render_parallel_wait();
+            if (strip < 64) {
+              if (gLastWorkerSkewUs > 135 && bias[strip] > -6) bias[strip] -= 2;
+              if (gLastWorkerSkewUs < -135 && bias[strip] < 8) bias[strip] += 2;
+            }
+            pending = false;
+          } else {
+            gColumnSource.paint(buffer, x, w);
+          }
+          if (gColumnRange && flushQueueDepth_ > 1 && x + w < width &&
+              uxSemaphoreGetCount(flushSlots_) >= static_cast<UBaseType_t>(flushQueueDepth_ - 1)) {
+            const int nw = std::min(columns, width - x - w);
+            const int adjust = strip + 1 < 64 ? bias[strip + 1] : 0;
+            const int leadWidth = std::clamp(((nw / 2 + 3) & ~1) + adjust, 2, nw);
+            next = {flushBuffers_[flushBufferIndex_], x + w, leadWidth, nw};
+            pending = gea_render_parallel_submit(lead, &next, 0, nw - 1);
+          }
+          // The image was painted above. Replay only the overlay commands.
+          auto overlay = gColumnSource;
+          overlay.paint = [](std::uint16_t *, int, int) {};
+          overlay.raster(current, buffer, x, w, height);
+#if !GEA_EMBEDDED_PIXEL_PANEL_ENDIAN
+          for (int i = 0; i < w * height; ++i) buffer[i] = pixel::byteSwap16(buffer[i]);
+#endif
+          // drawColumns sends window commands. Only issue them after the
+          // preceding transfer completes, overlapping that DMA with raster.
+          if (x + w == width) gColumnFrameDone.store(true, std::memory_order_release);
+          const bool ready = waitForFlushCompleteSpin(2000, 1);
+          // When DMA still owned the second slot at the early handoff,
+          // start the next strip now, overlapping the panel commands.
+          if (ready && !pending && gColumnRange && flushQueueDepth_ > 1 && x + w < width) {
+            const int nw = std::min(columns, width - x - w);
+            next = {flushBuffers_[flushBufferIndex_], x + w, std::min(nw, (nw / 2 + 1) & ~1), nw};
+            pending = gea_render_parallel_submit(lead, &next, 0, nw - 1);
+          }
+          if (!ready || panel().drawColumns(x, w, height, buffer) != ESP_OK)
+          {
+            if (pending) gea_render_parallel_wait();
+            xSemaphoreGive(flushSlots_);
+            return false;
+          }
+          flushStats_.chunkCount++;
+        }
+        gColumnSource = {};
+#if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT && GEA_EMBEDDED_DISPLAY_LAYER_CACHE
+        if (layerPixels_) releaseLayers();
+#endif
+        canvas_.resetDirty();
+        previousPresentValid_ = false;
+        invalidateRequested_ = false;
+        externalPresentDamageCount_ = 0;
+        lastPanelUpdateWasPresent_ = true;
+        setFlushStage(FlushStage::Idle, 0);
+        return true;
+      }
       present::Rect regions[kMaxPresentRects];
       // Damage-all (Display.invalidate(), set while panning): the change is full-screen,
       // so the dirtyRects compare would just conclude "all of it" and full-flush anyway —
@@ -3093,6 +3299,10 @@ namespace gea::platform::esp32::display
                platform_display::kConsoleFontScale);
       ESP_LOGI(kTag, "Panel flush mode: %s, QSPI clock: %d Hz", kFlushMode, kQspiPclkHz);
 
+#if GEA_EMBEDDED_DISPLAY_BANDED_UI
+      canvas_.bindPixels(nullptr, platform_display::kWidth, platform_display::kHeight);
+      workerCanvas_.bindPixels(nullptr, platform_display::kWidth, platform_display::kHeight);
+#else
 #if GEA_EMBEDDED_DISPLAY_SOFTWARE_LANDSCAPE_PRIMARY
       const std::size_t framebufferBytes =
           static_cast<std::size_t>(platform_display::kNativeWidth) * platform_display::kNativeHeight * sizeof(std::uint16_t);
@@ -3183,6 +3393,7 @@ namespace gea::platform::esp32::display
       // the next free bit (1+). No conflict, panel works, GDMA works.
 #endif
 
+#endif  // GEA_EMBEDDED_DISPLAY_BANDED_UI
       qspi_panel::QspiPanelConfig config{};
       config.spiHost = gea::platform::board::display.spiHost;
       config.pinCs = gea::platform::board::display.cs;
@@ -3326,7 +3537,7 @@ namespace gea::platform::esp32::display
 
     esp_err_t start()
     {
-      if (!panel().initialized() || !frameBuffer_)
+      if (!panel().initialized() || (!GEA_EMBEDDED_DISPLAY_BANDED_UI && !frameBuffer_))
       {
         return ESP_ERR_INVALID_STATE;
       }
@@ -4596,6 +4807,9 @@ namespace gea::platform::esp32::display
     esp_err_t tryConfigureFlushPipelineCandidate(int chunkRows, int depth, int targetRows, int targetDepth)
     {
       const std::size_t slotBytes = static_cast<std::size_t>(kFlushScanlineWidth) * chunkRows * sizeof(std::uint16_t);
+#if GEA_EMBEDDED_DISPLAY_BANDED_UI
+      if (chunkRows >= platform_display::kHeight) return ESP_ERR_NO_MEM;
+#endif
       const std::size_t totalBytes = slotBytes * depth;
       if (totalBytes > g_flushBudgetBytes)
         return ESP_ERR_INVALID_SIZE;
@@ -7788,9 +8002,40 @@ int platform_display::Display::flushQueueDepth() { return DisplayBackend::instan
 int platform_display::Display::flushBufferBytes() { return DisplayBackend::instance().flushBufferBytes(); }
 void platform_display::Display::flush() { DisplayBackend::instance().flush(); }
 void platform_display::Display::flushRects(const platform_display::DisplayFlushRect *rects, int count, bool allowPerChunkDrain) { DisplayBackend::instance().flushRects(rects, count, allowPerChunkDrain); }
+#if defined(CONFIG_IDF_TARGET_ESP32S3) && !GEA_EMBEDDED_DISPLAY_SOFTWARE_LANDSCAPE_PRIMARY && !GEA_EMBEDDED_DISPLAY_RUNTIME_SOFTWARE_ORIENTATION
+// A retained raster updates the framebuffer as well as each staging slot.
+// Keep the normal partial-window TE policy and account the entire transfer.
+extern "C" void gea_display_flush_retained(const platform_display::DisplayFlushRect *rects, int count,
+                                            platform_display::DisplayStreamRasterFn raster, void *user)
+{
+  // Retained raster writes each slot before submitting it. Queue ownership
+  // protects it until completion, just as on the ordinary framebuffer path.
+  DisplayBackend::instance().flushRects(rects, count, false, raster, user, true);
+}
+#endif
+#if GEA_EMBEDDED_DISPLAY_BANDED_UI
+extern "C" gea::framework::graphics::Canvas *gea_display_band_canvas() { return platform_display::Display::canvas(); }
+void platform_display::Display::flushRectsRasterized(const DisplayFlushRect *rects, int count, DisplayStreamRasterFn raster, void *user, bool)
+{
+  if (!rects || !raster) return;
+  for (int i = 0; i < count; ++i) {
+    const auto &r = rects[i];
+    if (!streamRect(r.x0, r.y0, r.x1 - r.x0 + 1, r.y1 - r.y0 + 1, raster, user)) break;
+  }
+}
+#else
 void platform_display::Display::flushRectsRasterized(const platform_display::DisplayFlushRect *rects, int count, platform_display::DisplayStreamRasterFn raster, void *user, bool allowPerChunkDrain) { DisplayBackend::instance().flushRects(rects, count, allowPerChunkDrain, raster, user); }
+#endif
 void platform_display::Display::rebindCanvasToFramebuffer() { DisplayBackend::instance().rebindCanvasToFramebuffer(); }
 bool platform_display::Display::streamRect(int x, int y, int w, int h, platform_display::DisplayStreamRasterFn raster, void *user) { return DisplayBackend::instance().streamRect(x, y, w, h, raster, user); }
+extern "C" void gea_display_column_ranges(ColumnRange paint)
+{
+  DisplayBackend::instance().startColumnRange(paint);
+}
+extern "C" bool gea_display_set_column_source(const std::uint16_t *image, present::ColumnSource::Paint paint, int width, int height)
+{
+  return DisplayBackend::instance().setColumnSource(image, paint, width, height);
+}
 bool platform_display::Display::present(const platform_display::DisplayPresentCommand *commands, int commandCount) { return DisplayBackend::instance().present(commands, commandCount); }
 void platform_display::Display::clear() { DisplayBackend::instance().clear(); }
 void platform_display::Display::clearNoFlush() { DisplayBackend::instance().clearNoFlush(); }
@@ -7852,6 +8097,10 @@ void applyOrientation(gea::framework::display::DisplayOrientation orientation)
 // it fails the renderer falls back to rendering the gradient every frame.
 extern "C" std::uint16_t *gea_bg_cache(int *cap_px)
 {
+#if GEA_EMBEDDED_DISPLAY_BANDED_UI
+  if (cap_px) *cap_px = 0;
+  return nullptr;
+#else
   static std::uint16_t *buffer = nullptr;
   static bool attempted = false;
   constexpr int kCapPx = platform_display::kWidth * platform_display::kHeight;
@@ -7864,6 +8113,7 @@ extern "C" std::uint16_t *gea_bg_cache(int *cap_px)
   if (cap_px)
     *cap_px = buffer ? kCapPx : 0;
   return buffer;
+#endif
 }
 
 // The S3's PIE vector unit is Xtensa-only. On every other chip these kernels
@@ -8497,7 +8747,7 @@ extern "C" void gea_pie_bench()
 // per frame thereafter.
 extern "C" std::uint16_t *gea_backdrop_cache(int *cap_px)
 {
-#if !GEA_EMBEDDED_DISPLAY_STATIC_BACKDROP
+#if GEA_EMBEDDED_DISPLAY_BANDED_UI || !GEA_EMBEDDED_DISPLAY_STATIC_BACKDROP
   // Backdrop cache off for this board: returning nullptr is the engine's own weak
   // default and switches off the whole path -- bake, per-frame blit, AND the
   // transform reproject (which is gated on staticBackdropActive()). css-3d-cube's
@@ -8605,7 +8855,9 @@ namespace
         // wakeup and does not require an idle spin window.
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
 #else
-        if (esp_timer_get_time() - idleSince > 4000)
+        // Consecutive column jobs keep the spin window alive for an entire
+        // flight. Park after the last column to let USB control run between frames.
+        if (gColumnFrameDone.load(std::memory_order_acquire) || esp_timer_get_time() - idleSince > 4000)
         {
           ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
           idleSince = esp_timer_get_time();
@@ -8700,6 +8952,7 @@ extern "C" bool gea_render_parallel_submit(void (*fn)(void *, int, int), void *c
   g_geaRenderWorker.y1 = y1;
   g_geaRenderWorker.submitter = xTaskGetCurrentTaskHandle();
   g_geaRenderWorker.done.store(false, std::memory_order_release);
+  gColumnFrameDone.store(false, std::memory_order_release);
   g_wkSubmitUs = esp_timer_get_time();
   g_geaRenderWorker.jobSeq.fetch_add(1, std::memory_order_release); // publish job (worker spins on this)
   xTaskNotifyGive(g_geaRenderWorker.task);                          // also wake it if it fell back to blocking
@@ -8739,6 +8992,7 @@ extern "C" void gea_render_parallel_wait()
   // Positive skew means the worker finished last, so give the main more rows.
   {
     const int errUs = static_cast<int>(g_wkFinishUs - w0);
+    gLastWorkerSkewUs = errUs;
     int step = errUs / 40; // ~1 permille per 40us of imbalance
     if (step > 8)
       step = 8;

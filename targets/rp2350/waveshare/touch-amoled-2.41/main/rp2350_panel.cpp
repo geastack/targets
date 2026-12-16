@@ -638,6 +638,31 @@ void panelFlushFullWidthSpans(const std::uint16_t *span0, int rows0,
 	gFlushStats.totalUs += static_cast<std::int64_t>(time_us_64() - totalStartUs);
 }
 
+extern "C" void gea_panel_stream_columns(PanelStreamRasterFn raster, void *user)
+{
+	panelSpanFlushComplete();
+	const auto start = time_us_64();
+	constexpr int columns = (kPanelWidth * kMaxDmaChunkRows / kPanelHeight) & ~(kDrawRounding - 1);
+	static_assert(columns > 0);
+	int slot = 0;
+	for (int x = 0; x < kPanelWidth; x += columns) {
+		const int w = std::min(columns, kPanelWidth - x);
+		raster(gDmaChunk[slot], w, kPanelHeight, x, 0, user);
+		// The other slot may still be on the wire. Finish it before
+		// changing the window, after computing the next strip.
+		panelSpanFlushComplete();
+		setWindow(x, 0, x + w, kPanelHeight);
+		select();
+		writePixelRegister(0x2c);
+		channel_config_set_dreq(&gQspi.dmaConfig, pio_get_dreq(gQspi.pio, gQspi.sm, true));
+		startDma(gDmaChunk[slot], w * kPanelHeight);
+		gStreamTailActive = true;
+		slot ^= 1;
+		gFlushStats.callCount++;
+	}
+	gFlushStats.totalUs += time_us_64() - start;
+}
+
 void panelStreamRect(int x0, int y0, int x1, int y1, PanelStreamRasterFn raster, void *user)
 {
 	panelSpanFlushComplete();

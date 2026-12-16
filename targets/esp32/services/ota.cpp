@@ -4,6 +4,11 @@
 
 #include "display.h"  // display geometry for /screenshot, elastic RAM for staging
 #include "services/device_control.h"
+#if GEA_EMBEDDED_DISPLAY_BANDED_UI
+#include "services/app_state.h"
+#include "ui/tree_internal.h"
+#include "esp_app_desc.h"
+#endif
 
 #include <cstring>
 #include <cstdlib>
@@ -597,7 +602,31 @@ private:
 	// "rgb565-raw-v1" payload the serial SCREENSHOTBIN command emits, so the host
 	// decoder is shared. Screenshots used to require the USB cable; the panel is
 	// 410x502x2 = ~402 KiB, which is ~26 s over BLE but well under a second here.
-#if GEA_PIXEL_STORAGE_PACKED
+#if GEA_EMBEDDED_DISPLAY_BANDED_UI
+	esp_err_t handleScreenshot(httpd_req_t *req)
+	{
+		AppState::lock();
+		auto *canvas = gea::platform::display::Display::canvas();
+		char width[16], height[16];
+		bool started = false;
+		const bool ok = canvas && gea::embedded::ui::streamRetainedRgb565(canvas->width(), canvas->height(), [&] {
+			snprintf(width, sizeof(width), "%d", canvas->width());
+			snprintf(height, sizeof(height), "%d", canvas->height());
+			httpd_resp_set_type(req, "application/octet-stream");
+			httpd_resp_set_hdr(req, "X-Gea-Width", width);
+			httpd_resp_set_hdr(req, "X-Gea-Height", height);
+			httpd_resp_set_hdr(req, "X-Gea-Encoding", "rgb565-raw-v1");
+			httpd_resp_set_hdr(req, "X-Gea-App", esp_app_get_description()->version);
+			started = true;
+			return true;
+		}, [&](const std::uint16_t *pixels, int count) {
+			return httpd_resp_send_chunk(req, reinterpret_cast<const char *>(pixels), count * sizeof(*pixels)) == ESP_OK;
+		});
+		AppState::unlock();
+		if (!started) httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Display unavailable");
+		return ok ? httpd_resp_send_chunk(req, nullptr, 0) : ESP_FAIL;
+	}
+#elif GEA_PIXEL_STORAGE_PACKED
 	// A packed (GRAY4/GRAY2) board's real framebuffer is a quarter/eighth the
 	// size an RGB565 expansion of the same pixels would need. Capture that (what
 	// the device can actually spare -- see the SCREENSHOTBIN fix this mirrors in
