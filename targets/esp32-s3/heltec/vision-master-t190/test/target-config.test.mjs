@@ -31,7 +31,8 @@ test('v1.2 has a 16 MiB layout with aligned, equally sized OTA slots', () => {
 test('v1.2 landscape defaults to hardware rotation and independent radio bus', () => {
   assert.deepEqual(board.buttons.map(b => [b.code, b.pin, b.activeLevel]), [['Boot', 0, 0], ['User', 21, 0]])
   const config = JSON.parse(read('../../../../build-config.json'))
-  assert.equal(config.boards[id].defaults.renderer.bandedUi, true)
+  assert.equal(config.boards[id].psram, true)
+  assert.equal(config.boards[id].defaults?.renderer?.bandedUi ?? config.platforms.esp32.defaults.renderer.bandedUi, false)
   const component = read('main/CMakeLists.txt')
   assert.match(component, /GEA_SPI_LCD_INITIAL_BRIGHTNESS=50\b/)
   assert.match(component, /if\(NOT .*MATCHES ";GEA_EMBEDDED_DISPLAY_ROTATE_LANDSCAPE=1;"\)\s+list\(APPEND GEA_EMBEDDED_TARGET_COMPILE_DEFINITIONS GEA_ST7789_HARDWARE_ROTATION=1\)/)

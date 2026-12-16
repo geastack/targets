@@ -541,6 +541,7 @@ void replayPresentCommand(const gea::platform::display::DisplayPresentCommand &c
 			break;
 		case Type::DrawImageScaled:
 			g_canvas.setGlobalAlpha(command.drawImageScaled.alpha);
+			g_canvas.setImageTint(command.drawImageScaled.tintColor, command.drawImageScaled.tint);
 			g_canvas.drawImage(command.drawImageScaled.pixels,
 			                   command.drawImageScaled.alphaPixels,
 			                   command.drawImageScaled.srcWidth,
@@ -548,7 +549,9 @@ void replayPresentCommand(const gea::platform::display::DisplayPresentCommand &c
 			                   command.drawImageScaled.x,
 			                   command.drawImageScaled.y,
 			                   command.drawImageScaled.w,
-			                   command.drawImageScaled.h);
+			                   command.drawImageScaled.h,
+			                   command.drawImageScaled.pixelDouble, command.drawImageScaled.bilinearBlocks);
+			g_canvas.setImageTint(0, 0);
 			break;
 		case Type::DrawImageRotated90CW:
 			g_canvas.setGlobalAlpha(command.drawImageRotated90CW.alpha);

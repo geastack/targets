@@ -303,16 +303,24 @@ void *reallocBlock(void *ptr, std::size_t size)
 }
 
 using Pixel = gea::framework::graphics::pixel::native_t;
+extern "C" void gea_panel_stream_columns(gea::rp2350::PanelStreamRasterFn, void *) __attribute__((weak));
 namespace present = gea::framework::display_present;
+static present::ColumnSource gColumnSource;
+extern "C" bool gea_display_set_column_source(const std::uint16_t *image, present::ColumnSource::Paint paint, int width, int height)
+{
+	if (!gea_panel_stream_columns || width != gea::rp2350::kPanelWidth || height != gea::rp2350::kPanelHeight) return false;
+	gColumnSource = {image, paint};
+	return true;
+}
 gea::framework::graphics::Canvas gDisplayCanvas;
 #if GEA_RP2350_RENDER_CORE1
 gea::framework::graphics::Canvas gRenderWorkerCanvas;
 #endif
-#if GEA_RP2350_FRAMEBUFFER_IN_SRAM
+#if GEA_RP2350_FRAMEBUFFER_IN_SRAM && !GEA_EMBEDDED_DISPLAY_BANDED_UI
 alignas(4) Pixel gSramFramebuffer[gea::rp2350::kPanelWidth * gea::rp2350::kPanelHeight]
     __attribute__((section(".uninitialized_data")));
 #endif
-#if GEA_RP2350_BACKGROUND_CACHE_IN_SRAM
+#if GEA_RP2350_BACKGROUND_CACHE_IN_SRAM && !GEA_EMBEDDED_DISPLAY_BANDED_UI
 alignas(4) Pixel gSramBackgroundCache[gea::rp2350::kPanelWidth * gea::rp2350::kPanelHeight]
     __attribute__((section(".uninitialized_data")));
 #endif
@@ -923,6 +931,19 @@ bool presentDirectToPanel(const gea::platform::display::DisplayPresentCommand *c
 #endif
 	present::Frame current;
 	if (!present::extractFrame(commands, commandCount, current)) return false;
+	if (gea_panel_stream_columns && gColumnSource.matches(current, gea::rp2350::kPanelWidth, gea::rp2350::kPanelHeight)) {
+		gea_panel_stream_columns([](std::uint16_t *dst, int width, int height, int x, int, void *ctx) {
+			gColumnSource.raster(*static_cast<present::Frame *>(ctx), dst, x, width, height);
+		}, &current);
+		gColumnSource = {};
+		gFlushCalls++;
+		gFlushPixels += gea::rp2350::kPanelWidth * gea::rp2350::kPanelHeight;
+		gPreviousPresentValid = false;
+		gDisplayCanvas.resetDirty();
+		gDisplayCanvas.setGlobalAlpha(gDisplayAlpha);
+		gInvalidated = false;
+		return true;
+	}
 
 	std::array<present::Rect, kMaxCollectedWindows> dirty{};
 	int dirtyCount = 0;
@@ -978,7 +999,7 @@ bool presentDirectToPanel(const gea::platform::display::DisplayPresentCommand *c
 
 extern "C" gea::framework::graphics::pixel::native_t *gea_bg_cache(int *cap_px)
 {
-#if GEA_RP2350_BACKGROUND_CACHE_IN_SRAM
+#if GEA_RP2350_BACKGROUND_CACHE_IN_SRAM && !GEA_EMBEDDED_DISPLAY_BANDED_UI
 	if (cap_px) *cap_px = gea::rp2350::kPanelWidth * gea::rp2350::kPanelHeight;
 	return gSramBackgroundCache;
 #else
@@ -1857,10 +1878,17 @@ void StorageService::saveKv(const std::string &) {}
 
 }  // namespace gea::framework::services
 
+#if GEA_EMBEDDED_DISPLAY_BANDED_UI
+extern "C" gea::framework::graphics::Canvas *gea_display_band_canvas() { return &activeDisplayCanvas(); }
+#endif
+
 namespace gea::platform::display {
 
 bool Display::init()
 {
+#if GEA_EMBEDDED_DISPLAY_BANDED_UI
+	rebindCanvasToFramebuffer();
+#else
 	if (!gFramebuffer) {
 		const auto bytes = static_cast<std::size_t>(gea::rp2350::kPanelWidth) * gea::rp2350::kPanelHeight * sizeof(Pixel);
 #if GEA_RP2350_FRAMEBUFFER_IN_SRAM
@@ -1872,7 +1900,8 @@ bool Display::init()
 		std::memset(gFramebuffer, 0, bytes);
 		gDisplayCanvas.bindPixels(gFramebuffer, gea::rp2350::kPanelWidth, gea::rp2350::kPanelHeight);
 	}
-#if GEA_RP2350_RENDER_CORE1
+#endif
+#if GEA_RP2350_RENDER_CORE1 && !GEA_EMBEDDED_DISPLAY_BANDED_UI
 	startRenderWorker();
 #endif
 	const bool ok = gea::rp2350::panelInit();
@@ -1882,7 +1911,7 @@ bool Display::init()
 
 bool Display::start() { return init(); }
 gea::framework::graphics::Canvas *Display::canvas() { return &activeDisplayCanvas(); }
-bool Display::framebufferIsPanelDirect() { return true; }
+bool Display::framebufferIsPanelDirect() { return gFramebuffer != nullptr; }
 bool Display::panelScanoutSurface(std::uint16_t **outBuffer, int *outWidth, int *outHeight)
 {
 	if (outBuffer) *outBuffer = gFramebuffer;
@@ -1998,9 +2027,9 @@ void Display::flushRectsRasterized(const DisplayFlushRect *rects, int count, Dis
 
 void Display::rebindCanvasToFramebuffer()
 {
-	if (gFramebuffer) gDisplayCanvas.bindPixels(gFramebuffer, gea::rp2350::kPanelWidth, gea::rp2350::kPanelHeight);
+	gDisplayCanvas.bindPixels(gFramebuffer, gea::rp2350::kPanelWidth, gea::rp2350::kPanelHeight);
 #if GEA_RP2350_RENDER_CORE1
-	if (gFramebuffer) gRenderWorkerCanvas.bindPixels(gFramebuffer, gea::rp2350::kPanelWidth, gea::rp2350::kPanelHeight);
+	gRenderWorkerCanvas.bindPixels(gFramebuffer, gea::rp2350::kPanelWidth, gea::rp2350::kPanelHeight);
 #endif
 #if GEA_RP2350_SOFTWARE_SCROLL_REGISTER
 	setScrollRegionAll(gScrollRegionY, gScrollRegionH, gScrollOffsetY);
@@ -2079,10 +2108,12 @@ bool Display::present(const DisplayPresentCommand *commands, int commandCount)
 			break;
 		case DisplayPresentCommandType::DrawImageScaled:
 			gDisplayCanvas.setGlobalAlpha(command.drawImageScaled.alpha);
+			gDisplayCanvas.setImageTint(command.drawImageScaled.tintColor, command.drawImageScaled.tint);
 			gDisplayCanvas.drawImage(command.drawImageScaled.pixels, command.drawImageScaled.alphaPixels,
 			                         command.drawImageScaled.srcWidth, command.drawImageScaled.srcHeight,
 			                         command.drawImageScaled.x, command.drawImageScaled.y,
-			                         command.drawImageScaled.w, command.drawImageScaled.h, command.drawImageScaled.pixelDouble);
+			                         command.drawImageScaled.w, command.drawImageScaled.h, command.drawImageScaled.pixelDouble, command.drawImageScaled.bilinearBlocks);
+			gDisplayCanvas.setImageTint(0, 0);
 			break;
 		case DisplayPresentCommandType::DrawImageRotated90CW:
 			gDisplayCanvas.setGlobalAlpha(command.drawImageRotated90CW.alpha);

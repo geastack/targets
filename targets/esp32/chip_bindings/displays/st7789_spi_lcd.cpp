@@ -2,12 +2,14 @@
 
 #include "board.h"
 #ifndef GEA_ST7789_HARDWARE_ROTATION
-#define GEA_ST7789_HARDWARE_ROTATION 0
+#define GEA_ST7789_HARDWARE_ROTATION GEA_EMBEDDED_DISPLAY_BANDED_UI
 #endif
 #if GEA_ST7789_HARDWARE_ROTATION && GEA_EMBEDDED_DISPLAY_ROTATE_LANDSCAPE
 #error "Choose either ST7789 hardware rotation or Canvas rotation"
 #endif
-#define GEA_ST7789_DIRECT_BANDS (GEA_ST7789_HARDWARE_ROTATION && GEA_EMBEDDED_DISPLAY_BANDED_UI)
+#if GEA_EMBEDDED_DISPLAY_BANDED_UI && GEA_EMBEDDED_DISPLAY_ROTATE_LANDSCAPE
+#error "Banded rendering requires panel rotation"
+#endif
 #ifndef GEA_SPI_LCD_JD9855
 #define GEA_SPI_LCD_JD9855 0
 #endif
@@ -165,7 +167,7 @@ public:
 			return false;
 		}
 
-#if !GEA_ST7789_DIRECT_BANDS
+#if !GEA_EMBEDDED_DISPLAY_BANDED_UI
 		if (!allocateFramebuffer()) return false;
 #endif
 		if (!initPanel()) {
@@ -180,6 +182,7 @@ public:
 
 	bool start() { return init(); }
 
+#if !GEA_EMBEDDED_DISPLAY_BANDED_UI
 	bool allocateFramebuffer()
 	{
 		if (ownedFrameBuffer_) return true;
@@ -195,6 +198,7 @@ public:
 		return true;
 	}
 
+#endif
 	gea::framework::graphics::Canvas *stateCanvas()
 	{
 		if (!init()) return nullptr;
@@ -203,22 +207,7 @@ public:
 
 	gea::framework::graphics::Canvas *canvas()
 	{
-		auto *target = stateCanvas();
-#if GEA_ST7789_DIRECT_BANDS
-		if (target && !target->pixels()) {
-			take();
-			if (!allocateFramebuffer()) { give(); return nullptr; }
-			// The first paint may already have pushed clips or set global alpha.
-			frameBuffer_ = ownedFrameBuffer_;
-			canvas_.attachPixelStorage(frameBuffer_);
-			workerCanvas_.attachPixelStorage(frameBuffer_);
-			if (previousPresentValid_)
-				rasterPresentRegion(previousPresentFrame_, {0, 0, logicalWidth()-1, logicalHeight()-1});
-			needsFullPhysicalFlush_ = true;
-			give();
-		}
-#endif
-		return target;
+		return stateCanvas();
 	}
 
 	bool framebufferIsPanelDirect() const { return false; }
@@ -800,6 +789,10 @@ private:
 
 	std::uint16_t *fullScreenScratch(std::uint16_t *&buffer, bool &attempted, int *capPx, const char *label)
 	{
+#if GEA_EMBEDDED_DISPLAY_BANDED_UI
+		if (capPx) *capPx = 0;
+		return nullptr;
+#else
 		if (!attempted) {
 			attempted = true;
 			buffer = static_cast<std::uint16_t *>(
@@ -815,6 +808,7 @@ private:
 		}
 		if (capPx) *capPx = buffer ? kMaxPixels : 0;
 		return buffer;
+#endif
 	}
 
 	void bindCanvas()
@@ -1566,7 +1560,7 @@ extern "C" int gea_current_render_core()
 	return static_cast<int>(xPortGetCoreID());
 }
 
-#if GEA_ST7789_DIRECT_BANDS
+#if GEA_EMBEDDED_DISPLAY_BANDED_UI
 extern "C" gea::framework::graphics::Canvas *gea_display_state_canvas()
 {
 	return gea::platform::esp32::st7789_spi_lcd::DisplayBackend::instance().stateCanvas();
@@ -1599,7 +1593,7 @@ void Display::clearNoFlush() { gea::platform::esp32::st7789_spi_lcd::DisplayBack
 void Display::print(const char *) {}
 void Display::flush() { gea::platform::esp32::st7789_spi_lcd::DisplayBackend::instance().flush(); }
 void Display::flushRects(const DisplayFlushRect *rects, int count, bool) { gea::platform::esp32::st7789_spi_lcd::DisplayBackend::instance().flushRects(rects, count); }
-// streamRect fills DMA slots directly until a persistent canvas is requested.
+// In banded mode streamRect fills the DMA slots directly.
 void Display::flushRectsRasterized(const DisplayFlushRect *rects, int count, DisplayStreamRasterFn raster, void *user, bool)
 {
 	if (!rects || count <= 0 || !raster) return;
@@ -1612,8 +1606,8 @@ void Display::flushRectsRasterized(const DisplayFlushRect *rects, int count, Dis
 void Display::rebindCanvasToFramebuffer() { gea::platform::esp32::st7789_spi_lcd::DisplayBackend::instance().rebindCanvasToFramebuffer(); }
 bool Display::streamRect(int x, int y, int w, int h, DisplayStreamRasterFn raster, void *user)
 {
-	// A standalone patch has no retained scene to replay for a later readback.
-	if (!raster || w <= 0 || h <= 0 || !canvas()) return false;
+	// Standalone patches stream directly when there is no framebuffer.
+	if (!raster || w <= 0 || h <= 0) return false;
 	return gea::platform::esp32::st7789_spi_lcd::DisplayBackend::instance().streamRect(x, y, w, h, raster, user);
 }
 bool Display::present(const DisplayPresentCommand *commands, int command_count) { return gea::platform::esp32::st7789_spi_lcd::DisplayBackend::instance().presentCommands(commands, command_count); }
