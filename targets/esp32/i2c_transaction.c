@@ -7,6 +7,11 @@
 #include "esp_timer.h"
 #include "i2c_private.h"
 
+int gea_i2c_port(i2c_master_bus_handle_t bus)
+{
+    return bus->base->port_num;
+}
+
 static bool execute(i2c_hal_context_t *hal, int index, bool stop, int64_t deadline)
 {
     i2c_dev_t *hw = hal->dev;
@@ -123,9 +128,12 @@ static bool phase(i2c_master_dev_handle_t dev, const uint8_t *tx, uint8_t *rx,
 }
 
 bool gea_i2c_segment(i2c_master_dev_handle_t dev, const uint8_t *tx, size_t n,
-                     uint8_t *rx, size_t m, bool stop)
+                     uint8_t *rx, size_t m, bool stop, int operation)
 {
     const int64_t deadline = esp_timer_get_time() + 250000;
-    if ((n || !m) && !phase(dev, tx, NULL, n, false, stop && !m, deadline)) return false;
-    return !m || phase(dev, NULL, rx, m, true, stop, deadline);
+    // 0 = write, 1 = read, 2 = write/restart/read, 3 = write/STOP/read.
+    // Keep the IDF semaphore through both phases even with an intermediate STOP.
+    if (operation == 1) return phase(dev, NULL, rx, m, true, stop, deadline);
+    if (!phase(dev, tx, NULL, n, false, operation == 3 || (operation == 0 && stop), deadline)) return false;
+    return operation == 0 || phase(dev, NULL, rx, m, true, true, deadline);
 }

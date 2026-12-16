@@ -89,26 +89,39 @@ int main(void) {
   i2c_master_dev_handle_t dev=&d;
   uint8_t data[9]={0};
   assert(gea_i2c_acquire(dev));
-  assert(gea_i2c_segment(dev,data,1,NULL,0,false));
+  assert(gea_i2c_segment(dev,data,1,NULL,0,false,0));
   assert(hw.busy && !gea_i2c_acquire(dev));
-  assert(gea_i2c_segment(dev,NULL,0,data,9,false));
-  assert(gea_i2c_segment(dev,data,9,NULL,0,true));
+  assert(gea_i2c_segment(dev,NULL,0,data,9,false,1));
+  assert(gea_i2c_segment(dev,data,9,NULL,0,true,0));
   gea_i2c_release(dev,false);
   assert(!locked && !hw.busy && !strcmp(logbuf,"SWERWAEAEANERWEWEWP"));
   for (int i=0;i<9;i++) assert(data[i]==i);
   nlog=0;
   assert(gea_i2c_acquire(dev));
-  assert(gea_i2c_segment(dev,data,1,data,1,true));
+  assert(gea_i2c_segment(dev,data,1,data,1,true,2));
   gea_i2c_release(dev,false);
   assert(!memcmp(logbuf,"SWERWNP",7));
+  nlog=0;
+  assert(gea_i2c_acquire(dev));
+  assert(gea_i2c_segment(dev,NULL,0,NULL,0,true,1));
+  assert(fifo[0]==0xed && !memcmp(logbuf,"SWP",3));
+  assert(gea_i2c_segment(dev,NULL,0,NULL,0,true,0));
+  assert(fifo[0]==0xec);
+  nlog=0;
+  assert(gea_i2c_segment(dev,NULL,0,NULL,0,true,2));
+  assert(!memcmp(logbuf,"SWERWP",6));
+  nlog=0;
+  assert(gea_i2c_segment(dev,data,1,data,1,true,3));
+  assert(!memcmp(logbuf,"SWPSWNP",7));
+  gea_i2c_release(dev,false);
   for (int error=1;error<=2;error++) {
     assert(gea_i2c_acquire(dev)); fail=error;
-    assert(!gea_i2c_segment(dev,data,1,NULL,0,false));
+    assert(!gea_i2c_segment(dev,data,1,NULL,0,false,0));
     gea_i2c_release(dev,true);
     assert(!locked && !hw.busy);
   }
   assert(gea_i2c_acquire(dev));
-  assert(gea_i2c_segment(dev,data,1,NULL,0,false));
+  assert(gea_i2c_segment(dev,data,1,NULL,0,false,0));
   gea_i2c_release(dev,true);
   assert(!locked && !hw.busy && logbuf[nlog-1]=='P');
 }
@@ -146,7 +159,7 @@ static int i2c_master_bus_rm_device(int) { ++removed; return 0; }
 static void i2c_del_master_bus(int) {}
 static bool gea_i2c_acquire(int dev) { assert(!held); held=dev; return true; }
 static void gea_i2c_release(int dev,bool) { assert(held==dev); ++releases; held=0; }
-static bool gea_i2c_segment(int dev,const uint8_t *,size_t,uint8_t *,size_t,bool) { return dev==held; }
+static bool gea_i2c_segment(int dev,const uint8_t *,size_t,uint8_t *,size_t,bool,int) { return dev==held; }
 #define i2c_master_transmit_receive(...) (++normal,0)
 #define i2c_master_transmit(...) (++normal,0)
 #define i2c_master_receive(...) (++normal,0)
@@ -159,7 +172,7 @@ ${src.slice(src.indexOf('void close(int handle)'), src.indexOf('namespace {\n// 
 int main() {
   using namespace io;
   devices[0]={1,1}; devices[1]={2,1}; devices[2]={3,2};
-  auto send=[](int id, bool stop) { return transfer(id,nullptr,0,nullptr,0,stop); };
+  auto send=[](int id, bool stop) { return transfer(id,nullptr,0,nullptr,0,stop,0); };
   assert(send(1,false) && held==1 && active);
   assert(!send(2,true) && send(3,true) && normal==1);
   close(2);

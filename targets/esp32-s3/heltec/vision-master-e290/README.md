@@ -116,7 +116,15 @@ Writes and in-place reads accept `ArrayBuffer`, `SharedArrayBuffer`,
 `Uint8Array`, `Int8Array` and `DataView`. Views transfer only the selected
 bytes. A numeric read length returns an `ArrayBuffer`.
 
-Use `writeRead` for one combined transaction. To keep the bus across
+Set `port` to select an ESP32 I²C controller. A shared bus must already use
+that controller. The device exposes the original `target` and accepts only
+`'buffer'` for its writable `format`. Zero-length reads and writes send
+the address with the corresponding direction bit.
+
+`writeRead(tx, rx)` uses a repeated START. Pass `true` as the third argument
+for a STOP between phases. Both forms end with STOP. Synchronous
+`writeRead(tx, view)` returns the supplied view per ECMA-419 Annex A.9.
+The Promise overload still resolves to the read count. To keep the bus across
 separate calls, pass `false` as the second argument to `write` or `read`.
 The next transfer on the same handle starts with a repeated START. This
 works for both synchronous and asynchronous devices.
@@ -141,6 +149,15 @@ to queue transfers on a native worker. The application thread receives
 completions in submission order. A callback is optional for `read`, `write`
 and `writeRead`. Without it these methods return Promises. Register helpers
 always return Promises.
+
+Ordinary callbacks receive the device as `this`. On failure the only argument
+is the error. On success the arguments are `(null, result, count)`.
+For `read`, the result is the allocated buffer or the number read into a
+supplied view (§10.6), and count is the number read. For `write` the result
+is the original transmit buffer. For `writeRead` it is the receive buffer.
+Both write operations report the number transmitted as count (Annex A).
+`close(callback)` invokes the callback asynchronously with `null` after
+accepted transfers complete.
 
 ```ts
 const sensor = new I2C.Async(0x76)
