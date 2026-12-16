@@ -2322,6 +2322,10 @@ int HidServer::handleGapEvent(struct ble_gap_event *event)
 		// it): ignoring it would leave it unable to pair, and so locked out of
 		// anything that needs an encrypted link, until the board's bonds were
 		// erased. Drop the stale bond and let it pair again (RETRY).
+		// The trade-off: a device posing as a bonded central's identity address
+		// can have its bond deleted this way (its companion pairs again). It
+		// gains nothing it could not get by pairing as itself: this board
+		// pairs Just Works, so any device in range can.
 		struct ble_gap_conn_desc desc;
 		if (ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc) != 0) {
 			return BLE_GAP_REPEAT_PAIRING_RETRY;
