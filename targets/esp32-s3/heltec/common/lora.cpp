@@ -4,6 +4,9 @@
 // Older host packages can still use the native RadioLib API.
 #if __has_include("host/lora.h")
 #include "host/lora.h"
+#ifdef GEA_NATIVE_RADIO_QUEUE
+#include "host/event_loop.h"
+#endif
 #include "secure_lora.h"
 #ifdef GEA_RADIO_CHECK
 #include "secure-loopback.h"
@@ -25,10 +28,36 @@ SecureLoRa secure;
 uint8_t pendingKey[32];
 char address[17], destination[17], sender[17], lastSender[17];
 constexpr int securityFailure = -20003;
-Op operation = Op::Idle;
+bool sleeping = false;
+// Producer and consumer hold lock. A running job remains in its slot until
+// the worker publishes completion and the app thread collects that result.
+struct Job {
+	Op op;
+	gea::host::LoRaConfig config;
+	const LoRaWANBand_t *band;
+	uint64_t joinId, deviceId;
+	uint8_t bank, fport;
+	bool version11, confirmed;
+	char name[17];
+	uint8_t bytes[255];
+	size_t length, downlink;
+	int status;
+	bool wan() const { return op == Op::Join || op == Op::Uplink || op == Op::Leave; }
+};
+#ifdef GEA_NATIVE_RADIO_QUEUE
+constexpr size_t capacity = gea::host::RadioEvents::capacity;
+#else
+constexpr size_t capacity = 1; // Legacy hosts retain one completion callback.
+#endif
+Job jobs[capacity]{};
+size_t head, outstanding, finished;
+int64_t burstStart;
+unsigned burstUs, burstPackets;
+uint8_t wanDown[242];
+size_t wanSize;
 Mode mode = Mode::Off;
 TaskHandle_t worker;
-bool completed;
+
 unsigned received, accepted, delivered, transmitted;
 int rxStatus;
 unsigned lastIrq, hwStatus, hwErrors, txMs, txIrq;
@@ -44,7 +73,6 @@ int listen(VisionRadio &chip)
 }
 bool sampleRadio;
 size_t wireSize;
-int result;
 gea::host::LoRaConfig settings;
 #ifdef GEA_JOIN_CHECK
 // Single-channel lab receiver. Only constrain the first join in the
@@ -118,6 +146,8 @@ int joinStatus, sendStatus;
 bool acknowledged;
 int64_t nextTxUs;
 unsigned missedJoins;
+const LoRaWANBand_t *band = &EU868;
+uint8_t subBand = 0;
 
 void waitForAirtime()
 {
@@ -155,7 +185,7 @@ void restore(const char *key, uint8_t *value, size_t size)
 
 int configure()
 {
-	network.emplace(radio(), &EU868);
+	network.emplace(radio(), band, subBand);
 	const int status = network->beginOTAA(joinId, deviceId, version11 ? networkKey : nullptr, appKey);
 	if (status) return status;
 	network->setDutyCycle(true);
@@ -188,7 +218,7 @@ int activate()
 	}
 	// RadioLib starts EU868 at DR3 on every new node. Try SF11 and
 	// finally SF12 on repeated misses, leaving a restored session alone.
-	if (session == ESP_ERR_NVS_NOT_FOUND && missedJoins) {
+	if (band == &EU868 && session == ESP_ERR_NVS_NOT_FOUND && missedJoins) {
 		const int rate = network->setDatarate(missedJoins == 1 ? 1 : 0);
 		if (rate) return rate;
 	}
@@ -209,7 +239,7 @@ int activate()
 	return status == RADIOLIB_LORAWAN_NEW_SESSION || status == RADIOLIB_LORAWAN_SESSION_RESTORED ? 0 : status;
 }
 
-int exchange()
+int exchange(Job &job)
 {
 	int status = storageFailure;
 	size_t length = 0;
@@ -234,7 +264,7 @@ int exchange()
 			// loss, rejoin with retained nonces instead of reusing a frame count.
 			const auto erased = nvs_erase_key(store, "session");
 			if ((erased == ESP_OK || erased == ESP_ERR_NVS_NOT_FOUND) && nvs_commit(store) == ESP_OK)
-				status = network->sendReceive(up, upSize, upPort, down, &length, confirm, nullptr, &event);
+				status = network->sendReceive(up, upSize, upPort, job.bytes, &length, confirm, nullptr, &event);
 		}
 		if (upPort) {
 			std::lock_guard guard(lock);
@@ -247,8 +277,8 @@ int exchange()
 	}
 	if (storageError || status == storageFailure) return storageFailure;
 	if (status > 0 && length && length <= 242) {
-		port = event.fPort;
-		downSize = length;
+		job.fport = event.fPort;
+		job.downlink = length;
 	}
 	return status < 0 ? status : 0;
 }
@@ -262,11 +292,57 @@ constexpr bool mayTransmit(Op op, Mode current)
 static_assert(!mayTransmit(Op::SecureTx, Mode::Fault) && !mayTransmit(Op::SecureTx, Mode::Off));
 static_assert(!mayTransmit(Op::SecureTx, Mode::Raw) && !mayTransmit(Op::Tx, Mode::Secure));
 
-// Worker owns SPI, RadioLib and NVS. A non-idle operation reserves the
-// mailbox through completion, including the interval before the next frame.
-int execute(Op op, Mode &next)
+// Validate state at execution, after all preceding transitions have settled.
+bool prepare(const Job &job, Mode current)
 {
+	switch (job.op) {
+	case Op::Open:
+		if (current != Mode::Off) return false;
+		settings = job.config;
+		std::strcpy(address, job.name);
+		if (address[0]) std::memcpy(pendingKey, job.bytes, 32);
+		return true;
+	case Op::Tx:
+	case Op::SecureTx:
+		if (!mayTransmit(job.op, current)) return false;
+		if (job.op == Op::SecureTx && !std::strcmp(job.name, address)) return false;
+		std::strcpy(destination, job.name);
+		break;
+	case Op::Join:
+		if (current != Mode::Off) return false;
+		if (wan::band != job.band || wan::deviceId != job.deviceId) wan::missedJoins = 0;
+		wan::band = job.band;
+		wan::subBand = job.bank;
+		wan::deviceId = job.deviceId;
+		wan::joinId = job.joinId;
+		wan::version11 = job.version11;
+		std::memcpy(wan::appKey, job.bytes, 16);
+		std::memcpy(wan::networkKey, job.bytes + 16, 16);
+		wan::upPort = 0;
+		return true;
+	case Op::Uplink:
+		if (current != Mode::Network) return false;
+		wan::upPort = job.fport;
+		wan::confirm = job.confirmed;
+		break;
+	case Op::Close: return current == Mode::Raw || current == Mode::Secure || current == Mode::Fault;
+	case Op::Leave: return current == Mode::Network;
+	default: return false;
+	}
+	upSize = job.length;
+	std::memcpy(up, job.bytes, upSize);
+	return true;
+}
+
+int execute(Job &job, Mode &next)
+{
+	const auto op = job.op;
+	if (!prepare(job, next)) return -20004;
 	auto &chip = *radio();
+	if (sleeping) {
+		if (int status = chip.standby()) return status;
+		sleeping = false;
+	}
 	switch (op) {
 	case Op::Open: {
 		if (address[0]) {
@@ -325,14 +401,13 @@ int execute(Op op, Mode &next)
 			chip.clearDio1Action();
 			secure.close();
 			next = Mode::Fault;
-			downSize = 0;
 		}
 		return status;
 	}
 	case Op::Join:
 	case Op::Uplink: {
 		int status = op == Op::Join ? wan::configure() : 0;
-		if (!status) status = wan::exchange();
+		if (!status) status = wan::exchange(job);
 		if (status != wan::storageFailure && network->isActivated()) {
 			next = Mode::Network;
 		} else {
@@ -349,10 +424,20 @@ int execute(Op op, Mode &next)
 		chip.clearDio1Action();
 		network.reset();
 		next = Mode::Off;
-		downSize = 0;
-		return chip.standby();
+		if (int result = chip.sleep(true)) return result;
+		sleeping = true;
+		return 0;
 	default: return -1;
 	}
+}
+
+// Best effort: the next normal frame also checks the mailbox. Never run
+// application code in this worker or wait for space in the UI event queue.
+void notifyApp()
+{
+#ifdef GEA_NATIVE_RADIO_QUEUE
+	gea::host::wakeApplication();
+#endif
 }
 
 void run(void *)
@@ -365,16 +450,33 @@ void run(void *)
 	for (;;) {
 		ulTaskNotifyTake(pdTRUE, measuring ? pdMS_TO_TICKS(24) + 1 : portMAX_DELAY);
 		std::unique_lock guard(lock);
-		if (operation != Op::Idle && !completed) {
-			const auto op = operation;
+		bool inBurst = false;
+		while (finished < outstanding) {
+			auto &job = jobs[(head + finished) % capacity];
+			const bool tx = job.op == Op::Tx || job.op == Op::SecureTx;
+			if (tx && !inBurst) {
+				burstStart = esp_timer_get_time();
+				burstPackets = 0;
+				burstUs = 0;
+			}
+			inBurst = tx;
 			auto next = mode;
 			guard.unlock();
-			const int status = execute(op, next);
+			const int status = execute(job, next);
+			const auto end = esp_timer_get_time();
+			if (job.op == Op::Open) SecureLoRa::wipe(pendingKey, sizeof(pendingKey));
+			if (!job.downlink) SecureLoRa::wipe(job.bytes, sizeof(job.bytes));
 			guard.lock();
+			if (mode != next) downSize = 0;
 			mode = next;
-			result = status;
-			if (!status && (op == Op::Tx || op == Op::SecureTx)) ++transmitted;
-			completed = true;
+			job.status = status;
+			if (!status && tx) {
+				++transmitted;
+				++burstPackets;
+				burstUs = unsigned(end - burstStart);
+			}
+			++finished;
+			notifyApp();
 		}
 		if (mode != Mode::Raw && mode != Mode::Secure) {
 			measuring = false;
@@ -450,54 +552,64 @@ void run(void *)
 			downSize = 0;
 			continue;
 		}
-		if (!status && length && !downSize && operation != Op::Close) {
+		if (!status && length && !downSize) {
 			++accepted;
 			std::memcpy(sender, source, sizeof(sender));
 			std::memcpy(down, packet, length);
 			downSize = length;
 			strength = rssi;
 			quality = snr;
+			notifyApp();
 		}
 	}
 }
 
-bool launch(Op op)
+template<class Fill> bool submit(Op op, Fill fill)
 {
+	std::lock_guard guard(lock);
+	if (outstanding == capacity) return false;
 	if (!worker) {
 		TaskHandle_t task = nullptr;
 		if (xTaskCreate(run, "gea-radio", 8192, nullptr, 5, &task) != pdPASS) return false;
 		worker = task;
 	}
-	operation = op;
+	auto &job = jobs[(head + outstanding) % capacity];
+	job = {};
+	job.op = op;
+	fill(job);
+	++outstanding;
 	xTaskNotifyGive(worker);
 	return true;
 }
 
-bool takeResult(int &status)
+template<bool wanJob> bool takeResult(int &status)
 {
 	std::lock_guard guard(lock);
-	if (!completed) return false;
-	status = result;
-	completed = false;
-	operation = Op::Idle;
+	if (!finished || jobs[head].wan() != wanJob) return false;
+	auto &job = jobs[head];
+	status = job.status;
+	if (job.downlink) {
+		wanSize = job.downlink;
+		port = job.fport;
+		std::memcpy(wanDown, job.bytes, wanSize);
+		SecureLoRa::wipe(job.bytes, sizeof(job.bytes));
+	}
+	head = (head + 1) % capacity;
+	--outstanding;
+	--finished;
 	return true;
 }
 
-template <Mode owner> bool owns()
-{
-	return mode == owner || (owner == Mode::Raw && (mode == Mode::Secure || mode == Mode::Fault));
-}
-
-template <Mode owner> bool pending()
+bool rawPending()
 {
 	std::lock_guard guard(lock);
-	return operation == Op::Idle && owns<owner>() && downSize;
+	return downSize != 0;
 }
 
 int receive(uint8_t *bytes)
 {
 	std::lock_guard guard(lock);
-	if (operation != Op::Idle || !downSize) return 0;
+	if (!downSize) return 0;
 	if (bytes) {
 		++delivered;
 		std::memcpy(bytes, down, downSize);
@@ -510,74 +622,110 @@ int receive(uint8_t *bytes)
 	return count;
 }
 
+// Only the app thread accesses this handoff. Each uplink's downlink travels
+// with its own completion until pump() dispatches the corresponding callback.
+int receiveWan(uint8_t *bytes)
+{
+	if (bytes && wanSize) std::memcpy(bytes, wanDown, wanSize);
+	return int(std::exchange(wanSize, 0));
+}
+
 bool start(const gea::host::LoRaConfig &config, const char *name, const uint8_t *key)
 {
-	std::lock_guard guard(lock);
-	if (operation != Op::Idle || mode != Mode::Off || config.frequency < 863000000 || config.frequency > 928000000) return false;
-	settings = config;
-	std::strcpy(address, name);
-	if (key) std::memcpy(pendingKey, key, sizeof(pendingKey));
-	if (launch(Op::Open)) return true;
-	SecureLoRa::wipe(pendingKey, sizeof(pendingKey));
-	return false;
+	if (config.frequency < 863000000 || config.frequency > 928000000) return false;
+	return submit(Op::Open, [&](Job &job) {
+		job.config = config;
+		std::strcpy(job.name, name);
+		if (key) std::memcpy(job.bytes, key, 32);
+	});
 }
 
 bool sendTo(const char *to, const uint8_t *bytes, size_t count)
 {
-	std::lock_guard guard(lock);
-	if (operation != Op::Idle || mode != Mode::Secure || !std::strcmp(to, address)) return false;
-	std::strcpy(destination, to);
-	std::memcpy(up, bytes, count);
-	upSize = count;
-	return launch(Op::SecureTx);
+	return submit(Op::SecureTx, [&](Job &job) {
+		std::strcpy(job.name, to);
+		std::memcpy(job.bytes, bytes, count);
+		job.length = count;
+	});
 }
 
 bool send(const uint8_t *bytes, size_t count)
 {
-	std::lock_guard guard(lock);
-	if (operation != Op::Idle || mode != Mode::Raw) return false;
-	std::memcpy(up, bytes, count);
-	upSize = count;
-	return launch(Op::Tx);
+	return submit(Op::Tx, [&](Job &job) {
+		std::memcpy(job.bytes, bytes, count);
+		job.length = count;
+	});
 }
 
-bool join(const uint8_t *join, const uint8_t *dev, const uint8_t *app, const uint8_t *nwk)
+bool joinRegion(const uint8_t *join, const uint8_t *dev, const uint8_t *app, const uint8_t *nwk,
+                const std::string &region, uint8_t bank)
 {
-	std::lock_guard guard(lock);
-	if (operation != Op::Idle || mode != Mode::Off || !wan::eui(dev)) return false;
-	wan::deviceId = wan::eui(dev);
-	wan::joinId = wan::eui(join);
-	wan::version11 = nwk != nullptr;
-	if (nwk) std::memcpy(wan::networkKey, nwk, 16);
-	std::memcpy(wan::appKey, app, 16);
-	wan::upPort = 0;
-	return launch(Op::Join);
+	const LoRaWANBand_t *selected = nullptr;
+	if (region == "EU868") selected = &EU868;
+#ifndef GEA_JOIN_CHECK
+	else if (region == "US915") selected = &US915;
+	else if (region == "AU915") selected = &AU915;
+	else if (region == "AS923") selected = &AS923;
+	else if (region == "AS923_2") selected = &AS923_2;
+	else if (region == "AS923_3") selected = &AS923_3;
+	else if (region == "AS923_4") selected = &AS923_4;
+	else if (region == "KR920") selected = &KR920;
+	else if (region == "IN865") selected = &IN865;
+#endif
+	if (!selected || bank > 8 || (bank && selected != &US915 && selected != &AU915)) return false;
+	if (!wan::eui(dev)) return false;
+	return submit(Op::Join, [&](Job &job) {
+		job.band = selected;
+		job.bank = bank;
+		job.deviceId = wan::eui(dev);
+		job.joinId = wan::eui(join);
+		job.version11 = nwk != nullptr;
+		if (nwk) std::memcpy(job.bytes + 16, nwk, 16);
+		std::memcpy(job.bytes, app, 16);
+	});
+}
+
+bool join(const uint8_t *id, const uint8_t *dev, const uint8_t *app, const uint8_t *nwk)
+{
+	return joinRegion(id, dev, app, nwk, "EU868", 0);
 }
 
 bool uplink(uint8_t fport, const uint8_t *bytes, size_t count, bool confirmed)
 {
-	std::lock_guard guard(lock);
-	if (operation != Op::Idle || mode != Mode::Network || downSize) return false;
-	upSize = count;
-	wan::upPort = fport;
-	wan::confirm = confirmed;
-	std::memcpy(up, bytes, count);
-	return launch(Op::Uplink);
+	return submit(Op::Uplink, [&](Job &job) {
+		job.length = count;
+		job.fport = fport;
+		job.confirmed = confirmed;
+		std::memcpy(job.bytes, bytes, count);
+	});
 }
 
-template <Mode owner> bool close()
+template<Mode owner> bool close()
 {
-	std::lock_guard guard(lock);
-	return operation == Op::Idle && owns<owner>() && launch(owner == Mode::Raw ? Op::Close : Op::Leave);
+	return submit(owner == Mode::Raw ? Op::Close : Op::Leave, [](Job &) {});
 }
 
 constexpr gea::host::LoRaWANDriver wanDriver{
-	join, takeResult, pending<Mode::Network>,
+	join, takeResult<true>, [] { return wanSize != 0; },
 	[] { std::lock_guard guard(lock); return mode == Mode::Network; },
-	uplink, receive, [] { return port; }, close<Mode::Network>};
+	uplink, receiveWan, [] { return port; }, close<Mode::Network>,
+#ifdef GEA_LORAWAN_REGIONS
+	joinRegion,
+#endif
+};
 constexpr gea::host::LoRaDriver driver{
-	[](const gea::host::LoRaConfig &config) { return start(config, "", nullptr); }, send, receive, close<Mode::Raw>, takeResult, pending<Mode::Raw>,
+	[](const gea::host::LoRaConfig &config) { return start(config, "", nullptr); }, send, receive, close<Mode::Raw>, takeResult<false>, rawPending,
 	[] { return lastStrength; }, [] { return lastQuality; }, start, sendTo, []() -> const char * { return lastSender; }};
+}
+
+extern "C" bool gea_board_radio_sleep()
+{
+	std::lock_guard guard(lock);
+	if (outstanding || mode != Mode::Off) return false;
+	if (sleeping) return true;
+	if (!radio() || radio()->sleep(true)) return false;
+	sleeping = true;
+	return true;
 }
 
 void printRadioStats()
@@ -590,6 +738,7 @@ void printRadioStats()
 	std::printf(" dio1=%d mode=%d rx=%u accepted=%u delivered=%u wire=%u rx_status=%d tx=%u",
 	            gpio_get_level(GPIO_NUM_14), int(mode), received, accepted, delivered,
 	            unsigned(wireSize), rxStatus, transmitted);
+	std::printf(" burst_packets=%u burst_us=%u", burstPackets, burstUs);
 	if (wan::joins) {
 		std::printf(" joins=%u join_status=%d uplinks=%u uplink_status=%d ack=%d",
 		            wan::joins, wan::joinStatus, wan::sends, wan::sendStatus, int(wan::acknowledged));
@@ -610,6 +759,7 @@ void registerLoRa()
 }
 #else
 namespace gea::platform::heltec {
+extern "C" bool gea_board_radio_sleep() { return radio() && !radio()->sleep(true); }
 void registerLoRa() {}
 void printRadioStats() {}
 }

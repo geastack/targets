@@ -32,12 +32,26 @@ as proof that a battery is installed.
 
 The board boots in `landscape-primary` (320 × 170). Use
 `Display.setOrientation('portrait-primary')` or either secondary orientation
-to change it. The panel stays in native scan order and the driver rotates
-bands during transfer. No motion sensor is fitted for automatic rotation.
+to change it. No motion sensor is fitted for automatic rotation.
 
-The tested unit ran bouncing-balls-jsx at about 45 FPS with 40 MHz SPI and
-64 FPS with 80 MHz. The target enables the tested 80 MHz overclock. This
-exceeds the [ST7789V3 16 ns minimum write cycle](https://files.waveshare.com/wiki/common/ST7789V3_V0.1.pdf#page=38).
+The T190 uses ST7789 hardware rotation and banded rendering by default.
+The driver renders retained scenes directly into DMA buffers. The panel
+holds the displayed pixels. USB screenshots replay the scene into a temporary
+buffer, so they cannot detect transfer errors or panel tearing.
+
+A display-backed canvas, a standalone pixel patch, or an effect that needs
+the full backdrop (such as CSS blur) can request persistent drawing storage.
+The driver then allocates 108,800 bytes of PSRAM and keeps it for the
+lifetime of the app. Alpha blending inside a band needs no full framebuffer.
+
+To start with a framebuffer, set `bandedUi` to `false` under
+`gea.targets.esp32.boards.esp32-s3-heltec-vision-master-t190.build.renderer`
+in package.json. Hardware rotation remains enabled. If motion tears, set
+`GEA_EMBEDDED_DISPLAY_ROTATE_LANDSCAPE` to `true` in the board's `defines`
+to use a framebuffer in panel scan order instead.
+
+The target enables an 80 MHz SPI overclock. This exceeds the
+[ST7789V3 16 ns minimum write cycle](https://files.waveshare.com/wiki/common/ST7789V3_V0.1.pdf#page=38).
 For rated operation set `CONFIG_GEA_T190_LCD_OVERCLOCK=n` in the app's
 `gea.targets.esp32.sdkconfig` defaults file. The S3 SPI peripheral has an
 80 MHz APB source and integer dividers. IDF selects 80 MHz when asked for
@@ -94,13 +108,47 @@ Numeric settings must be integers. Close before reopening. Omitted settings
 return to defaults on every open. These settings do not configure LoRaWAN.
 Check airtime and power limits for your region before transmitting.
 
-Open, send and close run on a worker shared with LoRaWAN. Await each
-operation before starting the next. Invalid requests, overlapping jobs
-and radio errors reject the Promise. Raw send accepts 1–255 bytes and
+Raw LoRa, secure LoRa and LoRaWAN share a nine-slot native FIFO. Each
+submission copies its bytes into a slot. The worker starts the next request
+as soon as the previous radio operation finishes, even on failure. LoRaWAN
+still observes receive windows and airtime limits. Radio events wake the
+app thread to settle promises in order, release slots and run microtasks
+without requesting a frame. Rendering remains on its own schedule. If the
+app event queue fills or the UI pauses, the next frame also checks for
+pending results. A full radio queue rejects the newest request with
+`Radio queue full`.
+
+For the two-board test, start `lora-queue-receiver` on the T190, then
+`lora-queue-sender` on the E290. The sender reuses a four-byte buffer for
+three sends before awaiting them together. On the sender, `gea devctl
+boardinfo --board e290` reports `burst_packets` and `burst_us` for the
+last group of consecutive raw or secure transmissions. The worker timer
+includes radio setup and receive rearming. The sender display measures
+time through Promise completion, including app task scheduling. The receiver
+measures the span from the first packet callback to the third.
+
+Both examples request 1 FPS. Their top row shows the number of 10 ms
+interval callbacks in a 505 ms window, the actual window length, and the
+elapsed time for a 20 ms timeout followed by a Promise continuation and a
+15 ms timeout. Expect around 50 ticks and 35 ms for the nested timeouts
+when idle. The app task serializes callbacks with drawing, so a long draw
+or synchronous handler can still delay a deadline.
+Await open or join before sending if later work depends on its success.
+Close the current mode before switching. Each call returns its own Promise.
+
+```ts
+await LoRa.open(868_500_000)
+const first = LoRa.send(new Uint8Array([1]))
+const second = LoRa.send(new Uint8Array([2]))
+await Promise.all([first, second])
+await LoRa.close()
+```
+
+Raw send accepts 1–255 bytes and
 completes after local transmission. It cannot confirm delivery.
-DIO1 wakes the worker for RX and TX completion. The app thread delivers
-one buffered packet per frame with RSSI in dBm and SNR in dB. Bursts
-can drop packets. Each mode supports one handler. A new subscription
+DIO1 wakes the worker for RX and TX completion. Received packets trigger
+an app event with RSSI in dBm and SNR in dB. Raw RX has one buffered
+packet slot, so bursts can drop packets if the app thread is busy. Each mode supports one handler. A new subscription
 replaces the previous one. Unsubscribe when leaving the screen.
 
 For custom modulation, native code may take exclusive ownership of the
@@ -161,7 +209,7 @@ It uses the board crypto and flash without starting a radio transmission.
 
 ## LoRaWAN
 
-`LoRaWAN` uses RadioLib 8.0.0 for EU868 Class A OTAA. Close raw LoRa
+`LoRaWAN` uses RadioLib 8.0.0 for Class A OTAA. The high-band driver accepts EU868, US915, AU915, AS923, AS923_2, AS923_3, AS923_4, KR920 and IN865. Only US915 and AU915 accept a nonzero `subBand` (1–8). Use the plan assigned by your network. The local demo uses EU868. Close raw LoRa
 before joining. Use 8-byte EUIs in printed order and a 16-byte AppKey.
 For 1.1 include a 16-byte `nwkKey` in the options. Keep credentials
 out of source control.

@@ -139,9 +139,16 @@ bool Gpio::read(int pin)
 
 namespace {
 
+extern "C" void gea_wake_application_isr() __attribute__((weak));
+void IRAM_ATTR signalEdge(unsigned bit)
+{
+	if (!gEdges.fetch_or(bit, std::memory_order_release) && gea_wake_application_isr)
+		gea_wake_application_isr();
+}
+
 void IRAM_ATTR edgeInterrupt(void *arg)
 {
-	gEdges.fetch_or(1u << reinterpret_cast<std::uintptr_t>(arg), std::memory_order_relaxed);
+	signalEdge(1u << reinterpret_cast<std::uintptr_t>(arg));
 }
 
 }  // namespace
@@ -235,7 +242,7 @@ void claimPin(int pin, bool interrupt)
 void IRAM_ATTR ownedPinEdge(int pin)
 {
 	const int slot = gOwnedSlot[pin].load(std::memory_order_acquire);
-	if (slot >= 0) gEdges.fetch_or(1u << slot, std::memory_order_relaxed);
+	if (slot >= 0) gea::platform::gpio::signalEdge(1u << slot);
 }
 
 }  // namespace gea::platform::esp32::gpio

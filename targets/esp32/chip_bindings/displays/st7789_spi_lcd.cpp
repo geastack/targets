@@ -1,6 +1,13 @@
 #include "display.h"
 
 #include "board.h"
+#ifndef GEA_ST7789_HARDWARE_ROTATION
+#define GEA_ST7789_HARDWARE_ROTATION 0
+#endif
+#if GEA_ST7789_HARDWARE_ROTATION && GEA_EMBEDDED_DISPLAY_ROTATE_LANDSCAPE
+#error "Choose either ST7789 hardware rotation or Canvas rotation"
+#endif
+#define GEA_ST7789_DIRECT_BANDS (GEA_ST7789_HARDWARE_ROTATION && GEA_EMBEDDED_DISPLAY_BANDED_UI)
 #ifndef GEA_SPI_LCD_JD9855
 #define GEA_SPI_LCD_JD9855 0
 #endif
@@ -93,16 +100,13 @@ constexpr int kGapPortraitPrimaryY = GEA_ST7789_GAP_Y;
 // splits the 105 spare columns 52/53, so the mirrored gap is one column over.
 constexpr int kGapPortraitSecondaryX = GEA_ST7789_MIRROR_GAP_X;
 constexpr int kGapPortraitSecondaryY = GEA_ST7789_MIRROR_GAP_Y;
-// Flush rotation modes: landscape logical frames are rotated into the panel's
-// portrait scan order at flush time instead of via MADCTL (which would make
-// GRAM writes perpendicular to the gate scan and shear/tear on motion).
+// Map landscape damage into portrait scan order. With rotated Canvas
+// storage the pixels already have this order when the flush starts.
 constexpr int kFlushRotationNone = 0;
 constexpr int kFlushRotationLandscapePrimary = 1;
 constexpr int kFlushRotationLandscapeSecondary = 2;
-// Internal-RAM bounce band for CPU-composed flushes. Bands are at most
-// kNativeWidth pixels wide in BOTH orientations: the portrait linear path
-// pushes full-width (135 px) rows, and the landscape path rotates into
-// panel-order bands whose width is the panel's 135-px scan line.
+// Internal-RAM bounce band for CPU-composed flushes. Wider hardware
+// landscape bands fit fewer rows in this same allocation.
 constexpr int kStagingBytes = kNativeWidth * kFlushRowsDefault * static_cast<int>(sizeof(std::uint16_t));
 constexpr ledc_channel_t kBacklightLedcChannel = LEDC_CHANNEL_1;
 constexpr ledc_timer_t kBacklightLedcTimer = LEDC_TIMER_1;
@@ -161,25 +165,14 @@ public:
 			return false;
 		}
 
-		{
-			const std::size_t fbBytes = static_cast<std::size_t>(kOwnedFrameBufferPixels) * sizeof(std::uint16_t);
-			ownedFrameBuffer_ = static_cast<std::uint16_t *>(
-				heap_caps_malloc(fbBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-			if (ownedFrameBuffer_) std::memset(ownedFrameBuffer_, 0, fbBytes);
-		}
-		if (!ownedFrameBuffer_) {
-			ESP_LOGE(kTag, "display owned framebuffer alloc failed");
-			return false;
-		}
-
+#if !GEA_ST7789_DIRECT_BANDS
+		if (!allocateFramebuffer()) return false;
+#endif
 		if (!initPanel()) {
 			ESP_LOGE(kTag, "panel init failed");
 			return false;
 		}
 		bindCanvas();
-		if (frameBuffer_) {
-			std::memset(frameBuffer_, 0, static_cast<std::size_t>(kMaxPixels) * sizeof(std::uint16_t));
-		}
 		initialized_ = true;
 		ESP_LOGI(kTag, "display ready native=%dx%d logical=%dx%d", kNativeWidth, kNativeHeight, logicalWidth(), logicalHeight());
 		return true;
@@ -187,20 +180,49 @@ public:
 
 	bool start() { return init(); }
 
+	bool allocateFramebuffer()
+	{
+		if (ownedFrameBuffer_) return true;
+		const std::size_t fbBytes = static_cast<std::size_t>(kOwnedFrameBufferPixels) * sizeof(std::uint16_t);
+		ownedFrameBuffer_ = static_cast<std::uint16_t *>(
+			heap_caps_calloc(1, fbBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+		if (!ownedFrameBuffer_) {
+			ESP_LOGE(kTag, "display owned framebuffer alloc failed");
+			return false;
+		}
+
+		ESP_LOGI(kTag, "allocated framebuffer %u bytes", unsigned(fbBytes));
+		return true;
+	}
+
+	gea::framework::graphics::Canvas *stateCanvas()
+	{
+		if (!init()) return nullptr;
+		return &replayCanvas();
+	}
+
 	gea::framework::graphics::Canvas *canvas()
 	{
-		if (!frameBuffer_) init();
-		return &replayCanvas();
+		auto *target = stateCanvas();
+#if GEA_ST7789_DIRECT_BANDS
+		if (target && !target->pixels()) {
+			take();
+			if (!allocateFramebuffer()) { give(); return nullptr; }
+			// The first paint may already have pushed clips or set global alpha.
+			frameBuffer_ = ownedFrameBuffer_;
+			canvas_.attachPixelStorage(frameBuffer_);
+			workerCanvas_.attachPixelStorage(frameBuffer_);
+			if (previousPresentValid_)
+				rasterPresentRegion(previousPresentFrame_, {0, 0, logicalWidth()-1, logicalHeight()-1});
+			needsFullPhysicalFlush_ = true;
+			give();
+		}
+#endif
+		return target;
 	}
 
-	// A push panel never exposes its own scanout buffer.
 	bool framebufferIsPanelDirect() const { return false; }
-
-	gea::framework::graphics::Canvas *drawingCanvas()
-	{
-		if (!frameBuffer_) init();
-		return &replayCanvas();
-	}
+	gea::framework::graphics::Canvas *drawingCanvas() { return canvas(); }
 
 	void applyOrientation()
 	{
@@ -209,14 +231,12 @@ public:
 		waitPanelPushIdle();
 		bindCanvasLocked();
 		applyPanelOrientation();
-		if (!frameBuffer_) {
-			give();
-			return;
-		}
-		std::memset(frameBuffer_, 0, static_cast<std::size_t>(kMaxPixels) * sizeof(std::uint16_t));
-		canvas_.markDirty(0, 0, logicalWidth() - 1, logicalHeight() - 1);
 		previousPresentValid_ = false;
 		needsFullPhysicalFlush_ = true;
+		if (frameBuffer_) {
+			std::memset(frameBuffer_, 0, static_cast<std::size_t>(kMaxPixels) * sizeof(std::uint16_t));
+			canvas_.markDirty(0, 0, logicalWidth() - 1, logicalHeight() - 1);
+		}
 		give();
 		ESP_LOGI(kTag, "orientation=%s logical=%dx%d",
 		         orientation_detail::DisplayOrientationState::orientationString().c_str(),
@@ -231,8 +251,14 @@ public:
 
 	void clearNoFlush()
 	{
-		if (!frameBuffer_) init();
+		if (!init()) return;
 		take();
+		if (!frameBuffer_) {
+			previousPresentValid_ = false;
+			needsFullPhysicalFlush_ = true;
+			give();
+			return;
+		}
 		std::memset(frameBuffer_, 0, static_cast<std::size_t>(kMaxPixels) * sizeof(std::uint16_t));
 		canvas_.markDirty(0, 0, logicalWidth() - 1, logicalHeight() - 1);
 		previousPresentValid_ = false;
@@ -243,6 +269,12 @@ public:
 	void flush()
 	{
 		if (!init()) return;
+		if (!frameBuffer_) {
+			if (needsFullPhysicalFlush_)
+				streamBands({0, 0, logicalWidth()-1, logicalHeight()-1},
+					[](std::uint16_t *dst, int w, int h, int, int) { std::fill_n(dst, w*h, 0); });
+			return;
+		}
 		const bool fullPhysicalFlush = needsFullPhysicalFlush_;
 		if (!fullPhysicalFlush && !canvas_.dirty(nullptr, nullptr, nullptr, nullptr)) return;
 		const std::int64_t started = esp_timer_get_time();
@@ -286,6 +318,7 @@ public:
 	{
 		if (!rects || count <= 0) return;
 		if (!init()) return;
+		if (!frameBuffer_) { flush(); return; }
 		if (needsFullPhysicalFlush_) {
 			const std::int64_t started = esp_timer_get_time();
 			flushStats_.callCount++;
@@ -314,6 +347,31 @@ public:
 		if (ok) canvas_.resetDirty();
 	}
 
+	template<class Raster>
+	bool streamBands(present::Rect rect, Raster raster, bool account = true)
+	{
+		take();
+		if (!awake_ || !panel_ || !stagingPixels_[0]) { give(); return false; }
+		const auto start = esp_timer_get_time();
+		const int w = rect.x1 - rect.x0 + 1;
+		const int limit = std::min(flushRows_, kStagingBytes / int(sizeof(std::uint16_t)) / w);
+		for (int y = rect.y0; y <= rect.y1; y += limit) {
+			const int h = std::min(limit, rect.y1 - y + 1);
+			submitBand(rect.x0, y, rect.x1+1, y+h, w*h, [&](std::uint16_t *dst) {
+				raster(dst, w, h, rect.x0, y);
+			}, true);
+		}
+		if (needsFullPhysicalFlush_) ESP_LOGI(kTag, "direct DMA %dx%d framebuffer=%s", w, rect.y1-rect.y0+1, frameBuffer_ ? "allocated" : "none");
+		needsFullPhysicalFlush_ = false;
+		if (account) {
+			++flushStats_.callCount;
+			++odometerCalls_;
+			flushStats_.totalUs += esp_timer_get_time() - start;
+		}
+		give();
+		return true;
+	}
+
 	bool streamRect(int x, int y, int w, int h, platform_display::DisplayStreamRasterFn raster, void *user)
 	{
 		if (!raster || w <= 0 || h <= 0) return false;
@@ -324,7 +382,23 @@ public:
 		const int y1 = std::min(logicalHeight() - 1, y + h - 1);
 		if (x0 > x1 || y0 > y1) return true;
 
+		if (!frameBuffer_) {
+			previousPresentValid_ = false;
+			return streamBands({x0,y0,x1,y1}, [&](std::uint16_t *dst, int width, int rows, int ox, int oy) {
+				raster(dst, width, rows, ox, oy, user);
+			});
+		}
 		const int width = x1 - x0 + 1;
+#if GEA_EMBEDDED_DISPLAY_ROTATE_LANDSCAPE
+		if (canvas_.isLandscapeRotated()) {
+			rasterLogicalRows(x0, y0, width, y1, [&](std::uint16_t *line, int y) {
+				raster(line, width, 1, x0, y, user);
+			});
+			canvas_.markDirty(x0, y0, x1, y1);
+			flush();
+			return true;
+		}
+#endif
 		const int maxRows = std::max(1, kFlushRowsDefault);
 		for (int row = y0; row <= y1; row += maxRows) {
 			int rows = maxRows;
@@ -353,7 +427,13 @@ public:
 		present::Frame current;
 		if (!present::extractFrame(commands, commandCount, current)) return false;
 		if (!present::frameHasOpaqueBase(current, logicalWidth(), logicalHeight())) return false;
-		if (isFastClearFillCirclesFrame(current) && incrementalCirclePathBeneficial(current)) {
+		// The incremental circle writer needs contiguous logical rows.
+#if GEA_EMBEDDED_DISPLAY_ROTATE_LANDSCAPE
+		const bool linear = !canvas_.isLandscapeRotated();
+#else
+		constexpr bool linear = true;
+#endif
+		if (frameBuffer_ && linear && isFastClearFillCirclesFrame(current) && incrementalCirclePathBeneficial(current)) {
 			const bool ok = presentClearFillCirclesFrame(current);
 			if (ok) {
 				previousPresentFrame_ = std::move(current);
@@ -389,8 +469,14 @@ public:
 		for (int i = 0; i < regionCount; ++i) {
 			present::Rect region = clampLogicalRect(regions[i], logicalWidth(), logicalHeight());
 			if (!present::valid(region)) continue;
-			rasterPresentRegion(current, region);
-			ok = flushNativeLogicalRect(region);
+			if (!frameBuffer_) {
+				ok = streamBands(region, [&](std::uint16_t *dst, int w, int h, int x, int y) {
+					present::rasterFrameRowsStrided(dst, w, x, w, y, h, logicalHeight(), current);
+				}, false);
+			} else {
+				rasterPresentRegion(current, region);
+				ok = flushNativeLogicalRect(region);
+			}
 			if (!ok) break;
 		}
 		flushStats_.totalUs += esp_timer_get_time() - started;
@@ -608,6 +694,21 @@ public:
 		if (!dst || pixelCapacity < logicalWidth() * logicalHeight()) return false;
 		if (width) *width = logicalWidth();
 		if (height) *height = logicalHeight();
+		if (!frameBuffer_) {
+			if (!previousPresentValid_) return false;
+			const int w = logicalWidth(), h = logicalHeight();
+			present::rasterFrameRowsStrided(dst, w, 0, w, 0, h, h, previousPresentFrame_);
+			for (int i = 0; i < w*h; ++i) dst[i] = pixel::toRgb565(dst[i]);
+			return true;
+		}
+#if GEA_EMBEDDED_DISPLAY_ROTATE_LANDSCAPE
+		if (canvas_.isLandscapeRotated()) {
+			for (int y = 0; y < logicalHeight(); ++y)
+				for (int x = 0; x < logicalWidth(); ++x)
+					*dst++ = pixel::toRgb565(canvas_.readPixelNative(x, y));
+			return true;
+		}
+#endif
 		// The framebuffer is panel-endian (pre-swapped for the ST7789); a snapshot
 		// is plain RGB565, like every other backend's, so convert each pixel.
 		for (int row = 0; row < logicalHeight(); ++row) {
@@ -622,12 +723,8 @@ public:
 	{
 		if (!frameBuffer_) return 0;
 		int count = 0;
-		for (int y = 0; y < logicalHeight(); ++y) {
-			const std::uint16_t *row = frameBuffer_ + static_cast<std::size_t>(y) * logicalStride_;
-			for (int x = 0; x < logicalWidth(); ++x) {
-				if (pixel::toRgb565(row[x]) != 0) ++count;
-			}
-		}
+		for (int i = 0; i < logicalWidth() * logicalHeight(); ++i)
+			if (pixel::toRgb565(frameBuffer_[i]) != 0) ++count;
 		return count;
 	}
 
@@ -646,7 +743,7 @@ public:
 			if (awake_) esp_lcd_panel_disp_on_off(panel_, true);
 		}
 		give();
-		if (on && awake_) flushNativeLogicalRect({0, 0, logicalWidth(), logicalHeight()});
+		if (on && awake_ && frameBuffer_) flushNativeLogicalRect({0, 0, logicalWidth(), logicalHeight()});
 	}
 #endif
 	void setBrightness(int brightness)
@@ -671,7 +768,7 @@ public:
 	void setRenderCore(int core)
 	{
 		renderCoreId_ = core;
-		if (frameBuffer_) workerCanvas_.bindPixels(frameBuffer_, logicalWidth(), logicalHeight(), logicalStride_);
+		if (frameBuffer_) bindDisplayCanvas(workerCanvas_);
 	}
 
 	// Restore the draw canvas to the framebuffer after a caller (e.g. the render
@@ -727,17 +824,31 @@ private:
 		give();
 	}
 
+	void bindDisplayCanvas(gea::framework::graphics::Canvas &target)
+	{
+#if GEA_EMBEDDED_DISPLAY_ROTATE_LANDSCAPE
+		if (logicalWidth() == kNativeHeight && logicalHeight() == kNativeWidth) {
+			target.bindPixelsRotatedLandscape(frameBuffer_, logicalWidth(), logicalHeight());
+			return;
+		}
+#endif
+		target.bindPixels(frameBuffer_, logicalWidth(), logicalHeight(), logicalStride_);
+	}
+
 	void bindCanvasLocked()
 	{
 		const int width = logicalWidth();
 		const int height = logicalHeight();
+#if GEA_EMBEDDED_DISPLAY_ROTATE_LANDSCAPE
+		const int stride = kNativeWidth;
+#else
 		const int stride = width;
-		if (!ownedFrameBuffer_) return;
+#endif
 		if (frameBuffer_ != ownedFrameBuffer_) frameBuffer_ = ownedFrameBuffer_;
-		if (canvas_.pixels() == frameBuffer_ && canvas_.width() == width && canvas_.height() == height && logicalStride_ == stride) return;
+		if (workerCanvas_.pixels() == frameBuffer_ && canvas_.pixels() == frameBuffer_ && canvas_.width() == width && canvas_.height() == height && logicalStride_ == stride) return;
 		logicalStride_ = stride;
-		canvas_.bindPixels(frameBuffer_, width, height, logicalStride_);
-		workerCanvas_.bindPixels(frameBuffer_, width, height, logicalStride_);
+		bindDisplayCanvas(canvas_);
+		bindDisplayCanvas(workerCanvas_);
 	}
 
 	bool initBacklight()
@@ -796,33 +907,52 @@ private:
 		return woken == pdTRUE;
 	}
 
-	// The ST7789's gate driver always scans the physical (portrait) lines —
-	// MADCTL only remaps GRAM *addressing*, not the refresh scan. Writing
-	// landscape full-width bands through a swapped MADCTL would advance
-	// PERPENDICULAR to the panel's scan and shear on motion, so landscape
-	// orientations keep the panel in PORTRAIT addressing and the flush path
-	// rotates each band into scan order instead (flushRotatedLogicalRect);
-	// only portrait orientations use MADCTL. The GRAM gap moves with the
-	// mirror (the 240x320 GRAM window shifts across the 135x240 glass).
+	// Keep portrait addressing by default so writes follow the panel scan.
+	// Hardware XY swap lets a linear landscape framebuffer go directly to
+	// GRAM, but writing across the scan can cause tearing during motion.
+	// Mirroring also moves the visible window on asymmetric panels.
 	void applyPanelOrientation()
 	{
 		if (!panel_) return;
 		using gea::framework::display::DisplayOrientation;
+		bool swapXY = false;
 		bool mirrorX = false;
 		bool mirrorY = false;
 		int gapX = kGapPortraitPrimaryX;
 		int gapY = kGapPortraitPrimaryY;
 		flushRotation_ = kFlushRotationNone;
 		switch (orientation_detail::DisplayOrientationState::orientation()) {
+#if GEA_ST7789_HARDWARE_ROTATION
 		case DisplayOrientation::LandscapePrimary:
-			// Portrait addressing + rotate-on-flush:
+			// MADCTL MY | MV, as in the Heltec factory demo.
+			swapXY = true;
+			mirrorY = true;
+			gapX = kGapPortraitPrimaryY;
+			gapY = kGapPortraitSecondaryX;
+			break;
+		case DisplayOrientation::LandscapeSecondary:
+			swapXY = true;
+			mirrorX = true;
+			gapX = kGapPortraitSecondaryY;
+			gapY = kGapPortraitPrimaryX;
+			break;
+#else
+		case DisplayOrientation::LandscapePrimary:
 			// panel x = logical y, panel y = (panelH-1) - logical x.
 			flushRotation_ = kFlushRotationLandscapePrimary;
 			break;
 		case DisplayOrientation::LandscapeSecondary:
 			// panel x = (panelW-1) - logical y, panel y = logical x.
+#if !GEA_EMBEDDED_DISPLAY_ROTATE_LANDSCAPE
 			flushRotation_ = kFlushRotationLandscapeSecondary;
 			break;
+#else
+			// Canvas always rotates in the primary direction. The opposite
+			// landscape uses a 180-degree panel mirror of that same buffer.
+			flushRotation_ = kFlushRotationLandscapePrimary;
+			[[fallthrough]];
+#endif
+#endif
 		case DisplayOrientation::PortraitSecondary:
 			mirrorX = true;
 			mirrorY = true;
@@ -833,7 +963,7 @@ private:
 		default:
 			break;
 		}
-		esp_lcd_panel_swap_xy(panel_, false);
+		esp_lcd_panel_swap_xy(panel_, swapXY);
 		esp_lcd_panel_mirror(panel_, mirrorX, mirrorY);
 		esp_lcd_panel_set_gap(panel_, gapX, gapY);
 	}
@@ -1066,12 +1196,14 @@ private:
 	// ahead), fill it via `fill`, record the panel-coords rect, and queue it
 	// for the push task. draw_bitmap end coordinates are exclusive.
 	template <typename Fill>
-	void submitBand(int panelX0, int panelY0, int panelX1, int panelY1, int pixels, Fill fill)
+	void submitBand(int panelX0, int panelY0, int panelX1, int panelY1, int pixels, Fill fill, bool rasterized = false)
 	{
 		xSemaphoreTake(slotFree_, portMAX_DELAY);
 		const std::int64_t copyStartUs = esp_timer_get_time();
 		fill(stagingPixels_[stagingSlot_]);
-		flushStats_.byteSwapUs += esp_timer_get_time() - copyStartUs;
+		const auto elapsed = esp_timer_get_time() - copyStartUs;
+		if (rasterized) flushStats_.rasterUs += elapsed;
+		else flushStats_.byteSwapUs += elapsed;
 		pushSlots_[stagingSlot_] = PushSlot{panelX0, panelY0, panelX1, panelY1};
 		stagingSlot_ = (stagingSlot_ + 1) % stagingDepth_;
 		flushStats_.chunkCount++;
@@ -1105,23 +1237,23 @@ private:
 			return false;
 		}
 
-		// The logical frame maps 1:1 to the panel, so flush full-width bands:
-		// that keeps each band's framebuffer rows contiguous and lets one packed
-		// staging band feed the SPI DMA. The framebuffer is stored panel-endian
-		// (GEA_EMBEDDED_PIXEL_PANEL_ENDIAN=1), so staging is a straight memcpy;
-		// the push task pays the wire time.
-		const int width = logicalWidth();
-		const int y0 = std::max(0, logicalRect.y0);
-		const int y1 = std::min(logicalHeight() - 1, logicalRect.y1);
-		const int maxRows = std::max(1, std::min(flushRows_, kFlushRowsDefault));
-
-		for (int row = y0; row <= y1; row += maxRows) {
-			int rows = maxRows;
-			if (row + rows > y1 + 1) rows = y1 - row + 1;
-			const std::size_t bandPixels = static_cast<std::size_t>(width) * rows;
-			const std::uint16_t *src = frameBuffer_ + static_cast<std::size_t>(row) * logicalStride_;
-			submitBand(0, row, width, row + rows, static_cast<int>(bandPixels), [&](std::uint16_t *dst) {
-				std::memcpy(dst, src, bandPixels * sizeof(std::uint16_t));
+		// Hardware landscape rows can be wider than a native scan line.
+		// Bound each transfer by the allocated DMA bytes, including when
+		// Wi-Fi and BLE reduce the per-slot budget.
+		const int x0 = GEA_ST7789_HARDWARE_ROTATION ? logicalRect.x0 : 0;
+		const int width = GEA_ST7789_HARDWARE_ROTATION ? logicalRect.x1 - x0 + 1 : logicalWidth();
+		const int capacity = kStagingBytes / static_cast<int>(sizeof(std::uint16_t)) / width;
+		const int maxRows = std::max(1, std::min(flushRows_, capacity));
+		for (int row = logicalRect.y0; row <= logicalRect.y1; row += maxRows) {
+			const int rows = std::min(maxRows, logicalRect.y1 - row + 1);
+			const auto *src = frameBuffer_ + row * logicalStride_ + x0;
+			submitBand(x0, row, x0 + width, row + rows, width * rows, [&](std::uint16_t *dst) {
+				if (width == logicalStride_) {
+					std::memcpy(dst, src, width * rows * sizeof(*dst));
+				} else {
+					for (int i = 0; i < rows; ++i)
+						std::memcpy(dst + i * width, src + i * logicalStride_, width * sizeof(*dst));
+				}
 			});
 		}
 		give();
@@ -1144,8 +1276,8 @@ private:
 		}
 
 		const bool primary = flushRotation_ == kFlushRotationLandscapePrimary;
-		const int panelH = kNativeHeight;  // 240 physical scan lines
-		const int panelW = kNativeWidth;   // 135 pixels per scan line
+		const int panelH = kNativeHeight;
+		const int panelW = kNativeWidth;
 		const int x0 = logicalRect.x0, x1 = logicalRect.x1;
 		const int y0 = logicalRect.y0, y1 = logicalRect.y1;
 
@@ -1160,27 +1292,68 @@ private:
 			int rows = maxRows;
 			if (row + rows > py1 + 1) rows = py1 - row + 1;
 			submitBand(px0, row, px1 + 1, row + rows, bandW * rows, [&](std::uint16_t *staging) {
+#if GEA_EMBEDDED_DISPLAY_ROTATE_LANDSCAPE
+				// Damage is logical, but Canvas already stores pixels in panel order.
+				const auto *src = frameBuffer_ + row * logicalStride_ + px0;
+				if (bandW == logicalStride_) {
+					std::memcpy(staging, src, rows * bandW * sizeof(*src));
+				} else {
+					for (int i = 0; i < rows; ++i)
+						std::memcpy(staging + i * bandW, src + i * logicalStride_, bandW * sizeof(*src));
+				}
+#else
 				// Panel-endian framebuffer: the rotate is a plain strided copy.
 				for (int ly = y0; ly <= y1; ++ly) {
 					const std::uint16_t *srcRow = frameBuffer_ + static_cast<std::size_t>(ly) * logicalStride_;
 					const int cx = primary ? ly - y0 : y1 - ly;  // column inside the staging band
 					std::uint16_t *dst = staging + cx;
-					for (int r = row; r < row + rows; ++r) {
-						const int lx = primary ? panelH - 1 - r : r;
-						dst[static_cast<std::size_t>(r - row) * bandW] = srcRow[lx];
+					// The panel scan direction is constant throughout the band.
+					// Keep the inner copy free of per-pixel orientation checks.
+					if (primary) {
+						const auto *src = srcRow + (panelH - 1 - row);
+						for (int i = 0; i < rows; ++i) dst[i * bandW] = src[-i];
+					} else {
+						const auto *src = srcRow + row;
+						for (int i = 0; i < rows; ++i) dst[i * bandW] = src[i];
 					}
 				}
+#endif
 			});
 		}
 		give();
 		return true;
 	}
 
+#if GEA_EMBEDDED_DISPLAY_ROTATE_LANDSCAPE
+	// Direct raster callbacks require contiguous logical rows. Keep this
+	// adapter off the ordinary Canvas and DMA paths.
+	template <typename Raster>
+	void rasterLogicalRows(int x0, int y0, int width, int y1, Raster raster)
+	{
+		std::uint16_t line[kMaxLogicalWidth];
+		for (int y = y0; y <= y1; ++y) {
+			for (int i = 0; i < width; ++i) line[i] = canvas_.rotGet(x0 + i, y);
+			raster(line, y);
+			for (int i = 0; i < width; ++i) canvas_.rotSet(x0 + i, y, line[i]);
+		}
+	}
+#endif
+
 	void rasterPresentRegion(const present::Frame &frame, const present::Rect &region)
 	{
 		if (!present::valid(region)) return;
 		const int width = region.x1 - region.x0 + 1;
 		const int height = logicalHeight();
+#if GEA_EMBEDDED_DISPLAY_ROTATE_LANDSCAPE
+		if (canvas_.isLandscapeRotated()) {
+			const auto start = esp_timer_get_time();
+			rasterLogicalRows(region.x0, region.y0, width, region.y1, [&](std::uint16_t *line, int y) {
+				present::rasterFrameRowsStrided(line, width, region.x0, width, y, 1, height, frame);
+			});
+			flushStats_.rasterUs += esp_timer_get_time() - start;
+			return;
+		}
+#endif
 		const int maxRows = std::max(1, kFlushRowsDefault);
 		for (int row = region.y0; row <= region.y1; row += maxRows) {
 			int rows = maxRows;
@@ -1393,9 +1566,22 @@ extern "C" int gea_current_render_core()
 	return static_cast<int>(xPortGetCoreID());
 }
 
+#if GEA_ST7789_DIRECT_BANDS
+extern "C" gea::framework::graphics::Canvas *gea_display_state_canvas()
+{
+	return gea::platform::esp32::st7789_spi_lcd::DisplayBackend::instance().stateCanvas();
+}
+extern "C" gea::framework::graphics::Canvas *gea_display_band_canvas() { return gea_display_state_canvas(); }
+#endif
+
 namespace gea::platform::display {
 
 namespace {
+
+gea::framework::graphics::Canvas *stateCanvas()
+{
+	return gea::platform::esp32::st7789_spi_lcd::DisplayBackend::instance().stateCanvas();
+}
 
 gea::framework::graphics::Canvas *drawingCanvas()
 {
@@ -1413,9 +1599,7 @@ void Display::clearNoFlush() { gea::platform::esp32::st7789_spi_lcd::DisplayBack
 void Display::print(const char *) {}
 void Display::flush() { gea::platform::esp32::st7789_spi_lcd::DisplayBackend::instance().flush(); }
 void Display::flushRects(const DisplayFlushRect *rects, int count, bool) { gea::platform::esp32::st7789_spi_lcd::DisplayBackend::instance().flushRects(rects, count); }
-// Fused rasterized flush is not implemented on this backend: raster into the
-// framebuffer region band-by-band, then push those bands (functionally
-// equivalent, keeps the framebuffer coherent).
+// streamRect fills DMA slots directly until a persistent canvas is requested.
 void Display::flushRectsRasterized(const DisplayFlushRect *rects, int count, DisplayStreamRasterFn raster, void *user, bool)
 {
 	if (!rects || count <= 0 || !raster) return;
@@ -1426,7 +1610,12 @@ void Display::flushRectsRasterized(const DisplayFlushRect *rects, int count, Dis
 	}
 }
 void Display::rebindCanvasToFramebuffer() { gea::platform::esp32::st7789_spi_lcd::DisplayBackend::instance().rebindCanvasToFramebuffer(); }
-bool Display::streamRect(int x, int y, int w, int h, DisplayStreamRasterFn raster, void *user) { return gea::platform::esp32::st7789_spi_lcd::DisplayBackend::instance().streamRect(x, y, w, h, raster, user); }
+bool Display::streamRect(int x, int y, int w, int h, DisplayStreamRasterFn raster, void *user)
+{
+	// A standalone patch has no retained scene to replay for a later readback.
+	if (!raster || w <= 0 || h <= 0 || !canvas()) return false;
+	return gea::platform::esp32::st7789_spi_lcd::DisplayBackend::instance().streamRect(x, y, w, h, raster, user);
+}
 bool Display::present(const DisplayPresentCommand *commands, int command_count) { return gea::platform::esp32::st7789_spi_lcd::DisplayBackend::instance().presentCommands(commands, command_count); }
 void Display::setFlushConfig(int chunk_rows, int queue_depth) { gea::platform::esp32::st7789_spi_lcd::DisplayBackend::instance().setFlushConfig(chunk_rows, queue_depth); }
 void Display::reserveInternal(std::size_t bytes) { gea::platform::esp32::st7789_spi_lcd::DisplayBackend::instance().reserveInternal(bytes); }
@@ -1436,11 +1625,11 @@ void Display::applyPendingInternalReserve() { gea::platform::esp32::st7789_spi_l
 int Display::flushChunkRows() { return gea::platform::esp32::st7789_spi_lcd::DisplayBackend::instance().flushChunkRows(); }
 int Display::flushQueueDepth() { return gea::platform::esp32::st7789_spi_lcd::DisplayBackend::instance().flushQueueDepth(); }
 int Display::flushBufferBytes() { return gea::platform::esp32::st7789_spi_lcd::DisplayBackend::instance().flushBufferBytes(); }
-void Display::pushClip(int x, int y, int w, int h) { if (auto *c = drawingCanvas()) c->pushClip(x, y, w, h); }
-void Display::popClip() { if (auto *c = drawingCanvas()) c->popClip(); }
-void Display::resetClip() { if (auto *c = drawingCanvas()) c->resetClip(); }
-void Display::setAlpha(std::uint8_t alpha) { if (auto *c = drawingCanvas()) c->setGlobalAlpha(alpha); }
-std::uint8_t Display::alpha() { return drawingCanvas() ? drawingCanvas()->globalAlpha() : 255; }
+void Display::pushClip(int x, int y, int w, int h) { if (auto *c = stateCanvas()) c->pushClip(x, y, w, h); }
+void Display::popClip() { if (auto *c = stateCanvas()) c->popClip(); }
+void Display::resetClip() { if (auto *c = stateCanvas()) c->resetClip(); }
+void Display::setAlpha(std::uint8_t alpha) { if (auto *c = stateCanvas()) c->setGlobalAlpha(alpha); }
+std::uint8_t Display::alpha() { return stateCanvas() ? stateCanvas()->globalAlpha() : 255; }
 int Display::brightness() { return gea::platform::esp32::st7789_spi_lcd::DisplayBackend::instance().brightness(); }
 void Display::setBrightness(int brightness_percent) { gea::platform::esp32::st7789_spi_lcd::DisplayBackend::instance().setBrightness(brightness_percent); }
 // Tearing sync (TE/VBlank): not implemented on this target.
@@ -1450,7 +1639,7 @@ bool Display::vsyncEnabled() { return false; }
 void Display::vsyncWaitForFrame() {}
 void Display::clip(int *x0, int *y0, int *x1, int *y1)
 {
-	if (auto *c = drawingCanvas()) c->currentClip(x0, y0, x1, y1);
+	if (auto *c = stateCanvas()) c->currentClip(x0, y0, x1, y1);
 }
 void Display::fillRect(int x, int y, int w, int h, std::uint16_t color) { if (auto *c = drawingCanvas()) c->fillRect(x, y, w, h, color); }
 void Display::scrollRect(int x, int y, int w, int h, int dx, int dy) { if (auto *c = drawingCanvas()) c->scrollRect(x, y, w, h, dx, dy); }

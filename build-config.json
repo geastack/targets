@@ -577,6 +577,7 @@
       "supported": []
     },
     "esp32-s3-heltec-vision-master-t190": {
+      "defaults": { "renderer": { "bandedUi": true } },
       "cssDevicePixelRatio": 1,
       "supported": []
     },
