@@ -1,5 +1,7 @@
 #include "host/device_io.h"
 #include "i2c.h"
+#include "i2c_transaction.h"
+#include "esp_timer.h"
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
 #include "esp_sleep.h"
@@ -25,11 +27,58 @@ struct Device {
 	i2c_master_bus_handle_t bus{};
 	int data{}, clock{}, address{};
 	bool owned{};
+	int64_t until{};
+	bool expired{}, closing{};
 };
 Device devices[32];
 std::mutex busLock;
 Device *lookup(int id) {
 	return id > 0 && id <= 32 && devices[id-1].dev ? &devices[id-1] : nullptr;
+}
+
+Device *owner(i2c_master_bus_handle_t bus) {
+	for (auto &d : devices) if (d.until && d.bus == bus) return &d;
+	return nullptr;
+}
+
+void removeDevice(Device &slot) {
+	if (i2c_master_bus_rm_device(slot.dev) != ESP_OK) return;
+	const auto old = slot;
+	slot = {};
+	if (!old.owned) return;
+	for (const auto &d : devices) if (d.bus == old.bus) return;
+	i2c_del_master_bus(old.bus);
+}
+
+esp_timer_handle_t watchdog{};
+void releaseBus(Device &slot, bool aborting) {
+	gea_i2c_release(slot.dev, aborting);
+	slot.until = 0;
+	for (auto &d : devices) if (d.closing && d.bus == slot.bus) removeDevice(d);
+	for (auto &d : devices) if (d.until) return;
+	esp_timer_stop(watchdog);
+}
+
+void expireTransactions(void *) {
+	std::unique_lock lock(busLock, std::try_to_lock);
+	if (!lock) return;
+	const auto now = esp_timer_get_time();
+	for (auto &d : devices) {
+		if (!d.until || d.until > now) continue;
+		releaseBus(d, true);
+		// The next call must not silently become an unrelated START.
+		d.expired = true;
+	}
+}
+
+bool armWatchdog() {
+	if (!watchdog) {
+		esp_timer_create_args_t args{};
+		args.callback = expireTransactions;
+		args.name = "i2c_hold";
+		if (esp_timer_create(&args, &watchdog) != ESP_OK) return false;
+	}
+	return esp_timer_is_active(watchdog) || esp_timer_start_periodic(watchdog, 10000) == ESP_OK;
 }
 }
 
@@ -52,7 +101,7 @@ int open(int address, int data, int clock, int hz) {
 		}
 		if (bus == d.bus && address == d.address) return 0;
 	}
-	if (!slot) return 0;
+	if (!slot || owner(bus)) return 0;
 	const bool fresh = !bus;
 	if (fresh) {
 		i2c_master_bus_config_t cfg{};
@@ -79,18 +128,34 @@ int open(int address, int data, int clock, int hz) {
 void close(int handle) {
 	std::lock_guard guard(busLock);
 	auto *slot = lookup(handle);
-	if (!slot || i2c_master_bus_rm_device(slot->dev) != ESP_OK) return;
-	const auto old = *slot;
-	*slot = {};
-	if (!old.owned) return;
-	for (const auto &d : devices) if (d.bus == old.bus) return;
-	i2c_del_master_bus(old.bus);
+	if (!slot) return;
+	if (slot->until) releaseBus(*slot, true);
+	if (owner(slot->bus)) slot->closing = true;
+	else removeDevice(*slot);
 }
 
-bool transfer(int handle, const uint8_t *tx, size_t n, uint8_t *rx, size_t m) {
+bool transfer(int handle, const uint8_t *tx, size_t n, uint8_t *rx, size_t m, bool stop) {
 	std::lock_guard guard(busLock);
 	auto *d = lookup(handle);
-	if (!d) return false;
+	if (!d || d->closing || std::exchange(d->expired, false)) return false;
+	auto *held = owner(d->bus);
+	if (held && held != d) return false;
+	if (held || !stop) {
+		if (!held) {
+			if (!gea_i2c_acquire(d->dev)) return false;
+			if (!armWatchdog()) {
+				gea_i2c_release(d->dev, true);
+				return false;
+			}
+		} else if (esp_timer_get_time() >= d->until) {
+			releaseBus(*d, true);
+			return false;
+		}
+		const bool ok = gea_i2c_segment(d->dev, tx, n, rx, m, stop);
+		if (!ok || stop) releaseBus(*d, !ok);
+		else d->until = esp_timer_get_time() + 250000;
+		return ok;
+	}
 	constexpr int timeout = 250;
 	if (n && m) return i2c_master_transmit_receive(d->dev, tx, n, rx, m, timeout) == ESP_OK;
 	if (n) return i2c_master_transmit(d->dev, tx, n, timeout) == ESP_OK;
@@ -106,6 +171,7 @@ struct Request {
     int handle;
     size_t n, m;
     unsigned slot, generation;
+    bool stop;
     std::unique_ptr<uint8_t[]> bytes;
 };
 QueueHandle_t requests{};
@@ -119,7 +185,7 @@ void runTransfers(void *) {
         xQueueReceive(requests, &raw, portMAX_DELAY);
         std::shared_ptr<Request> job(raw);
         auto *bytes = job->bytes.get();
-        const bool ok = transfer(job->handle, bytes, job->n, bytes + job->n, job->m);
+        const bool ok = transfer(job->handle, bytes, job->n, bytes + job->n, job->m, job->stop);
         auto main = workers::Context::main();
         // Preserve FIFO under event-loop backpressure. Posting wakes the
         // main task even if no animation frame is due.
@@ -132,7 +198,7 @@ void runTransfers(void *) {
 }
 }
 
-bool submit(int handle, const uint8_t *tx, size_t n, size_t m, Completion done) {
+bool submit(int handle, const uint8_t *tx, size_t n, size_t m, bool stop, Completion done) {
     if (workers::Context::isWorkerCurrent() || !done) return false;
     unsigned slot = 0;
     while (slot < depth && callbacks[slot]) ++slot;
@@ -154,7 +220,7 @@ bool submit(int handle, const uint8_t *tx, size_t n, size_t m, Completion done) 
         });
         registered = true;
     }
-    std::unique_ptr<Request> job(new (std::nothrow) Request{handle, n, m, slot, epoch, {}});
+    std::unique_ptr<Request> job(new (std::nothrow) Request{handle, n, m, slot, epoch, stop, {}});
     if (!job || n > SIZE_MAX - m) return false;
     job->bytes.reset(new (std::nothrow) uint8_t[n + m]);
     if (!job->bytes) return false;

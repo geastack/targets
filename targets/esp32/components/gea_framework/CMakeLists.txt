@@ -44,6 +44,8 @@ idf_component_register(
     SRCS
         ${GEA_FW_CXX_SOURCES}
         ${GEA_FW_C_SOURCES}
+        "../../i2c_transaction.c"
+    PRIV_REQUIRES esp_pm esp_ringbuf
     INCLUDE_DIRS
         ${GEA_FW_INCLUDE_DIRS}
     LDFRAGMENTS
@@ -73,6 +75,10 @@ idf_component_register(
         # every board target having to know about them.
         ${GEA_EMBEDDED_APP_COMPONENT_REQUIRES}
 )
+
+# Only the held-transaction adapter needs the IDF bus semaphore and HAL.
+idf_component_get_property(i2c_driver_dir esp_driver_i2c COMPONENT_DIR)
+set_source_files_properties("../../i2c_transaction.c" PROPERTIES INCLUDE_DIRECTORIES "${i2c_driver_dir}")
 
 # gpio.cpp has no caller inside the framework or `main` — only the app's own
 # geatsc archive, which the linker reaches after every ESP-IDF component
