@@ -20,7 +20,10 @@ namespace gea::targets::esp32::ble {
 // channel when it closes, and a dropped link's when it disconnects (it may
 // have bonded, or subscribed, after that), so no stored subscription outlives
 // the open() it was made under. At boot it deletes them all: the app that
-// made them is unknown.
+// made them is unknown. When a deletion fails, a subscription NimBLE restores
+// to the channel is refused (untrusted) until a cleanup succeeds; then the
+// links it was refused to are dropped, since NimBLE still holds their CCCD
+// and would store it again if they bonded.
 template <int N>
 class PeripheralChannelLinks {
 public:
@@ -32,22 +35,33 @@ public:
 		clear(subscribers_);
 		clear(peers_);
 		clear(drop_);
+		clear(refused_);
 	}
 
 	enum class Subscription {
 		Ignored,   // an unsubscribe, or a link already leaving
 		Recorded,  // a subscriber of the open channel
 		Drop,      // made while closed: drop the link
+		Refused,   // restored from a store whose cleanup failed
 	};
 
-	// A central (un)subscribed to the notify characteristic.
-	Subscription subscribe(uint16_t conn, bool on, bool open)
+	// A central (un)subscribed to the notify characteristic. Untrusted: NimBLE
+	// restored it from a stored subscription that a failed cleanup may have
+	// left from an earlier app. It is not recorded, and the link is not
+	// dropped yet: it would reconnect and be restored again. It is dropped
+	// once a cleanup succeeds (dropRefused()).
+	Subscription subscribe(uint16_t conn, bool on, bool open, bool trusted = true)
 	{
 		if (!on) {
 			remove(subscribers_, conn);
+			remove(refused_, conn);  // its CCCD is clear now
 			return Subscription::Ignored;
 		}
 		if (dropping(conn)) return Subscription::Ignored;
+		if (!trusted) {
+			add(refused_, conn);
+			return Subscription::Refused;
+		}
 		if (!open) {
 			add(drop_, conn);
 			return Subscription::Drop;
@@ -89,6 +103,20 @@ public:
 		return any;
 	}
 
+	// A cleanup succeeded: drop the links whose restored subscriptions were
+	// refused. Returns whether there are any.
+	bool dropRefused()
+	{
+		bool any = false;
+		for (uint16_t &conn : refused_) {
+			if (conn == kNone) continue;
+			add(drop_, conn);
+			conn = kNone;
+			any = true;
+		}
+		return any;
+	}
+
 	// A link went away. Returns whether it was being dropped (its stored
 	// subscription is to go).
 	bool forget(uint16_t conn)
@@ -97,6 +125,7 @@ public:
 		remove(subscribers_, conn);
 		remove(peers_, conn);
 		remove(drop_, conn);
+		remove(refused_, conn);
 		return wasDropping;
 	}
 
@@ -160,6 +189,8 @@ private:
 	// it closes.
 	uint16_t peers_[N];
 	uint16_t drop_[N];
+	// Links whose restored subscription was refused: dropped after a cleanup.
+	uint16_t refused_[N];
 };
 
 }  // namespace gea::targets::esp32::ble
