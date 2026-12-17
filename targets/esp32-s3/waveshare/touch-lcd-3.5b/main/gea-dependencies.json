@@ -7,14 +7,6 @@
       "version": "^1.4"
     }
   },
-  "espressif/esp_peer": {
-    "when": [
-      "network"
-    ],
-    "dependency": {
-      "version": "^1.4"
-    }
-  },
   "espressif/esp-sr": {
     "when": [
       "aec"

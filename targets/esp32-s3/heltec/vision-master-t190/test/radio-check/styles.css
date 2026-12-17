@@ -1,0 +1,3 @@
+.screen { width: 100%; height: 100%; display: flex; flex-direction: column; padding: 10px 16px; background: #171717; color: #fafafa; font-size: 17px; }
+.title { color: #fbbf24; font-weight: 700; margin-bottom: 5px; }
+.keys { color: #a3e635; }

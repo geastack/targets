@@ -135,8 +135,14 @@ void runtimeTask(void *)
 // into the heap. Weak: canvas-only builds emit no registration.
 void gea_plugin_cpp_register_prelude() __attribute__((weak));
 
+#ifdef GEA_BOARD_EARLY_INIT
+extern void GEA_BOARD_EARLY_INIT();
+#endif
 extern "C" void app_main(void)
 {
+#ifdef GEA_BOARD_EARLY_INIT
+	GEA_BOARD_EARLY_INIT();
+#endif
 	if (gea_plugin_cpp_register_prelude) gea_plugin_cpp_register_prelude();
 	// A static-archive trap: a TU whose only effect is a static initializer is
 	// dropped by the linker unless something references it. Three different

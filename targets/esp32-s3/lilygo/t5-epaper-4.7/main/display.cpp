@@ -285,8 +285,11 @@ public:
 				break;
 			case T::DrawImageScaled:
 				canvas_.setGlobalAlpha(c.drawImageScaled.alpha);
+				canvas_.setImageTint(c.drawImageScaled.tintColor, c.drawImageScaled.tint);
 				canvas_.drawImage(c.drawImageScaled.pixels, c.drawImageScaled.alphaPixels, c.drawImageScaled.srcWidth, c.drawImageScaled.srcHeight,
-				                  c.drawImageScaled.x, c.drawImageScaled.y, c.drawImageScaled.w, c.drawImageScaled.h);
+				                  c.drawImageScaled.x, c.drawImageScaled.y, c.drawImageScaled.w, c.drawImageScaled.h,
+				                  c.drawImageScaled.pixelDouble, c.drawImageScaled.bilinearBlocks);
+				canvas_.setImageTint(0, 0);
 				break;
 			case T::DrawImageRotated90CW:
 				canvas_.setGlobalAlpha(c.drawImageRotated90CW.alpha);

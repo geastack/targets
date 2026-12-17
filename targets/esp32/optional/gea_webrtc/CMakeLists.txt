@@ -1,0 +1,1 @@
+idf_component_register(REQUIRES gea_vpx gea_vp8_peer esp_libsrtp)

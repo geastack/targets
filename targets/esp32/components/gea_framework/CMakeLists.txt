@@ -13,27 +13,12 @@ include("${GEA_EMBEDDED_ROOT}/targets/esp32/gea_framework.cmake")
 # `idf.py` build leaves it unset and keeps the components, since the board is
 # then the only thing that knows what the app needs.
 set(GEA_EMBEDDED_FRAMEWORK_NETWORK_REQUIRES app_update esp_http_server esp-tls)
-set(GEA_EMBEDDED_FRAMEWORK_RTC_REQUIRES gea_vpx gea_vp8_peer esp_libsrtp)
 if(DEFINED GEA_EMBEDDED_CAPABILITY_NETWORK
         AND "${GEA_EMBEDDED_CAPABILITY_NETWORK}" STREQUAL "0")
     set(GEA_EMBEDDED_FRAMEWORK_NETWORK_REQUIRES "")
 elseif(DEFINED CACHE{GEA_EMBEDDED_CAPABILITY_NETWORK}
         AND "$CACHE{GEA_EMBEDDED_CAPABILITY_NETWORK}" STREQUAL "0")
     set(GEA_EMBEDDED_FRAMEWORK_NETWORK_REQUIRES "")
-endif()
-
-# HTTP/Wi-Fi alone does not require a WebRTC transport or its codecs. The gea
-# CLI passes whether the app constructs an RTCPeerConnection; a direct
-# `idf.py` build, which has no analysis, keeps RTC.
-set(_GEA_FRAMEWORK_RTC_ENABLED 1)
-if(DEFINED GEA_EMBEDDED_CAPABILITY_RTC
-        AND NOT "${GEA_EMBEDDED_CAPABILITY_RTC}" STREQUAL "")
-    set(_GEA_FRAMEWORK_RTC_ENABLED "${GEA_EMBEDDED_CAPABILITY_RTC}")
-elseif(DEFINED CACHE{GEA_EMBEDDED_CAPABILITY_RTC})
-    set(_GEA_FRAMEWORK_RTC_ENABLED "$CACHE{GEA_EMBEDDED_CAPABILITY_RTC}")
-endif()
-if(NOT GEA_EMBEDDED_FRAMEWORK_NETWORK_REQUIRES OR NOT _GEA_FRAMEWORK_RTC_ENABLED)
-    set(GEA_EMBEDDED_FRAMEWORK_RTC_REQUIRES "")
 endif()
 
 # The .geapp loader syncs the caches over the program images it writes.
@@ -59,6 +44,8 @@ idf_component_register(
     SRCS
         ${GEA_FW_CXX_SOURCES}
         ${GEA_FW_C_SOURCES}
+        "../../i2c_transaction.c"
+    PRIV_REQUIRES esp_pm esp_ringbuf
     INCLUDE_DIRS
         ${GEA_FW_INCLUDE_DIRS}
     LDFRAGMENTS
@@ -80,6 +67,7 @@ idf_component_register(
         esp_driver_gpio
         esp_driver_rmt
         esp_driver_uart
+        esp_driver_i2c esp_hw_support
         ${GEA_EMBEDDED_FRAMEWORK_2D_REQUIRES}
         # gea.targets.esp32.componentRequires: the components an app's own native
         # sources need headers or PUBLIC definitions from. REQUIRES is transitive,
@@ -87,6 +75,17 @@ idf_component_register(
         # every board target having to know about them.
         ${GEA_EMBEDDED_APP_COMPONENT_REQUIRES}
 )
+
+# Only the held-transaction adapter needs the IDF bus semaphore and HAL.
+idf_component_get_property(i2c_driver_dir esp_driver_i2c COMPONENT_DIR)
+if(CMAKE_HOST_WIN32)
+    # Ninja writes a source's INCLUDE_DIRECTORIES with backslashes into GCC's
+    # response file, which reads them as escapes. Pass a forward-slash flag.
+    file(TO_CMAKE_PATH "${i2c_driver_dir}" i2c_driver_dir)
+    set_source_files_properties("../../i2c_transaction.c" PROPERTIES COMPILE_OPTIONS "-I${i2c_driver_dir}")
+else()
+    set_source_files_properties("../../i2c_transaction.c" PROPERTIES INCLUDE_DIRECTORIES "${i2c_driver_dir}")
+endif()
 
 # gpio.cpp has no caller inside the framework or `main` — only the app's own
 # geatsc archive, which the linker reaches after every ESP-IDF component

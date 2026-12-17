@@ -18,7 +18,7 @@
         "renderer.recordInlinePositions",
         "diagnostics.performanceCounters",
         "diagnostics.frameTiming",
-        "renderer.bandedUi"
+        "renderer.framebuffer"
       ],
       "defaults": {
         "ui": {
@@ -34,7 +34,7 @@
           "allowAny": false
         },
         "renderer": {
-          "bandedUi": false
+          "framebuffer": "auto"
         }
       }
     },
@@ -50,7 +50,7 @@
         "compiler.heapMiB",
         "compiler.moduleGraph",
         "compiler.allowAny",
-        "renderer.bandedUi"
+        "renderer.framebuffer"
       ],
       "defaults": {
         "ui": {
@@ -66,7 +66,7 @@
           "allowAny": false
         },
         "renderer": {
-          "bandedUi": false
+          "framebuffer": "auto"
         }
       }
     },
@@ -569,6 +569,14 @@
       "supported": []
     },
     "esp32-s3-m5stack-papers3": {
+      "cssDevicePixelRatio": 1,
+      "supported": []
+    },
+    "esp32-s3-heltec-vision-master-e290": {
+      "cssDevicePixelRatio": 1,
+      "supported": []
+    },
+    "esp32-s3-heltec-vision-master-t190": {
       "cssDevicePixelRatio": 1,
       "supported": []
     },

@@ -486,6 +486,8 @@ if(GEA_APP_CANVAS_ONLY)
     set(GEA_FW_C_SOURCES_FOR_APP "")
 endif()
 
+# The BOOT button reports to a system shell when one is installed (host/system.h).
+set(GEA_BOARD_LAUNCHER_BUTTON_SOURCES "launcher_button.cpp")
 if(NOT GEA_APP_CANVAS_ONLY)
     # i2c.cpp, launcher_button.cpp and sdcard_mount.cpp are already NC-tolerant:
     # each checks GPIO_NUM_NC and declines to bring its peripheral up, so a board
@@ -555,14 +557,6 @@ if(NOT GEA_APP_CANVAS_ONLY)
         # already requires. Writing an image needs it whatever carried the bytes.
         list(APPEND GEA_EMBEDDED_TARGET_REQUIRES app_update)
     endif()
-    if(GEA_EMBEDDED_CAPABILITY_NETWORK)
-        # host/rtc_esp.cpp is the WebRTC peer -- it includes esp_peer.h and drags
-        # the whole libpeer/libsrtp stack in with it. Only an app that reaches a
-        # network at all can have a peer to talk to.
-        list(APPEND GEA_EMBEDDED_TARGET_HOST_SOURCES
-            "${GEA_HOST}/host/rtc_esp.cpp"
-        )
-    endif()
     # The board's speaker path -- the ES8311 codec binding, the audio runtime,
     # and the I2S/codec components they need -- costs an app that never asks for
     # sound nothing at all. Framework surfaces (HTMLAudioElement, the sound
@@ -591,7 +585,7 @@ if(NOT GEA_APP_CANVAS_ONLY)
         list(APPEND GEA_EMBEDDED_CAPABILITY_COMPILE_DEFINITIONS GEA_EMBEDDED_APP_USES_AUDIO=1 GEA_BOARD_HAS_SPEAKER=1)
     else()
         list(APPEND GEA_EMBEDDED_TARGET_HOST_SOURCES
-            "${GEA_EMBEDDED_ROOT}/targets/esp32/services/audio_runtime_stub.cpp"
+            ${GEA_FW_AUDIO_STUB_SOURCES}
         )
         if(GEA_CUSTOM_TARGET_AUDIO_DRIVER)
             # A composed board with an audio chip names its I2S port in board.h
@@ -654,8 +648,6 @@ if(NOT GEA_CUSTOM_QSPI_PCLK_HZ)
     set(GEA_CUSTOM_QSPI_PCLK_HZ 80000000)
 endif()
 
-# The BOOT button reports to a system shell when one is installed (host/system.h).
-set(GEA_BOARD_LAUNCHER_BUTTON_SOURCES "launcher_button.cpp")
 idf_component_register(
     SRCS
         ${GEA_EMBEDDED_BOARD_SOURCES}

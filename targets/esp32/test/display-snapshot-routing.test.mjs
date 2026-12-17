@@ -31,6 +31,8 @@ function method(signature) {
 // No ESP-IDF task scheduler is needed: changing currentCore between calls
 // deterministically exercises the unpinned control task's CPU migration.
 const program = `
+#include <algorithm>
+#include <cstring>
 #include <cassert>
 #include <cstdint>
 namespace gea::embedded::ui { bool gSnapshotRasterActive = false; }
@@ -47,7 +49,17 @@ struct Canvas {
   std::uint8_t globalAlpha() const { return alpha; }
 };
 }
+void xSemaphoreGive(int *counter) { ++*counter; }
 struct DisplayBackend {
+  static constexpr int layerW = 10, layerH = 17, layerSize = layerW * layerH;
+  std::uint16_t *layerPixels_ = nullptr, *cleanSuffix_ = nullptr;
+  bool singlePlane_ = false;
+  int cleanTop_ = 12;
+  ${method('void copySuffix(')}
+  bool assisting_ = false;
+  int *blendRequest_ = nullptr;
+  ${method('void finishAssist()')}
+  ${method('static int previousBandStart(')}
   gea::framework::graphics::Canvas canvas_, workerCanvas_;
   std::uint16_t *frameBuffer_ = nullptr;
   int renderCoreId_ = -1;
@@ -59,6 +71,49 @@ struct DisplayBackend {
   ${method('void rebindCanvasToFramebuffer()')}
 };
 int main() {
+  // The presenter must wake a waiting producer exactly once, including
+  // when the error cleanup runs after the normal handoff.
+  DisplayBackend presenter;
+  int wakes = 0;
+  presenter.blendRequest_ = &wakes;
+  presenter.finishAssist();
+  assert(wakes == 0);
+  presenter.assisting_ = true;
+  presenter.finishAssist();
+  presenter.finishAssist();
+  assert(!presenter.assisting_ && wakes == 1);
+  // Save two partial bands, overwrite the source, then restore only
+  // the lower band as on a drag interrupting an idle overlay rebuild.
+  for (int planes : {1, 3}) {
+    std::uint16_t pixels[3*170], saved[3*50];
+    presenter.layerPixels_ = pixels;
+    presenter.cleanSuffix_ = saved;
+    presenter.singlePlane_ = planes == 1;
+    for (int i = 0; i < 510; ++i) pixels[i] = i+1;
+    presenter.copySuffix(15,17,false);
+    presenter.copySuffix(12,15,false);
+    std::memset(pixels,0,sizeof(pixels));
+    presenter.copySuffix(15,17,true);
+    for (int i = 0; i < 510; ++i)
+      assert(pixels[i] == ((i/170 < planes && i%170 >= 150) ? i+1 : 0));
+    presenter.copySuffix(12,17,true);
+    for (int i = 0; i < 510; ++i)
+      assert(pixels[i] == ((i/170 < planes && i%170 >= 120) ? i+1 : 0));
+  }
+  // Every row of a live suffix is rebuilt once, even with a short last
+  // transfer and an overlay starting inside a DMA strip.
+  for (int height : {7, 240, 466, 502})
+    for (int step : {2, 8, 16, 24, 32, 48})
+      for (int first : {std::min(step,16), step})
+        for (int lower = 0; lower < height; ++lower) {
+          int end = height;
+          while (end > lower) {
+            int start = DisplayBackend::previousBandStart(end, first, step, lower);
+            assert(start >= lower && start < end && end - start <= step);
+            assert(start == lower || (start >= first && (start-first)%step == 0));
+            end = start;
+          }
+        }
   for (int renderCore : {0, 1}) {
     std::uint16_t framebuffer[8]{}, snapshot[8]{};
     DisplayBackend backend;

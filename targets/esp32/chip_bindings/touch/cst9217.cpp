@@ -1,4 +1,5 @@
 #include "cst9217_controller.h"
+#include "cst92xx_slots.h"
 
 #include "board.h"
 #include "display.h"
@@ -264,6 +265,9 @@ TouchController::MultiSample TouchController::readMulti()
 
 	sample.count = std::min(static_cast<int>(count), kMaxFingers);
 	for (int i = 0; i < sample.count; i++) {
+#if GEA_BOARD_TOUCH_CST9220
+		sample.track[i] = points[i].track_id;
+#endif
 		sample.x[i] = std::clamp(static_cast<int>(points[i].x), 0, gea::platform::display::kWidth - 1);
 		sample.y[i] = std::clamp(static_cast<int>(points[i].y), 0, gea::platform::display::kHeight - 1);
 	}
@@ -275,6 +279,7 @@ void TouchController::pollLoop()
 	bool slotActive[kMaxFingers] = {false, false};
 	int slotX[kMaxFingers] = {0, 0};
 	int slotY[kMaxFingers] = {0, 0};
+	ContactSlots contacts;
 
 	while (true) {
 		if constexpr (kInterruptDriven) {
@@ -292,10 +297,17 @@ void TouchController::pollLoop()
 			current_.touching = false;
 		}
 
+		const auto previous = contacts;
+		contacts.update(multi.track, multi.count);
 		for (int slot = 0; slot < kMaxFingers; slot++) {
-			const bool nowActive = slot < multi.count;
-			const int x = nowActive ? multi.x[slot] : slotX[slot];
-			const int y = nowActive ? multi.y[slot] : slotY[slot];
+			const int index = contacts.point[slot];
+			const bool nowActive = index >= 0;
+			const int x = nowActive ? multi.x[index] : slotX[slot];
+			const int y = nowActive ? multi.y[index] : slotY[slot];
+			if (slotActive[slot] && nowActive && previous.id[slot] != contacts.id[slot]) {
+				notifyPointer(Phase::Up, false, slotX[slot], slotY[slot], slot);
+				slotActive[slot] = false;
+			}
 
 			if (nowActive && !slotActive[slot]) {
 				if (slot == 0) latestMove_ = TouchSample{true, x, y};

@@ -147,6 +147,12 @@ if(GEA_EMBEDDED_APP)
     endif()
 
     set(GEA_APP_BUILD_DIR "${CMAKE_BINARY_DIR}/apps/${GEA_EMBEDDED_APP}")
+    set_property(SOURCE "${GEA_RP2350_LAYER}/app.cpp" APPEND PROPERTY
+        COMPILE_DEFINITIONS "GEA_RP2350_APP_ID=\"${GEA_EMBEDDED_APP}\"")
+    set(GEA_APP_PLUGIN_ARGS "")
+    foreach(plugin IN LISTS GEA_EMBEDDED_APP_GEATSC_PLUGINS)
+        list(APPEND GEA_APP_PLUGIN_ARGS --extra-geatsc-plugin "${plugin}")
+    endforeach()
     set(GEA_APP_STAMP "${GEA_APP_BUILD_DIR}/.geatsc.stamp")
     set(GEA_APP_SOURCE_LIST "${GEA_APP_BUILD_DIR}/geatsc-sources.txt")
     set(GEA_APP_GEATSC_ARCHIVE "${GEA_APP_BUILD_DIR}/libgea_app_geatsc.a")
@@ -187,12 +193,15 @@ if(GEA_EMBEDDED_APP)
             --font-viewport-height ${GEA_RP2350_TUFTY_DISPLAY_HEIGHT}
             --font-device-pixel-ratio ${GEA_RP2350_TUFTY_CSS_DEVICE_PIXEL_RATIO}
             --allow-any
+            ${GEA_APP_PLUGIN_ARGS}
         COMMAND "${CMAKE_COMMAND}" -E touch "${GEA_APP_STAMP}"
         DEPENDS
             "${GEA_BUILD_CONFIG_JSON}"
             "${GEA_CORE}/scripts/gea-worker-modules.mjs"
             "${GEA_CORE}/scripts/build-gea-vite-geatsc.mjs"
             ${GEA_APP_INPUTS}
+            ${GEA_EMBEDDED_APP_GEATSC_PLUGINS}
+            "${CMAKE_CURRENT_LIST_FILE}"
             "${GEA_GEATSC_BIN}"
             ${GEA_GEATSC_DEPS}
         VERBATIM
