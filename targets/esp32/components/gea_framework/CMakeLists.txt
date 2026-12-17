@@ -78,7 +78,14 @@ idf_component_register(
 
 # Only the held-transaction adapter needs the IDF bus semaphore and HAL.
 idf_component_get_property(i2c_driver_dir esp_driver_i2c COMPONENT_DIR)
-set_source_files_properties("../../i2c_transaction.c" PROPERTIES INCLUDE_DIRECTORIES "${i2c_driver_dir}")
+if(CMAKE_HOST_WIN32)
+    # Ninja writes a source's INCLUDE_DIRECTORIES with backslashes into GCC's
+    # response file, which reads them as escapes. Pass a forward-slash flag.
+    file(TO_CMAKE_PATH "${i2c_driver_dir}" i2c_driver_dir)
+    set_source_files_properties("../../i2c_transaction.c" PROPERTIES COMPILE_OPTIONS "-I${i2c_driver_dir}")
+else()
+    set_source_files_properties("../../i2c_transaction.c" PROPERTIES INCLUDE_DIRECTORIES "${i2c_driver_dir}")
+endif()
 
 # gpio.cpp has no caller inside the framework or `main` — only the app's own
 # geatsc archive, which the linker reaches after every ESP-IDF component
