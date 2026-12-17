@@ -47,8 +47,15 @@ get_filename_component(GEA_ELEMENTS "$ENV{GEA_ELEMENTS_DIR}" REALPATH)
 include("${GEA_TARGETS_ROOT}/targets/cmake/geatsc_generated_archive.cmake")
 set(GEA_RP2350_LAYER "${GEA_TARGETS_ROOT}/targets/rp2350/shared")
 set(GEA_EMBEDDED_CSS_DEVICE_PIXEL_RATIO "1.5" CACHE STRING "Logical CSS px to physical pixel scale for this board")
-set(GEA_EMBEDDED_DISPLAY_WIDTH 450)
-set(GEA_EMBEDDED_DISPLAY_HEIGHT 600)
+# RM690B0 hardware scan direction. Fonts, layout, scanout and the touch
+# transform must agree on the viewport from the first frame.
+if("GEA_RP2350_RM690B0_LANDSCAPE=1" IN_LIST GEA_EMBEDDED_APP_DEFINES)
+    set(GEA_EMBEDDED_DISPLAY_WIDTH 600)
+    set(GEA_EMBEDDED_DISPLAY_HEIGHT 450)
+else()
+    set(GEA_EMBEDDED_DISPLAY_WIDTH 450)
+    set(GEA_EMBEDDED_DISPLAY_HEIGHT 600)
+endif()
 set(GEA_EMBEDDED_CPP_BOARD "waveshare-rp2350-amoled-2.41" CACHE STRING "Board profile passed to geatsc for C++ target selection")
 set(GEA_EMBEDDED_TTF_RUNTIME_FONTS OFF CACHE BOOL "Use runtime TTF rasterization instead of baked embedded font atlases")
 set(GEA_RP2350_STARTUP_TRACE OFF CACHE BOOL "Log app startup milestones over USB stdio")
@@ -133,12 +140,20 @@ if(GEA_EMBEDDED_APP)
     set(GEA_APP_FONT_CPP "${GEA_APP_BUILD_DIR}/gea_embedded_font_generated.cpp")
     set(GEA_APP_ASSET_CPP "${GEA_APP_BUILD_DIR}/gea_embedded_assets_generated.cpp")
     set(GEA_APP_NATIVE_SOURCES "")
+    set(GEA_APP_PIO_SOURCES "")
     set(GEA_APP_NATIVE_INCLUDE_DIRS "")
     set(GEA_APP_NATIVE_HEADER_INCLUDES "")
     foreach(GEA_APP_NATIVE_SOURCE_REL IN LISTS GEA_APP_NATIVE_SOURCE_RELS)
         set(GEA_APP_NATIVE_SOURCE "${GEA_APP_DIR}/${GEA_APP_NATIVE_SOURCE_REL}")
         if(NOT EXISTS "${GEA_APP_NATIVE_SOURCE}")
             message(FATAL_ERROR "App native source not found: ${GEA_APP_NATIVE_SOURCE}")
+        endif()
+        if(GEA_APP_NATIVE_SOURCE MATCHES "[.]pio$")
+            list(APPEND GEA_APP_PIO_SOURCES "${GEA_APP_NATIVE_SOURCE}")
+            continue()
+        endif()
+        if(GEA_APP_NATIVE_SOURCE MATCHES "[.]ram[.]cpp$")
+            set_source_files_properties("${GEA_APP_NATIVE_SOURCE}" PROPERTIES COMPILE_OPTIONS "-O3;-ffast-math;-fno-exceptions")
         endif()
         list(APPEND GEA_APP_NATIVE_SOURCES "${GEA_APP_NATIVE_SOURCE}")
         get_filename_component(GEA_APP_NATIVE_SOURCE_DIR "${GEA_APP_NATIVE_SOURCE}" DIRECTORY)
@@ -160,10 +175,12 @@ if(GEA_EMBEDDED_APP)
     list(REMOVE_DUPLICATES GEA_APP_NATIVE_INCLUDE_DIRS)
     list(REMOVE_DUPLICATES GEA_APP_NATIVE_HEADER_INCLUDES)
 
-    file(WRITE "${GEA_APP_NATIVE_HEADERS_H}" "#pragma once\n")
+    set(GEA_NATIVE_INCLUDES "#pragma once\n")
     foreach(GEA_APP_NATIVE_HEADER IN LISTS GEA_APP_NATIVE_HEADER_INCLUDES)
-        file(APPEND "${GEA_APP_NATIVE_HEADERS_H}" "#include \"${GEA_APP_NATIVE_HEADER}\"\n")
+        string(APPEND GEA_NATIVE_INCLUDES "#include \"${GEA_APP_NATIVE_HEADER}\"\n")
     endforeach()
+
+    file(CONFIGURE OUTPUT "${GEA_APP_NATIVE_HEADERS_H}" CONTENT "${GEA_NATIVE_INCLUDES}" @ONLY)
 
     file(GLOB_RECURSE GEA_APP_INPUTS CONFIGURE_DEPENDS
         "${GEA_APP_DIR}/*.css"
@@ -294,6 +311,56 @@ if(GEA_EMBEDDED_APP)
         ${GEA_APP_NATIVE_SOURCES}
         ${GEA_ENGINE_SOURCES}
     )
+    foreach(GEA_APP_PIO IN LISTS GEA_APP_PIO_SOURCES)
+        pico_generate_pio_header(gea_rp2350_touch_amoled_241_app "${GEA_APP_PIO}")
+    endforeach()
+    set(gea_map "${GEA_RP2350_LAYER}/memmap_gea.ld")
+    if("GEA_RP2350_COMPACT_SRAM=1" IN_LIST GEA_EMBEDDED_APP_DEFINES)
+        # Leave core 1 and the internal banks available to real-time native
+        # code. The last 256 KiB of PSRAM holds UI statics and the main stack.
+        target_compile_definitions(gea_rp2350_touch_amoled_241_app PRIVATE
+            GEA_RP2350_DEFAULT_DISPLAY_COMMAND_BUFFER_COMMANDS=0
+            GEA_EMBEDDED_DISPLAY_NODE_SCRATCH_IN_SRAM=0
+            GEA_EMBEDDED_DISPLAY_REPLAY_CLIP_STACK_IN_SRAM=0
+            GEA_EMBEDDED_DISPLAY_RECORD_CHILDREN_IN_SRAM=0
+            GEA_EMBEDDED_RENDER_HOT_SRAM=0
+            GEA_EMBEDDED_DISPLAY_FUSE_REPLAY_FLUSH=0
+            GEA_EMBEDDED_DISPLAY_FUSE_INTERLEAVED_REPLAY_FLUSH=0
+            GEA_RP2350_RENDER_CORE1=0
+            GEA_RP2350_PSRAM_SIZE_BYTES=8126464
+            PICO_CORE1_STACK_SIZE=4096 PICO_STACK_SIZE=4096)
+        # ld matches input sections from an INSERT script before the normal
+        # map. Supply its MEMORY declaration first, keeping the shared SDK
+        # region sizes (including the board's flash definition) authoritative.
+        set(compact_map "${CMAKE_CURRENT_LIST_DIR}/main/compact.ld")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${gea_map}" "${compact_map}")
+        file(READ "${gea_map}" sdk_layout)
+        file(READ "${compact_map}" compact_layout)
+        string(FIND "${sdk_layout}" "ENTRY(_entry_point)" layout_start)
+        if(layout_start LESS 1)
+            message(FATAL_ERROR "RP2350 linker map is missing the SDK entry point")
+        endif()
+        string(SUBSTRING "${sdk_layout}" 0 ${layout_start} memory_regions)
+        string(SUBSTRING "${sdk_layout}" ${layout_start} -1 sdk_sections)
+        set(gea_map "${CMAKE_CURRENT_BINARY_DIR}/gea_sections.ld")
+        set(gea_insert "${CMAKE_CURRENT_BINARY_DIR}/gea_compact.ld")
+        file(GENERATE OUTPUT "${gea_insert}" CONTENT "${memory_regions}${compact_layout}")
+        file(GENERATE OUTPUT "${gea_map}" CONTENT "${sdk_sections}")
+        target_link_options(gea_rp2350_touch_amoled_241_app PRIVATE "-T${gea_insert}")
+        set_property(TARGET gea_rp2350_touch_amoled_241_app APPEND PROPERTY LINK_DEPENDS "${gea_insert}")
+    else()
+        target_compile_definitions(gea_rp2350_touch_amoled_241_app PRIVATE
+            GEA_RP2350_PSRAM_SIZE_BYTES=8388608
+            GEA_RP2350_DEFAULT_DISPLAY_COMMAND_BUFFER_COMMANDS=192
+            GEA_EMBEDDED_DISPLAY_NODE_SCRATCH_IN_SRAM=1
+            GEA_EMBEDDED_DISPLAY_REPLAY_CLIP_STACK_IN_SRAM=1
+            GEA_EMBEDDED_DISPLAY_RECORD_CHILDREN_IN_SRAM=1
+            GEA_EMBEDDED_RENDER_HOT_SRAM=1
+            GEA_EMBEDDED_DISPLAY_FUSE_REPLAY_FLUSH=1
+            GEA_EMBEDDED_DISPLAY_FUSE_INTERLEAVED_REPLAY_FLUSH=1
+            GEA_RP2350_RENDER_CORE1=1
+        )
+    endif()
     add_dependencies(gea_rp2350_touch_amoled_241_app gea_rp2350_touch_amoled_241_codegen)
 
     target_include_directories(gea_rp2350_touch_amoled_241_app PRIVATE
@@ -337,8 +404,6 @@ if(GEA_EMBEDDED_APP)
         GEA_EMBEDDED_CSS_DEVICE_PIXEL_RATIO=${GEA_EMBEDDED_CSS_DEVICE_PIXEL_RATIO}
         GEA_EMBEDDED_HAS_GENERATED_FONTS=1
         GEA_EMBEDDED_DEFAULT_FRAME_INTERVAL_US=8333
-        GEA_EMBEDDED_DISPLAY_FUSE_REPLAY_FLUSH=1
-        GEA_EMBEDDED_DISPLAY_FUSE_INTERLEAVED_REPLAY_FLUSH=1
         GEA_EMBEDDED_DISPLAY_FUSE_REPLAY_CLEAR_RGB565=-1
         GEA_EMBEDDED_FLUSH_ANCHOR_LEFT_PARTIAL_RECTS=1
         GEA_EMBEDDED_DIRTY_COALESCE_GAP_SHIFT=3
@@ -347,16 +412,9 @@ if(GEA_EMBEDDED_APP)
         GEA_EMBEDDED_RAF_PERF=0
         GEA_EMBEDDED_SINGLE_THREAD_IMAGE_STORE=1
         GEA_PICO_SDK=1
-        GEA_RP2350_PSRAM_SIZE_BYTES=8388608
         PICO_PANIC_FUNCTION=gea_panic
         # Small, repeatedly scanned replay data stays in SRAM. The engine
         # grows the command list into PSRAM whenever this buffer fills.
-        GEA_RP2350_DEFAULT_DISPLAY_COMMAND_BUFFER_COMMANDS=192
-        GEA_EMBEDDED_DISPLAY_NODE_SCRATCH_IN_SRAM=1
-        GEA_EMBEDDED_DISPLAY_REPLAY_CLIP_STACK_IN_SRAM=1
-        GEA_EMBEDDED_DISPLAY_RECORD_CHILDREN_IN_SRAM=1
-        GEA_EMBEDDED_RENDER_HOT_SRAM=1
-        GEA_RP2350_RENDER_CORE1=1
         GEA_RP2350_RENDER_CORE1_STACK_BYTES=12288
         GEA_RP2350_RENDER_CORE1_WAIT_TIMEOUT_US=100000
         GEA_RP2350_FRAME_PHASE_PERF=0
@@ -383,7 +441,8 @@ if(GEA_EMBEDDED_APP)
     endif()
 
     target_compile_options(gea_rp2350_touch_amoled_241_app PRIVATE
-        "--include=${GEA_RP2350_LAYER}/gea_std_mutex.h"
+        "$<$<COMPILE_LANGUAGE:CXX>:--include=${GEA_RP2350_LAYER}/gea_std_mutex.h>"
+        "$<$<COMPILE_LANGUAGE:ASM>:-Wa,-I${GEA_APP_DIR}>"
         -Wno-deprecated
         -Wno-unused-value
         -Wno-parentheses-equality
@@ -409,7 +468,7 @@ if(GEA_EMBEDDED_APP)
     add_dependencies(gea_rp2350_touch_amoled_241_geatsc_archive gea_rp2350_touch_amoled_241_codegen)
 
     # SDK memmap plus the TLS thread pointer gea_tls.c returns.
-    pico_set_linker_script(gea_rp2350_touch_amoled_241_app "${GEA_RP2350_LAYER}/memmap_gea.ld")
+    pico_set_linker_script(gea_rp2350_touch_amoled_241_app "${gea_map}")
     # SDK 2.3 provides its own thread pointer by default. Gea switches the
     # pointer itself when a cooperative thread yields (see gea_tls.c).
     if(COMMAND pico_set_thread_local_implementation)

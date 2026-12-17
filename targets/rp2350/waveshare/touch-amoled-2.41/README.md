@@ -17,6 +17,48 @@ It is set to the full 8 MB that the chip's EID density decode reports. A
 smaller value caps the heap, and memory-heavy apps such as typography then
 panic with `Out of memory` at boot (black screen).
 
+## Hardware landscape
+
+The default orientation is portrait (450 × 600). To request 600 × 450 at
+startup, set `"GEA_RP2350_RM690B0_LANDSCAPE": 1` in the app's `gea.defines`.
+Gea passes the same viewport to the font generator, UI and panel. The
+RM690B0 consumes landscape rows directly. By default the two DMA buffers total
+115,200 bytes, with 48 rows per buffer in landscape and 64 in portrait.
+
+The controller sequence follows [Waveshare's 2.41-inch Rotate_90 example](https://github.com/waveshareteam/ESP32-S3-Touch-AMOLED-2.41-V2/blob/main/02_Example/ESP-IDF/10_FactoryProgram/main/example_qspi_with_ram.c).
+After display-on, write `0x30` to `0x36` and move the 16-pixel address
+offset from X to Y. This board's FT6336 still reports portrait pixels.
+Both contacts map to `(599 - y, x)` before clipping. Gea device-control
+gestures already use display coordinates. To exercise either orientation
+without hardware, run `node test/test_rp2350_target_config.mjs` here.
+
+## Native apps with large SRAM requirements
+
+The opt-in `GEA_RP2350_COMPACT_SRAM=1` layout keeps the XIP cache enabled
+for flash and PSRAM. Use it with this board's 8 MiB PSRAM. The final
+256 KiB are reserved for initialized Gea data (64 KiB), zeroed workspaces
+(128 KiB) and the foreground thread stack (64 KiB). USB, interrupt stacks,
+DMA buffers, atomics and native application state stay in SRAM. Inspect
+the link map after changing Gea data structures or the SDK linker script.
+The external sections have link-time size assertions.
+
+Name a native source `*.ram.cpp` to copy its hot code and constants to
+SRAM before invoking the app. Assembly can use the SDK's
+`.time_critical.*` sections. Add native `.pio` files to `gea.nativeSources`
+for SDK header generation. Set `GEA_RP2350_PANEL_CHUNK_ROWS` to reduce
+the two staging buffers if necessary. Two rows in landscape use 4,800
+bytes total. `GEA_RP2350_PANEL_DMA_CHANNEL` lets an app reserve a specific
+channel for panel transfers when other engines need fixed DMA channels.
+
+For a full RGB565 framebuffer on this board, `GEA_RP2350_STREAM_FRAMEBUFFER=1`
+uses an uncached PSRAM view and sends contiguous full-width rows through
+the XIP stream FIFO to the panel PIO on the same display DMA channel.
+Reserve the stream FIFO for the panel when using this option. Partial rows
+use the usual staging buffers. The renderer can clear a spare image during
+idle frames and swap it in on a full black clear. Allow for two framebuffers
+in the PSRAM pool (1,080,000 bytes for 600 × 450). Keep the default path
+for apps that need cached access or use the stream FIFO for other data.
+
 ## Pin Map
 
 | Function | Pin |

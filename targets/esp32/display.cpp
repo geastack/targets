@@ -4838,7 +4838,13 @@ namespace gea::platform::esp32::display
           return ESP_ERR_NO_MEM;
         for (int slot = 0; slot < depth; slot++)
         {
-          flushBuffers_[slot] = static_cast<std::uint16_t *>(heap_caps_malloc(slotBytes, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+#if defined(CONFIG_IDF_TARGET_ESP32S31)
+          // A word-aligned slot can misalign every row relative to the
+          // vector depth buffer. Prefer a full PIE vector boundary.
+          flushBuffers_[slot] = static_cast<std::uint16_t *>(heap_caps_aligned_alloc(16, slotBytes, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+          if (!flushBuffers_[slot])
+#endif
+            flushBuffers_[slot] = static_cast<std::uint16_t *>(heap_caps_malloc(slotBytes, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
           if (!flushBuffers_[slot])
           {
             ok = false;
