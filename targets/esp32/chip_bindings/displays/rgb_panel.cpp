@@ -311,6 +311,7 @@ gea::framework::graphics::Canvas &stateCanvas()
 esp_lcd_panel_handle_t g_panel = nullptr;
 std::uint16_t *g_framebuffer = nullptr;
 std::uint16_t *g_drawFramebuffer = nullptr;
+bool g_nativeFrameAcquired = false;
 std::uint16_t *g_stripBuffer = nullptr;
 // Cache-line aligned: a full-width strip row is 960 bytes, so every row of a
 // strip starts on a line too, and the PPA can write a staged window in place
@@ -1182,6 +1183,7 @@ void commitSwap(int back)
 	g_framebuffer = g_scanFb[back];
 	g_drawFramebuffer = g_scanFb[g_drawIndex];
 	g_backReady = false;
+	g_nativeFrameAcquired = false;
 	// Follow the swap with the draw canvases -- unless the render layer has one
 	// bound to a scratch buffer right now (it rebinds via rebindCanvasToFramebuffer).
 	if (g_canvas.pixels() == oldBack) g_canvas.bindPixels(g_drawFramebuffer, kWidth, kHeight);
@@ -2316,6 +2318,7 @@ void replayPresentCommand(const gea::platform::display::DisplayPresentCommand &c
 			break;
 		case Type::DrawImageScaled:
 			g_canvas.setGlobalAlpha(command.drawImageScaled.alpha);
+			g_canvas.setImageTint(command.drawImageScaled.tintColor, command.drawImageScaled.tint);
 			g_canvas.drawImage(command.drawImageScaled.pixels,
 			                   command.drawImageScaled.alphaPixels,
 			                   command.drawImageScaled.srcWidth,
@@ -2323,7 +2326,9 @@ void replayPresentCommand(const gea::platform::display::DisplayPresentCommand &c
 			                   command.drawImageScaled.x,
 			                   command.drawImageScaled.y,
 			                   command.drawImageScaled.w,
-			                   command.drawImageScaled.h);
+			                   command.drawImageScaled.h,
+			                   command.drawImageScaled.pixelDouble, command.drawImageScaled.bilinearBlocks);
+			g_canvas.setImageTint(0, 0);
 			break;
 		case Type::DrawImageRotated90CW:
 			g_canvas.setGlobalAlpha(command.drawImageRotated90CW.alpha);
@@ -2764,6 +2769,19 @@ extern "C" void gea_display_prepare_repaint(const gea::platform::display::Displa
 static bool panelBuffersUsable()
 {
 	return g_swapFbs && g_scanFbCount >= 2 && g_regionH == 0 && !kFlipRows;
+}
+
+// Native renderers can opt into bottom-up storage. Leave the top-down
+// ImageData contract unchanged for callers that cannot handle a row flip.
+extern "C" std::uint16_t *gea_display_acquire_native_frame(int width, int height, bool *flipRows)
+{
+	if (!g_swapFbs || g_scanFbCount < 2 || g_regionH || width != kWidth || height != kHeight || !flipRows)
+		return nullptr;
+	const DisplayFlushRect whole{0, 0, kWidth - 1, kHeight - 1};
+	ensureBackReady(&whole, 1);
+	g_nativeFrameAcquired = true;
+	*flipRows = kFlipRows;
+	return g_drawFramebuffer;
 }
 
 extern "C" int gea_display_panel_buffer_count(int *width, int *height)
@@ -3914,10 +3932,34 @@ bool Display::present(const DisplayPresentCommand *commands, int commandCount)
 	// with a draw of the back buffer onto itself: already there, so only what is
 	// drawn over it replays.
 	const DisplayPresentCommand &base = commands[0];
+#if SOC_PPA_SUPPORTED && !GEA_PIXEL_STORAGE_PACKED
+	// A full opaque resize replaces the clear. Scale once into the released
+	// back buffer instead of starting one SRM transfer per raster strip.
+	if (g_swapFbs && commandCount >= 2 &&
+	    (base.type == DisplayPresentCommandType::Clear || base.type == DisplayPresentCommandType::FillRectRgb565) &&
+	    commands[1].type == DisplayPresentCommandType::DrawImageScaled) {
+		const auto &image = commands[1].drawImageScaled;
+		if (image.bilinearBlocks && image.alpha == 255 && !image.alphaPixels && !image.tint && !image.radius &&
+		    image.x == 0 && image.y == 0 && image.w == kWidth && image.h == kHeight &&
+		    image.srcWidth * 8LL == kWidth && image.srcHeight * 8LL == kHeight && image.pixels != g_drawFramebuffer) {
+			const DisplayFlushRect whole{0, 0, kWidth - 1, kHeight - 1};
+			ensureBackReady(&whole, 1);
+			g_canvas.setGlobalAlpha(255);
+			if (ppa::scaledBlit(g_canvas, kWidth, kHeight, image.pixels, image.srcWidth, image.srcHeight,
+			                    0, 0, kWidth, kHeight)) {
+				g_drawBufferStale = false;
+				for (int i = 2; i < commandCount; ++i) replayPresentCommand(commands[i]);
+				g_canvas.setGlobalAlpha(255);
+				flush();
+				return true;
+			}
+		}
+	}
+#endif
 	if (base.type == gea::platform::display::DisplayPresentCommandType::DrawImage && g_drawFramebuffer &&
 	    base.drawImage.pixels == g_drawFramebuffer && base.drawImage.x == 0 && base.drawImage.y == 0 &&
 	    base.drawImage.srcWidth == kWidth && base.drawImage.srcHeight == kHeight && !base.drawImage.alphaPixels &&
-	    base.drawImage.alpha == 255 && panelBuffersUsable()) {
+	    base.drawImage.alpha == 255 && (panelBuffersUsable() || (g_nativeFrameAcquired && !g_regionH))) {
 		const DisplayFlushRect whole{0, 0, kWidth - 1, kHeight - 1};
 		ensureBackReady(&whole, 1);
 		g_drawBufferStale = false;

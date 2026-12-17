@@ -39,11 +39,9 @@ assert.doesNotMatch(
 
 for (const requiredDependency of [
   'espressif/esp_new_jpeg',
-  'espressif/esp_audio_codec',
   'espressif/esp_codec_dev',
   'espressif/esp_lcd_co5300',
   'esp_lcd_panel_io_additions',
-  'espressif/esp_peer',
   'espressif/esp_websocket_client'
 ]) {
   assert.ok(declared(requiredDependency), `ESP32 target should still declare required dependency ${requiredDependency}`)

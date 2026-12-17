@@ -1,0 +1,5 @@
+# esp_peer's transport and libjuice compile IPv6 socket paths unconditionally.
+config GEA_WEBRTC
+    bool
+    default y
+    select LWIP_IPV6

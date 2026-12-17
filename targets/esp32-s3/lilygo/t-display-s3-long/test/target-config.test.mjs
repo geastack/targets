@@ -133,7 +133,9 @@ test('built-in target metadata exposes the LILYGO target', async () => {
   const targets = JSON.parse(
     await readFile(path.join(targetsRoot, 'targets.json'), 'utf8')
   )
-  assert.deepEqual(targets['esp32-s3-lilygo-t-display-s3-long'], {
+  const { board, ...build } = targets['esp32-s3-lilygo-t-display-s3-long']
+  assert.equal(board.alias, 't-display-long')
+  assert.deepEqual(build, {
     adapter: 'esp32-idf',
     targetPath: 'targets/esp32-s3/lilygo/t-display-s3-long',
     flashSize: '16MB',

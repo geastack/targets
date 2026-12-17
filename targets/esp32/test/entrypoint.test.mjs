@@ -12,10 +12,28 @@ assert.equal(existsSync(join(repoRoot, 'scripts/boards')), false, 'board resolut
 assert.equal(existsSync(join(repoRoot, 'targets.json')), true, 'target metadata is the package-root targets.json')
 
 const targets = JSON.parse(readFileSync(join(repoRoot, 'targets.json'), 'utf8').replace(/\r\n/g, '\n'))
+const boardIds = new Set()
+const aliases = new Set()
 for (const [name, target] of Object.entries(targets)) {
   assert.ok(target.adapter, `${name} should name its adapter`)
   assert.ok(target.targetPath, `${name} should name its project directory`)
   assert.ok(target.appPlatform, `${name} should name its app platform`)
+  if (!target.package) {
+    assert.ok(existsSync(join(repoRoot, target.targetPath)), name)
+    if (target.definition) {
+      const definition = JSON.parse(readFileSync(join(repoRoot, target.definition), 'utf8'))
+      assert.equal(definition.id, name, target.definition)
+    }
+  }
+  if (target.composable || target.board === false) continue
+  const { board } = target
+  assert.ok(board?.label && board.mcu && board.capabilities?.display, `Missing setup metadata for ${name}`)
+  assert.match(board.alias, /^[a-z0-9][a-z0-9._-]*$/i, name)
+  const id = board.id ?? name
+  assert.ok(!boardIds.has(id), `Duplicate setup ID ${id}`)
+  assert.ok(!aliases.has(board.alias), `Duplicate board alias ${board.alias}`)
+  boardIds.add(id)
+  aliases.add(board.alias)
 }
 
 const hostSources = readFileSync(join(repoRoot, 'targets/esp32/host_sources.cmake'), 'utf8').replace(/\r\n/g, '\n')

@@ -48,3 +48,5 @@ __pycache__/
 
 # Firmware build output
 *.o
+
+/targets/esp32-s3/heltec/vision-master-t190/test/local-otaa-key.h

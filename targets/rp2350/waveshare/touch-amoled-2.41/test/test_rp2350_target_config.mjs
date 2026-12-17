@@ -14,8 +14,12 @@ const targetMetadata = JSON.parse(source('targets.json'))
 const boardHeader = source('targets/rp2350/waveshare/touch-amoled-2.41/main/include/board.h')
 const cmake = source('targets/rp2350/waveshare/touch-amoled-2.41/CMakeLists.txt')
 
+const { board, ...adapter } = targetMetadata['rp2350-waveshare-touch-amoled-2.41']
+assert.equal(board.alias, 'waveshare-rp2350-amoled-2.41')
+assert.match(board.capabilities.display, /RM690B0/)
+assert.match(board.capabilities.touch, /FT6336/)
 assert.deepEqual(
-  targetMetadata['rp2350-waveshare-touch-amoled-2.41'],
+  adapter,
   {
     adapter: 'rp2350-pico',
     targetPath: 'targets/rp2350/waveshare/touch-amoled-2.41',
@@ -73,6 +77,12 @@ const { existsSync, mkdirSync } = await import('node:fs')
 const platform = source('targets/rp2350/shared/rp2350_gea_platform.cpp')
 const poller = platform.match(/void pollTouch\(\)\n\{[\s\S]*?\n\}/)
 assert.ok(poller)
+const contact = platform.match(/struct PanelContact \{[\s\S]*?\n\}\n/)
+assert.ok(contact)
+const panel = source('targets/rp2350/waveshare/touch-amoled-2.41/main/rp2350_panel.cpp')
+assert.match(panel, /if constexpr \(kPanelLandscape\) writeCommandData\(0x36, 0x30\)/)
+assert.match(panel, /kXGap = kPanelLandscape \? 0 : 16/)
+assert.match(panel, /kYGap = kPanelLandscape \? 16 : 0/)
 const build = process.env.GEA_TEST_BUILD_DIR || resolve(repoRoot, 'build')
 mkdirSync(build, { recursive: true })
 const binary = resolve(build, 'rp2350-touch-test' + (process.platform === 'win32' ? '.exe' : ''))
@@ -102,16 +112,29 @@ struct { bool active; } gSyntheticDrag{};
 void pollSyntheticDrag() { assert(false); }
 int gTouchX, gTouchY;
 bool gTouchInitialized = true, gTouching;
-constexpr int kPanelWidth = 450, kPanelHeight = 600;
+#include "rp2350_panel.h"
+${contact[0]}
 std::vector<int> events;
-void record(Phase phase, bool down, int x, int, int slot) {
+void record(Phase phase, bool down, int x, int y, int slot) {
+  // Both hardware IDs must map the raw row 563 without clipping to 449.
+  assert((gea::rp2350::kPanelLandscape ? x : y) == (gea::rp2350::kPanelLandscape ? 36 : 563));
   assert(down == (phase != Phase::Up));
-  events.push_back(slot * 10000 + int(phase) * 1000 + x);
+  events.push_back(slot * 10000 + int(phase) * 1000 + (gea::rp2350::kPanelLandscape ? y : x));
 }
 auto gPointerObserver = &record;
 auto gTouchObserver = +[](Phase p, bool d, int x, int y) { record(p, d, x, y, 0); };
 ${poller[0]}
 int main() {
+  using namespace gea::rp2350;
+  assert(kPanelWidth == (kPanelLandscape ? 600 : 450));
+  assert(kPanelHeight == (kPanelLandscape ? 450 : 600));
+  for (int y = 0; y < 600; ++y) {
+    for (int x = 0; x < 450; ++x) {
+      auto point = panelContact(x, y);
+      assert(point.x == (kPanelLandscape ? 599 - y : x));
+      assert(point.y == (kPanelLandscape ? x : y));
+    }
+  }
   constexpr int row = 563;
   auto sample = [&](std::uint8_t count, int id = 0, int x = 0, int other = 0, int x2 = 0) {
     auto *r = gTouchBus.report;
@@ -152,8 +175,10 @@ int main() {
 
 }
 `
-const compile = spawnSync(process.env.CXX || 'clang++', ['-std=c++17', '-I', chips, resolve(chips, 'touch/ft6336/ft6336.cpp'), '-x', 'c++', '-', '-o', binary],
-  { input: program, encoding: 'utf8', env: { ...process.env, TMPDIR: build } })
-assert.equal(compile.status, 0, compile.stderr || String(compile.error))
-const result = spawnSync(binary, [], { encoding: 'utf8', timeout: 10000 })
-assert.equal(result.status, 0, result.stderr || String(result.error))
+for (const flags of [[], ['-DGEA_RP2350_RM690B0_LANDSCAPE=1']]) {
+  const compile = spawnSync(process.env.CXX || 'clang++', ['-std=c++17', ...flags, '-I', resolve(repoRoot, 'targets/rp2350/waveshare/touch-amoled-2.41/main'), '-I', chips, resolve(chips, 'touch/ft6336/ft6336.cpp'), '-x', 'c++', '-', '-o', binary],
+    { input: program, encoding: 'utf8', env: { ...process.env, TMPDIR: build } })
+  assert.equal(compile.status, 0, compile.stderr || String(compile.error))
+  const result = spawnSync(binary, [], { encoding: 'utf8', timeout: 10000 })
+  assert.equal(result.status, 0, result.stderr || String(result.error))
+}

@@ -1,0 +1,12 @@
+{
+  "type": "module",
+  "name": "gea-esp32-rtc-test",
+  "private": true,
+  "gea": {
+    "id": "rtc-test",
+    "name": "RTC link test",
+    "entry": "index.ts",
+    "runtime": "gea",
+    "targets": { "esp32": true }
+  }
+}

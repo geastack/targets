@@ -429,6 +429,66 @@ namespace gea::platform::esp32::chip_bindings::co5300
     return err;
   }
 
+  std::size_t Panel::columnTransferLimit() const
+  {
+    return panelIo_ ? spiPanelIo(panelIo_)->spiTransMaxBytes : 0;
+  }
+
+  esp_err_t Panel::beginColumns()
+  {
+    if (!panelIo_ || colorStreamActive_) return ESP_ERR_INVALID_STATE;
+    auto *io = spiPanelIo(panelIo_);
+    if (!io->flags.quadMode || io->dcGpioNum >= 0 || io->lcdCmdBits != 32)
+      return ESP_OK;
+    return spi_device_acquire_bus(io->spiDev, portMAX_DELAY);
+  }
+
+  void Panel::endColumns()
+  {
+    auto *io = spiPanelIo(panelIo_);
+    if (io->flags.quadMode && io->dcGpioNum < 0 && io->lcdCmdBits == 32)
+      spi_device_release_bus(io->spiDev);
+  }
+
+  // Column strips all cover the same rows. Program RASET once at the
+  // start of each frame. On QSPI there is no D/C pin, so the four-byte
+  // command and its four parameters form a single SPI transaction.
+  esp_err_t Panel::drawColumns(int x, int w, int height, const void *pixels)
+  {
+    if (!panelIo_ || colorStreamActive_) return ESP_ERR_INVALID_STATE;
+    auto *io = spiPanelIo(panelIo_);
+    if (!io->flags.quadMode || io->dcGpioNum >= 0 || io->lcdCmdBits != 32)
+      return drawBitmap(x, 0, x + w, height, pixels);
+    auto err = drainInflight(io);
+    const auto window = gea::chips::co5300::CommandSet::addressWindow(
+        x + kPanelXGap - gea::chips::co5300::kPanelXGap, kPanelYGap - gea::chips::co5300::kPanelYGap,
+        x + w - 1 + kPanelXGap - gea::chips::co5300::kPanelXGap, height - 1 + kPanelYGap - gea::chips::co5300::kPanelYGap);
+    auto send = [&](int command, const std::uint8_t *params) {
+      alignas(4) std::uint32_t words[2];
+      int opcode = params ? gea::chips::co5300::CommandSet::qspiParameterCommand(command)
+                          : gea::chips::co5300::CommandSet::qspiColorCommand(command);
+      prepareCommandBuffer(opcode, 32);
+      words[0] = opcode;
+      if (params) std::memcpy(words + 1, params, 4);
+      LcdSpiTransDescriptor desc{};
+      desc.base.user = io;
+      desc.base.length = params ? 64 : 32;
+      desc.base.tx_buffer = words;
+      desc.base.flags = params ? 0 : SPI_TRANS_CS_KEEP_ACTIVE;
+      desc.flags.dc_gpio_level = io->flags.dcCmdLevel;
+      return spi_device_polling_transmit(io->spiDev, &desc.base);
+    };
+    if (err == ESP_OK) err = send(LCD_CMD_CASET, window.columns.data());
+    if (err == ESP_OK && x == 0) err = send(LCD_CMD_RASET, window.rows.data());
+    if (err == ESP_OK) err = send(LCD_CMD_RAMWR, nullptr);
+    if (err == ESP_OK) {
+      colorStreamActive_ = true;
+      err = queueColorStreamData(pixels, std::size_t(w) * height * 2, false, true);
+      colorStreamActive_ = false;
+    }
+    return err;
+  }
+
   esp_err_t Panel::setWindow(int x0, int y0, int x1, int y1) {
     const auto window = gea::chips::co5300::CommandSet::addressWindow(x0 + kPanelXGap - gea::chips::co5300::kPanelXGap, y0 + kPanelYGap - gea::chips::co5300::kPanelYGap, x1 + kPanelXGap - gea::chips::co5300::kPanelXGap, y1 + kPanelYGap - gea::chips::co5300::kPanelYGap);
     ESP_RETURN_ON_ERROR(txParam(LCD_CMD_CASET, window.columns.data(), window.columns.size()), kTag,

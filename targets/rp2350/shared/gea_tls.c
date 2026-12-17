@@ -5,6 +5,12 @@
 // .cpp) gets its own and switches `gea_tls_current` to it. The render worker
 // on core1 touches no thread_local state.
 
+// Pico supplies its own startup code instead of crtbegin.o. Arm GNU 14's
+// prebuilt libstdc++ still registers static destructors against this handle,
+// even when the app is built with -fno-use-cxa-atexit. There is one program
+// image. A toolchain-provided definition takes precedence.
+__attribute__((weak, visibility("hidden"))) void *__dso_handle;
+
 extern char __gea_tls_thread_pointer[];
 
 void *gea_tls_current = __gea_tls_thread_pointer;

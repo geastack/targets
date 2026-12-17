@@ -1,0 +1,8 @@
+rsource "../../../../esp32/board/Kconfig.projbuild"
+
+config GEA_T190_LCD_OVERCLOCK
+    bool "Drive the T190 ST7789V3 at 80 MHz instead of 40 MHz"
+    default n
+    help
+        This exceeds the controller's rated 62.5 MHz write clock.
+        Check the physical panel for corruption before relying on it.

@@ -48,6 +48,9 @@ extern "C" bool gea_frame_capture_boundary_ready() __attribute__((weak));
 #endif
 
 #include "driver/i2c_master.h"
+#if GEA_BOARD_USB_CONSOLE && CONFIG_IDF_TARGET_ESP32S31
+#include "tusb.h"
+#endif
 // A board whose console is its own USB CDC port (GEA_BOARD_USB_CONSOLE: the
 // Mosaico routes stdio through TinyUSB) still has CONFIG_ESP_CONSOLE_UART set
 // for early boot output. Commands arrive on stdin there, never on that UART.
@@ -464,6 +467,20 @@ private:
 void writeScreenshot()
 {
 	ScopedLogSilence silence;
+#if GEA_EMBEDDED_DISPLAY_BANDED_UI
+	gea::framework::services::AppState::lock();
+	auto *canvas = gea::platform::display::Display::canvas();
+	Base64Writer writer;
+	const bool ok = canvas && gea::embedded::ui::streamRetainedRle(canvas->width(), canvas->height(), [&] {
+		std::printf("GEADEV:SCREENSHOT BEGIN width=%d height=%d encoding=rgb565-rle-v1 app=%s\n",
+		            canvas->width(), canvas->height(), runningAppId());
+		return true;
+	}, [&](std::uint16_t count, std::uint16_t color) { writeRun(writer, count, color); });
+	gea::framework::services::AppState::unlock();
+	if (ok) writer.finish();
+	std::printf(ok ? "GEADEV:SCREENSHOT END\n" : "GEADEV:ERR SCREENSHOT display-unavailable\n");
+	std::fflush(stdout);
+#else
 	int width = 0;
 	int height = 0;
 	char appIdBuffer[96];
@@ -608,6 +625,7 @@ void writeScreenshot()
 	if (heapCapsAllocated) heap_caps_free(snapshot);
 	else std::free(snapshot);
 #endif  // GEA_PIXEL_STORAGE_PACKED
+#endif  // GEA_EMBEDDED_DISPLAY_BANDED_UI
 }
 
 #if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG || CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG
@@ -652,7 +670,33 @@ bool usbPrintf(const char *format, ...)
 	return ok;
 }
 
-#if GEA_PIXEL_STORAGE_PACKED
+#if GEA_EMBEDDED_DISPLAY_BANDED_UI
+void writeScreenshotUsbRaw()
+{
+	ScopedLogSilence silence;
+	gea::framework::services::AppState::lock();
+	auto *canvas = gea::platform::display::Display::canvas();
+	flockfile(stdout);
+	std::fflush(stdout);
+	usb_serial_jtag_wait_tx_done(pdMS_TO_TICKS(500));
+	std::uint32_t crc = 0xFFFFFFFFu;
+	std::size_t bytes = 0;
+	const bool ok = canvas && gea::embedded::ui::streamRetainedRgb565(canvas->width(), canvas->height(), [&] {
+		bytes = canvas->width() * canvas->height() * sizeof(std::uint16_t);
+		return usbPrintf("GEADEV:SCREENSHOTBIN BEGIN width=%d height=%d encoding=rgb565-raw-v1 bytes=%u app=%s\n",
+		                 canvas->width(), canvas->height(), static_cast<unsigned>(bytes), runningAppId());
+	}, [&](const std::uint16_t *pixels, int count) {
+		const auto size = count * sizeof(*pixels);
+		crc = crc32Stream(crc, reinterpret_cast<const std::uint8_t *>(pixels), size);
+		return usbWriteAll(pixels, size);
+	});
+	gea::framework::services::AppState::unlock();
+	if (ok) usbPrintf("GEADEV:SCREENSHOTBIN END bytes=%u crc=0x%08x\n", static_cast<unsigned>(bytes), static_cast<unsigned>(crc ^ 0xFFFFFFFFu));
+	else usbPrintf("GEADEV:ERR SCREENSHOTBIN display-unavailable\n");
+	usb_serial_jtag_wait_tx_done(pdMS_TO_TICKS(5000));
+	funlockfile(stdout);
+}
+#elif GEA_PIXEL_STORAGE_PACKED
 void writeScreenshotUsbRaw()
 {
 	int width = 0;
@@ -1495,6 +1539,19 @@ std::size_t readConsolePayload(std::uint8_t *dst, std::size_t want)
 	const int received = usb_serial_jtag_read_bytes(dst, want, pdMS_TO_TICKS(50));
 	return received > 0 ? static_cast<std::size_t>(received) : 0;
 #else
+#if GEA_BOARD_USB_CONSOLE && CONFIG_IDF_TARGET_ESP32S31
+	// Mosaico's TinyUSB VFS reads one byte at a time and stops on every
+	// newline. Only the command header is a line. Once READY has been
+	// sent this task owns the raw payload, up to exactly the announced
+	// size. Read the CDC FIFO in bulk through the board's normal RX
+	// wrapper, including its deferred endpoint re-arm and loss counters.
+	if (tud_inited() && tud_cdc_n_connected(0)) {
+		const auto take = std::min<std::size_t>(want, tud_cdc_n_available(0));
+		if (take) return tud_cdc_n_read(0, dst, static_cast<std::uint32_t>(take));
+		vTaskDelay(1);
+		return 0;
+	}
+#endif
 #if GEA_DEVICE_CONTROL_UART_CONSOLE
 	const auto consoleUart = static_cast<uart_port_t>(CONFIG_ESP_CONSOLE_UART_NUM);
 	if (uart_is_driver_installed(consoleUart)) {
@@ -1879,7 +1936,17 @@ static void installOta(char *args);
 void handleOta(char *args)
 {
 	IdleWatchdogPause paused;
+#if GEA_BOARD_USB_CONSOLE && CONFIG_IDF_TARGET_ESP32S31
+	// A full-speed 3D app can keep both cores runnable. Let an in-progress
+	// install drain the CDC FIFO as soon as the USB task has filled it.
+	// The empty-FIFO wait and the yields between flash writes remain.
+	const auto priority = uxTaskPriorityGet(nullptr);
+	if (priority < 6) vTaskPrioritySet(nullptr, 6);
+#endif
 	installOta(args);
+#if GEA_BOARD_USB_CONSOLE && CONFIG_IDF_TARGET_ESP32S31
+	if (priority < 6) vTaskPrioritySet(nullptr, priority);
+#endif
 }
 
 static void installOta(char *args)

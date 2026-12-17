@@ -32,6 +32,40 @@
 #include "freertos/task.h"
 #include "freertos/idf_additions.h"
 
+namespace {
+using AppEvent = gea::framework::events::Event;
+using EventKind = gea::framework::events::EventType;
+QueueHandle_t appQueue = nullptr;
+std::atomic<unsigned> wakeQueued{0};
+std::atomic<unsigned> wakeOverflow{0};
+}
+
+// Never block a producer holding a mailbox lock. A full queue guarantees
+// the consumer is going to dequeue something and retry the notification.
+extern "C" void gea_wake_application()
+{
+	if (!appQueue) return;
+	AppEvent event{};
+	event.type = EventKind::Async;
+	while (!wakeQueued.exchange(1)) {
+		if (xQueueSend(appQueue, &event, 0) == pdPASS) return;
+		wakeQueued.store(0);
+		wakeOverflow.store(1);
+		// The consumer may already have drained the queue since the failed send.
+		if (!uxQueueSpacesAvailable(appQueue) || !wakeOverflow.exchange(0)) return;
+	}
+}
+
+extern "C" void IRAM_ATTR gea_wake_application_isr()
+{
+	if (!appQueue) return;
+	AppEvent event{};
+	event.type = EventKind::Async;
+	BaseType_t yield = pdFALSE;
+	if (xQueueSendFromISR(appQueue, &event, &yield) != pdPASS) wakeOverflow.store(1);
+	if (yield) portYIELD_FROM_ISR();
+}
+
 // A display whose panel link is slower than drawing can collect every flush
 // the app frame makes and send them once, merged, at the trailing flush.
 extern "C" void gea_display_frame_collect(bool collect) __attribute__((weak));
@@ -240,6 +274,7 @@ public:
 			sizeof(gea::framework::events::Event),
 			eventQueueBuffer_,
 			&eventQueueStorage_);
+		appQueue = eventQueue_;
 		return EventQueue(eventQueue_);
 	}
 
@@ -256,7 +291,10 @@ public:
 
 	bool receiveEvent(gea::framework::events::Event *event)
 	{
-		return eventQueue_ && event && xQueueReceive(eventQueue_, event, portMAX_DELAY) == pdPASS;
+		if (!eventQueue_ || !event || xQueueReceive(eventQueue_, event, portMAX_DELAY) != pdPASS) return false;
+		if (event->type == EventKind::Async) wakeQueued.exchange(0);
+		if (wakeOverflow.exchange(0)) gea_wake_application();
+		return true;
 	}
 
 	// Graceful-overrun catch-up: the event loop calls takeCatchUpRequest() after a
@@ -308,7 +346,15 @@ public:
 	{
 		if (!eventQueue_) return false;
 		gea::framework::events::Event peeked{};
-		while (xQueuePeek(eventQueue_, &peeked, 0) == pdPASS) {
+		// Include only messages waiting at the start of this catch-up pass.
+		// In particular, a new move posted while its predecessor is running
+		// belongs to the next frame. The runtime consumes each non-frame peek.
+		if (!drainStarted_) {
+			drainRemaining_ = uxQueueMessagesWaiting(eventQueue_);
+			drainStarted_ = true;
+		}
+		while (drainRemaining_ && xQueuePeek(eventQueue_, &peeked, 0) == pdPASS) {
+			--drainRemaining_;
 			if (peeked.type != gea::framework::events::EventType::Frame) return true;
 			gea::framework::events::Event discard{};
 			xQueueReceive(eventQueue_, &discard, 0);
@@ -386,6 +432,7 @@ public:
 
 	void runFrame(const FrameScheduler::FrameCallbacks &callbacks)
 	{
+		drainStarted_ = false;
 		// frameStartUs is FUNCTIONAL (drives lastFrameStartUs_, frameStartedMs_, and
 		// the watchdog), so it stays. Only the perf period accumulation is gated.
 		const int64_t frameStartUs = esp_timer_get_time();
@@ -714,12 +761,19 @@ public:
 		{
 			static int64_t fpsWinStartUs = 0;
 			static int fpsWinFrames = 0;
+			// A single long frame can disappear in a one-second average. Include
+			// the interval spanning the window boundary in the next window.
+			static int64_t previousDoneUs = 0, longestGapUs = 0;
+			if (previousDoneUs && frameDoneUs - previousDoneUs > longestGapUs)
+				longestGapUs = frameDoneUs - previousDoneUs;
+			previousDoneUs = frameDoneUs;
 			if (fpsWinStartUs == 0) fpsWinStartUs = frameDoneUs;
 			fpsWinFrames++;
 			const int64_t fpsElapsed = frameDoneUs - fpsWinStartUs;
 			if (fpsElapsed >= 1000000) {
-				ESP_LOGI("geafps", "PRODFPS=%.1f (%d frames/%lldms)",
-				         fpsWinFrames * 1000000.0 / static_cast<double>(fpsElapsed), fpsWinFrames, fpsElapsed / 1000);
+				ESP_LOGI("geafps", "PRODFPS=%.1f (%d frames/%lldms) maxGapUs=%lld",
+				         fpsWinFrames * 1000000.0 / static_cast<double>(fpsElapsed), fpsWinFrames, fpsElapsed / 1000, longestGapUs);
+				longestGapUs = 0;
 				fpsWinStartUs = frameDoneUs;
 				fpsWinFrames = 0;
 				// g_diagAbPhase ^= 1; // [DIAG A/B] re-enable to flip fused vs gather each window
@@ -1790,6 +1844,8 @@ private:
 #endif
 #endif
 	QueueHandle_t eventQueue_ = nullptr;
+	UBaseType_t drainRemaining_ = 0;
+	bool drainStarted_ = false;
 	std::atomic<int64_t> frameIntervalUs_{FrameScheduler::kDefaultFrameIntervalUs};
 #if defined(GEA_NATIVE_DEBUGGER) && GEA_NATIVE_DEBUGGER
 	std::atomic<int> debuggerFps_{GEA_NATIVE_DEBUGGER_FPS};

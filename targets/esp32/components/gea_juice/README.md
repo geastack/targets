@@ -14,7 +14,7 @@ delete external-stack tasks correctly. The patch is idempotent and rejects
 unexpected upstream source. Mutexes and kernel task metadata remain in the
 memory required by FreeRTOS. No silent internal-RAM allocation fallback.
 
-The shared network build includes this dependency for `gea_vp8_peer`. Its code
+The shared WebRTC component includes this dependency for `gea_vp8_peer`. Its code
 is only used for incoming VP8 offers; the default audio/H264 peer still uses
 Espressif's existing ICE implementation. Hardware media verification remains
 separate from compilation.

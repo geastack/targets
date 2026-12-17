@@ -2,15 +2,12 @@
 # solves into its build directory (esp32/app_project.cmake), so a range would let
 # a re-solve for another app's capabilities move them.
 dependencies:
-  # PCM <-> Opus at the WebRTC media-track boundary.
-  78/esp-opus: '^1.0.5'
   esp_video:
     version: '0.8.*'
     public: true
   espressif/esp_codec_dev: '==1.5.10'
   espressif/esp_lcd_st7796: '==1.4.0'
   espressif/esp_lcd_touch_ft5x06: '==1.1.0~1'
-  espressif/esp_peer: '==1.4.1'
   # The ESP32-P4 has no WiFi radio: WiFi runs on the onboard ESP32-C6 over SDIO
   # through esp_hosted, and esp_wifi_remote gives the host the standard esp_wifi
   # API. Versions as Waveshare's own IDF 6 wifistation example for this board.

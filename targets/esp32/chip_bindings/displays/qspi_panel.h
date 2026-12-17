@@ -44,6 +44,11 @@ namespace gea::platform::esp32::chip_bindings::displays
     // shows what it held. Pure command, no delays: the caller owns the settle
     // times its board's controller needs. Unsupported by default.
     virtual esp_err_t setSleep(bool /*sleep*/) { return ESP_ERR_NOT_SUPPORTED; }
+    virtual std::size_t columnTransferLimit() const { return 0; }
+    virtual esp_err_t beginColumns() { return ESP_OK; }
+    virtual void endColumns() {}
+    virtual esp_err_t drawColumns(int x, int w, int height, const void *pixels)
+    { return drawBitmap(x, 0, x + w, height, pixels); }
     virtual esp_err_t drawBitmap(int x0, int y0, int x1Exclusive, int y1Exclusive, const void *pixels) = 0;
     virtual esp_err_t setWindow(int x0, int y0, int x1, int y1) = 0;
     virtual esp_err_t txColor(int command, const void *color, std::size_t colorSize) = 0;

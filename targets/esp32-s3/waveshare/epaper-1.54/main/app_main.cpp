@@ -6,6 +6,7 @@
 #include "display.h"
 
 #include "driver/gpio.h"
+#include "driver/rtc_io.h"
 
 // Forward-declare here instead of through a header — there's already a
 // `wifi.h` in `lib/gea-embedded/include/` defining WifiAdapter/WifiDriver,
@@ -108,6 +109,11 @@ extern "C" void app_main(void)
 		ESP_ERROR_CHECK_WITHOUT_ABORT(gpio_config(&railConf));
 		gpio_set_level(gea::platform::board::power.vbatPower, 1);
 		gpio_set_level(gea::platform::board::power.audioPower, 0);
+		// A PWR long-press on USB power ends in deep sleep with the latch held
+		// low (buttons.cpp powerOff: rtc_gpio_hold_en). The hold survives the
+		// wake, so without releasing it the level set above never reaches the
+		// pad: the battery stays unlatched and unplugging USB kills the board.
+		ESP_ERROR_CHECK_WITHOUT_ABORT(rtc_gpio_hold_dis(gea::platform::board::power.vbatPower));
 	}
 
 	// BOOT/PWR buttons → ArrowUp/ArrowDown keydown events (the non-touch

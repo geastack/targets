@@ -94,7 +94,46 @@ ${pacing}
   }
 };
 
+namespace platform_display { constexpr int kHeight = 502; }
+namespace present { struct Rect { int x0, y0, x1, y1; }; }
+struct Scan {
+  int teLine_ = 382;
+  int64_t syncPxNsQ8_ = 100 * 256;
+  static constexpr int kSyncTeStepUs = 250, kSyncTeBandRows = 4, kSyncTeMarginUs = 1000;
+${method('syncWriteCrosses', 'bool')}
+  bool reference(const present::Rect *windows, int count, int64_t t, int64_t edge, int64_t period) const {
+    for (int i = 0; i < count; ++i) {
+      auto r = windows[i];
+      int64_t rows = r.y1 - r.y0 + 1;
+      int64_t duration = ((rows * (r.x1-r.x0+1) * syncPxNsQ8_) >> 8) / 1000 + kSyncTeMarginUs;
+      int previous = -1, sign = 0;
+      for (int64_t dt = 0; dt <= duration; dt += kSyncTeStepUs) {
+        auto y = (teLine_ + (((t + dt - edge) % period + period) % period) * 502 / period) % 502;
+        auto next = y >= r.y0 + rows * dt / duration ? 1 : -1;
+        if (y < previous) sign = 0;
+        bool inside = y >= r.y0 - kSyncTeBandRows && y <= r.y1 + kSyncTeBandRows;
+        if (inside && sign && sign != next) return true;
+        sign = inside ? next : 0;
+        previous = int(y);
+      }
+      t += duration;
+    }
+    return false;
+  }
+};
+
 int main() {
+  Scan scan;
+  const present::Rect regions[] = {{0,110,409,301},{32,340,371,386},{0,0,409,501}};
+  const int64_t edge = 10000000000LL;
+  for (int line : {0, 382}) for (int period : {16000,16667,20000}) {
+    scan.teLine_ = line;
+    for (int delta = -300; delta < period * 2; delta += 37) {
+      for (int count : {1,2,3})
+        assert(scan.syncWriteCrosses(regions,count,edge+delta,edge,period) ==
+               scan.reference(regions,count,edge+delta,edge,period));
+    }
+  }
   SpinDrain slow;
   const auto before = simulatedClock;
   assert(slow.waitForFlushCompleteSpin(4000));
