@@ -225,12 +225,22 @@ struct Driver {
 	}
 
 	// peripheralChannelSend().
-	bool send()
+	uint32_t audience()
+	{
+		lock();
+		const auto id = channel.audienceLocked();
+		unlock();
+		return id;
+	}
+
+	bool send() { return sendOnHost(audience()); }
+
+	bool sendOnHost(uint32_t audience)
 	{
 		uint16_t conns[4];
 		int n = 0;
 		lock();
-		if (open) n = channel.subscriberListLocked(conns);
+		if (open) n = channel.subscriberListLocked(audience, conns);
 		unlock();
 		bool sent = false;
 		for (int i = 0; i < n; i++) {
@@ -350,6 +360,29 @@ void Nimble::disconnect(uint16_t conn)
 	const int peer = it->second.peer;
 	links.erase(it);
 	driver->onDisconnect(conn, peer);
+}
+
+// A send waits behind a disconnect and a new connection on the host queue.
+void queuedSendCannotFollowReusedHandle()
+{
+	GattLayoutRecord nvs;
+	Nimble ble;
+	Driver d(ble, nvs);
+	d.boot();
+	d.openChannel();
+	d.pump();
+	const uint16_t phone = ble.connect(1, false);
+	ble.writeCccd(phone, true);
+	const auto audience = d.audience();
+	d.hostQueue.push_back([&] {
+		ble.disconnect(phone);
+		ble.connect(2, false, phone);
+		ble.writeCccd(phone, true);
+	});
+	d.hostQueue.push_back([&] { assert(!d.sendOnHost(audience)); });
+	d.pump();
+	assert(ble.received[phone] == 0);
+	assert(d.send() && ble.received[phone] == 1);
 }
 
 // App A's peer stays subscribed to nothing once app B opens the same channel.
@@ -880,6 +913,7 @@ void reusedHandleIsNotBarred()
 
 int main()
 {
+	queuedSendCannotFollowReusedHandle();
 	liveSubscriberDoesNotCarryOver();
 	closedIntervalSubscriptionIsNotAdopted(false);
 	closedIntervalSubscriptionIsNotAdopted(true);

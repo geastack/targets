@@ -554,6 +554,23 @@ private:
 	// Host task, after an open or a close: drops the closed channel's peers
 	// and restarts advertising so the scan response follows the open state.
 	struct ble_npl_event peripheralEvent_ = {};
+	// One outstanding send. Keep both payload and completion in the driver:
+	// a delayed host event must never dereference the calling app's memory.
+	struct {
+		struct ble_npl_event event = {};
+		StaticSemaphore_t storage;
+		SemaphoreHandle_t done = nullptr;
+		uint8_t bytes[BLE_ATT_MTU_MAX - 3];
+		int length = 0;
+		uint32_t audience = 0;
+		uint32_t epoch = 0;
+		bool busy = false;
+		bool running = false;
+		bool complete = false;
+		bool sent = false;
+	} send_;
+	static void sendEvent(struct ble_npl_event *ev);
+	bool sendOnHost(const uint8_t *bytes, int length, uint32_t audience);
 	bool peripheralEventInited_ = false;
 	void postPeripheralEvent();
 	static void peripheralEventTrampoline(struct ble_npl_event *ev);
@@ -1376,6 +1393,10 @@ void HidServer::peripheralChannelClose()
 	peripheralPending_ = false;  // not taken yet: nobody wants that service now
 	peripheralInboundLen_ = 0;
 	peripheralWriteCount_ = 0;
+	// App teardown may have deleted the sender. Release its slot, but
+	// keep the payload pinned until any running host callback returns.
+	++send_.epoch;
+	send_.busy = false;
 	const bool post = peripheralChannel_.closeLocked(wasOpen);
 	portEXIT_CRITICAL(&stateMux_);
 	if (post) postPeripheralEvent();
@@ -1445,12 +1466,71 @@ void HidServer::PeripheralPort::note(PeripheralChannelNote what, unsigned value)
 // letting NimBLE cut them short.
 bool HidServer::peripheralChannelSend(const uint8_t *bytes, int length)
 {
-	if (!bytes || length <= 0 || peripheralNotifyHandle_ == 0) return false;
+	if (!bytes || length <= 0 || length > static_cast<int>(sizeof(send_.bytes)) || !hostInited_) return false;
+	const bool onHost = ble_hs_is_parent_task();
+	portENTER_CRITICAL(&stateMux_);
+	const bool ready = peripheralOpen_ && peripheralChannel_.anySubscriberLocked() && !send_.busy && !send_.running;
+	const uint32_t audience = peripheralChannel_.audienceLocked();
+	const uint32_t epoch = send_.epoch;
+	if (ready && !onHost) {
+		send_.busy = true;
+		send_.complete = false;
+		std::memcpy(send_.bytes, bytes, length);
+		send_.length = length;
+		send_.audience = audience;
+	}
+	portEXIT_CRITICAL(&stateMux_);
+	if (!ready) return false;
+	if (onHost) return sendOnHost(bytes, length, audience);
+
+	ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &send_.event);
+	// A close may race a waiter or retire its task altogether. A wakeup is
+	// only a hint: the result belongs to this caller only in the same epoch.
+	const TickType_t start = xTaskGetTickCount();
+	for (;;) {
+		xSemaphoreTake(send_.done, pdMS_TO_TICKS(50) + 1);
+		const bool expired = xTaskGetTickCount() - start >= pdMS_TO_TICKS(1000);
+		portENTER_CRITICAL(&stateMux_);
+		const bool canceled = epoch != send_.epoch;
+		const bool complete = send_.complete;
+		const bool sent = !canceled && send_.sent;
+		// Cancel only while queued. Once sending, return the actual result.
+		const bool timeout = expired && !send_.running && !complete;
+		if (!canceled && (complete || timeout)) send_.busy = false;
+		portEXIT_CRITICAL(&stateMux_);
+		if (canceled || timeout) return false;
+		if (complete) return sent;
+	}
+}
+
+void HidServer::sendEvent(struct ble_npl_event *ev)
+{
+	auto &server = *static_cast<HidServer *>(ble_npl_event_get_arg(ev));
+	auto &request = server.send_;
+	portENTER_CRITICAL(&server.stateMux_);
+	const bool pending = request.busy && !request.complete;
+	request.running = pending;
+	portEXIT_CRITICAL(&server.stateMux_);
+	if (!pending) return;
+	const bool sent = server.sendOnHost(request.bytes, request.length, request.audience);
+	portENTER_CRITICAL(&server.stateMux_);
+	request.sent = sent;
+	request.complete = true;
+	request.running = false;
+	portEXIT_CRITICAL(&server.stateMux_);
+	xSemaphoreGive(request.done);
+}
+
+// Run the entire check and enqueue on the NimBLE host task. No GAP event
+// can recycle a connection handle between qualification and notification.
+bool HidServer::sendOnHost(const uint8_t *bytes, int length, uint32_t audience)
+{
+	if (peripheralNotifyHandle_ == 0) return false;
 	uint16_t conns[kPeripheralSubscribersMax];
 	int n = 0;
 	portENTER_CRITICAL(&stateMux_);
 	const PeripheralChannelSecurity security = peripheralRegisteredSpec_.security;
-	if (peripheralOpen_) n = peripheralChannel_.subscriberListLocked(conns);
+	if (peripheralOpen_) n = peripheralChannel_.subscriberListLocked(audience, conns);
 	portEXIT_CRITICAL(&stateMux_);
 	// The stack refused subscriptions from links below the channel's
 	// security; this drops any that got past it.
@@ -3840,6 +3920,8 @@ void HidServer::init(const char *device_name, uint16_t appearance, const char *m
 
 	// Before the host task runs: both tasks post this event.
 	if (!peripheralEventInited_) {
+		send_.done = xSemaphoreCreateBinaryStatic(&send_.storage);
+		ble_npl_event_init(&send_.event, sendEvent, this);
 		ble_npl_event_init(&peripheralEvent_, peripheralEventTrampoline, this);
 		peripheralEventInited_ = true;
 	}
