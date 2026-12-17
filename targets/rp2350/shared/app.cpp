@@ -13,6 +13,7 @@
 #include "css/declarative.h"
 #include "css/engine.h"
 #include "host/timers.h"
+#include "host/notify.h"
 #include "host/memory.h"
 #include "pixel.h"
 #include "services/frame_scheduler.h"
@@ -29,6 +30,7 @@
 #include "hardware/structs/watchdog.h"
 #include "pico/stdlib.h"
 #include "pico/stdio_usb.h"
+#include "pico/bootrom.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -48,17 +50,24 @@ void gea_plugin_cpp_register_prelude() __attribute__((weak));
 // survives a reboot) and resets; the priority-101 constructor below runs
 // before all other C++ static constructors, brings USB up, and reports the
 // previous run's fault (or a hang marker) for ~8 s so a host capture sees it.
-extern "C" void isr_hardfault(void)
+extern "C" __attribute__((used, noreturn)) void gea_fault_snapshot(std::uint32_t *sp)
 {
-	std::uint32_t *sp;
-	__asm volatile("mrs %0, msp" : "=r"(sp));
-	watchdog_hw->scratch[4] = 0xFA17FA17u;
+	// scratch[4] belongs to the SDK reboot protocol.
+	watchdog_hw->scratch[1] = 0xFA17FA17u;
 	watchdog_hw->scratch[5] = sp[6];  // stacked PC
 	watchdog_hw->scratch[6] = sp[5];  // stacked LR
 	watchdog_reboot(0, 0, 0);
-	while (true) {
-		tight_loop_contents();
-	}
+	for (;;) tight_loop_contents();
+}
+
+extern "C" __attribute__((naked)) void isr_hardfault(void)
+{
+	// EXC_RETURN bit 2 identifies the stack containing the interrupted frame.
+	__asm volatile("tst lr, #4\n"
+	               "ite eq\n"
+	               "mrseq r0, msp\n"
+	               "mrsne r0, psp\n"
+	               "b gea_fault_snapshot\n");
 }
 
 // Panic override (boot-debug aid): the SDK default prints once and hits a
@@ -93,7 +102,11 @@ volatile std::uint32_t *gea_pc_sample_slot = &watchdog_hw->scratch[5];
 // Boot profile ring: the same 1ms IRQ also appends each PC here until full
 // (~4s — covers the whole boot). Dumped over GEADEV BOOTPROF and folded into
 // a function histogram host-side with addr2line.
+#if GEA_RP2350_COMPACT_SRAM
+constexpr int kPcRingEntries = 1;
+#else
 constexpr int kPcRingEntries = 4096;
+#endif
 std::uint32_t gea_pc_ring[kPcRingEntries];
 std::uint32_t *gea_pc_ring_ptr = gea_pc_ring;
 std::uint32_t *gea_pc_ring_limit = gea_pc_ring + kPcRingEntries;
@@ -135,11 +148,23 @@ void gea_pc_sampler_rearm(void)
 
 namespace {
 
+#if GEA_RP2350_COMPACT_SRAM
+void configureClock();
+extern "C" unsigned char __gea_external_start[], __gea_external_end[];
+extern "C" unsigned char __gea_data_src[], __gea_data_start[], __gea_data_end[];
+extern "C" unsigned char __gea_hot_src[], __gea_hot_start[], __gea_hot_end[];
+#endif
+
 struct EarlyBootBeacon {
 	EarlyBootBeacon()
 	{
 		stdio_init_all();
-		const bool faulted = watchdog_hw->scratch[4] == 0xFA17FA17u;
+		const bool faulted = watchdog_caused_reboot() && watchdog_hw->scratch[1] == 0xFA17FA17u;
+		watchdog_hw->scratch[1] = 0;
+#if GEA_RP2350_COMPACT_SRAM
+		// A stalled native client must not trap the board in a reset loop.
+		if (watchdog_enable_caused_reboot()) reset_usb_boot(0, 0);
+#endif
 		const bool hungInCtors = !faulted && watchdog_hw->scratch[7] == 0xC702C702u;
 		if (faulted || hungInCtors) {
 			const std::uint32_t pc = watchdog_hw->scratch[5];
@@ -157,20 +182,38 @@ struct EarlyBootBeacon {
 				std::fflush(stdout);
 				sleep_ms(250);
 			}
-			watchdog_hw->scratch[4] = 0;
+#if GEA_RP2350_COMPACT_SRAM
+			reset_usb_boot(0, 0);
+#endif
 		}
 		watchdog_hw->scratch[7] = 0xC702C702u;  // phase: static ctors running
 		watchdog_hw->scratch[5] = 0;
 
+#if GEA_RP2350_COMPACT_SRAM
+		// Reserve the internal stack for interrupts and bring up external
+		// storage before any UI global constructor reads its static data.
+		watchdog_enable(7800, true);
+		configureClock();
+		gea::rp2350::memoryInit();
+		std::memcpy(__gea_hot_start, __gea_hot_src, __gea_hot_end - __gea_hot_start);
+		std::memcpy(__gea_data_start, __gea_data_src, __gea_data_end - __gea_data_start);
+		std::memset(__gea_external_start, 0, __gea_external_end - __gea_external_start);
+#else
 		// Start the PC sampler for the remainder of the boot.
 		irq_set_exclusive_handler(TIMER0_IRQ_0, gea_pc_sampler_irq);
 		timer0_hw->inte |= 1u;
 		timer0_hw->alarm[0] = timer0_hw->timerawl + 1000u;
 		irq_set_enabled(TIMER0_IRQ_0, true);
+#endif
 	}
 };
 
+#if GEA_RP2350_COMPACT_SRAM
+// The USB serial number is initialized at priority 1000.
+__attribute__((init_priority(1001))) EarlyBootBeacon gEarlyBootBeacon;
+#else
 __attribute__((init_priority(101))) EarlyBootBeacon gEarlyBootBeacon;
+#endif
 
 }  // namespace
 // ----------------------------------------------------------------------------
@@ -373,6 +416,12 @@ void configureClock()
 
 // What gea_app_entry.cpp's frame leaves to the platform loop, as every other
 // target's loop does: CSS animations and this board's input.
+// Native apps can time a frame from touch polling to the end of replay.
+// Leave instrumentation out of the render path when there is no listener.
+#if GEA_RP2350_STREAM_FRAMEBUFFER
+extern "C" void gea_display_clear_idle(std::uint32_t pollUs);
+#endif
+extern "C" void gea_rp2350_frame_complete(std::uint32_t pollUs) __attribute__((weak));
 void runFrame(int timestampMs)
 {
 	static bool cssAnimationsStarted = false;
@@ -384,10 +433,19 @@ void runFrame(int timestampMs)
 	gea::embedded::ui::StyleSheet::instance().startCssAnimations(nowMs);
 	gea::css::AnimationEngine::instance().tick(nowMs);
 
+#if GEA_RP2350_STREAM_FRAMEBUFFER
+	const auto pollUs = time_us_32();
+#else
+	const auto pollUs = gea_rp2350_frame_complete ? time_us_32() : 0;
+#endif
 	gea::rp2350::pollTouch();
 	gea::rp2350::pollButtons();
 	gea::rp2350::dispatchQueuedEvents();
 	gea::framework::app::Application::frame(timestampMs);
+#if GEA_RP2350_STREAM_FRAMEBUFFER
+	gea_display_clear_idle(pollUs);
+#endif
+	if (gea_rp2350_frame_complete) gea_rp2350_frame_complete(pollUs);
 }
 
 void logFlushStats(int timestampMs)
@@ -666,6 +724,10 @@ void handleDevCommand(char *line)
 	if (std::strncmp(line, "PING", 4) == 0) {
 		std::printf("GEADEV:PONG app=" GEA_RP2350_APP_ID "\n");
 		std::fflush(stdout);
+	} else if (std::strncmp(line, "NOTIFY ", 7) == 0) {
+		gea::host::postNotification(line + 7);
+		std::printf("GEADEV:OK NOTIFY\n");
+		std::fflush(stdout);
 	} else if (std::strncmp(line, "BOOTSTATS", 9) == 0) {
 		printBootStats();
 		std::fflush(stdout);
@@ -748,7 +810,25 @@ void pollDevControl()
 
 }  // namespace
 
+#if GEA_RP2350_COMPACT_SRAM
+// Keep thread frames on a dedicated PSRAM stack. Exceptions enter on the
+// internal MSP even when the foreground renderer is deep in a layout pass.
+extern "C" [[noreturn]] void gea_run_main();
 int main()
+{
+	asm volatile("msr psplim, %1\n"
+	             "msr psp, %0\n"
+	             "mrs r1, control\n"
+	             "orr r1, r1, #2\n"
+	             "msr control, r1\n"
+	             "isb\n"
+	             "b gea_run_main\n" :: "r"(0x11800000u), "r"(0x117f0000u) : "r1", "memory");
+	__builtin_unreachable();
+}
+extern "C" [[noreturn]] void gea_run_main()
+#else
+int main()
+#endif
 {
 	// USB console first, before any clock/board/PSRAM work: if a boot stage
 	// crashes, the beacon below tells us we made it out of the C++ static
@@ -762,7 +842,9 @@ int main()
 	std::printf("GEA_START beacon (pre-clock)\n");
 	std::fflush(stdout);
 #endif
+#if !GEA_RP2350_COMPACT_SRAM
 	configureClock();
+#endif
 #if GEA_RP2350_STARTUP_TRACE
 	std::uint64_t stageUs = time_us_64();
 	startupLog("clock");
@@ -778,7 +860,9 @@ int main()
 	startupLog("stdio");
 	stageUs = time_us_64();
 #endif
+#if !GEA_RP2350_COMPACT_SRAM
 	gea::rp2350::memoryInit();
+#endif
 #if GEA_RP2350_STARTUP_TRACE
 	startupLog("memoryInit", stageUs);
 #endif
@@ -855,6 +939,9 @@ int main()
 			gea::framework::graphics::ImageStore::instance().materializeOneDeferred();
 #if GEA_RP2350_FRAME_PHASE_PERF
 		const std::uint64_t workEndUs = time_us_64();
+#endif
+#if GEA_RP2350_COMPACT_SRAM
+		watchdog_update();
 #endif
 		logFlushStats(nowMs);
 		// Workers run in what is left of the frame (1 ms when it is unpaced), and

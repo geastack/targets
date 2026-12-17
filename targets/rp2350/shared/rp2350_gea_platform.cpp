@@ -37,6 +37,10 @@
 #endif
 
 #include "hardware/adc.h"
+#if GEA_RP2350_STREAM_FRAMEBUFFER
+#include "hardware/xip_cache.h"
+#include "hardware/regs/addressmap.h"
+#endif
 #include "hardware/gpio.h"
 #include "hardware/i2c.h"
 #include "hardware/sync.h"
@@ -337,6 +341,49 @@ std::uint8_t gDisplayAlpha = 255;
 int gFlushRows = 64;
 int gFlushDepth = 2;
 int gFrameIntervalMs = gea::framework::services::FrameScheduler::kDefaultFrameIntervalMs;
+
+#if GEA_RP2350_STREAM_FRAMEBUFFER
+// The app never gives this full-frame renderer to another core. Clear the
+// previous image in bounded slices, outside paint and touch processing.
+constexpr int kFrameWidth = gea::rp2350::kPanelWidth;
+constexpr int kFrameHeight = gea::rp2350::kPanelHeight;
+Pixel *gClearBuffer = nullptr;
+int gClearedRows = kFrameHeight;
+
+Pixel *allocateDisplayBuffer(std::size_t bytes)
+{
+	// These allocations live until reset. Keep both data and allocator
+	// metadata on separate cache lines, clean prior owners' dirty lines,
+	// then use the uncached alias exclusively (including screenshots).
+	auto *raw = allocBlock(bytes, XIP_CACHE_LINE_SIZE, true);
+	if (!raw) return nullptr;
+	xip_cache_clean_all();
+	auto *pixels = reinterpret_cast<Pixel *>(reinterpret_cast<std::uintptr_t>(raw) +
+	                                         (XIP_NOCACHE_NOALLOC_BASE - XIP_BASE));
+	return pixels;
+}
+
+extern "C" bool gea_display_swap_cleared(gea::framework::graphics::Canvas *owner, Pixel **pixels)
+{
+	if (owner != &gDisplayCanvas || *pixels != gFramebuffer || !gClearBuffer ||
+	    gClearedRows != kFrameHeight) return false;
+	gea::rp2350::panelSpanFlushComplete();
+	std::swap(gFramebuffer, gClearBuffer);
+	*pixels = gFramebuffer;
+	gClearedRows = 0;
+	return true;
+}
+
+extern "C" void gea_display_clear_idle(std::uint32_t pollUs)
+{
+	const auto budget = static_cast<std::uint32_t>(std::max(0, gFrameIntervalMs - 5)) * 1000;
+	while (gClearedRows < kFrameHeight && time_us_32() - pollUs < budget) {
+		const int rows = std::min(4, kFrameHeight - gClearedRows);
+		std::memset(gClearBuffer + gClearedRows * kFrameWidth, 0, rows * kFrameWidth * sizeof(Pixel));
+		gClearedRows += rows;
+	}
+}
+#endif
 int gFlushCalls = 0;
 int gFlushPixels = 0;
 int gBrightness = 100;
@@ -565,6 +612,22 @@ public:
 	}
 };
 
+// Map before clamping. In landscape the raw Y range is wider than the
+// logical height. Polling, both pointer IDs and Touchscreen::read agree.
+struct PanelContact {
+	int x;
+	int y;
+};
+
+PanelContact panelContact(int x, int y)
+{
+#ifdef GEA_RP2350_PANEL_MAP_TOUCH
+	gea::rp2350::panelMapTouch(x, y);
+#endif
+	return {std::clamp(x, 0, gea::rp2350::kPanelWidth - 1),
+	        std::clamp(y, 0, gea::rp2350::kPanelHeight - 1)};
+}
+
 Ft6336Bus gTouchBus;
 gea::chips::ft6336::ControllerCore gTouchCore;
 gea::platform::touch::Touchscreen::Observer gTouchObserver = nullptr;
@@ -601,7 +664,9 @@ void pollSyntheticDrag()
 		drag.lastStep = 0;
 		return;
 	}
-	if (step > drag.steps) {
+	// Coalesce intermediate moves under load, but deliver the requested
+	// endpoint once before Up even if replay exceeded the move interval.
+	if (step > drag.steps && gTouchX == drag.x2 && gTouchY == drag.y2) {
 		gTouchObserver(gea::platform::touch::Phase::Up, false, gTouchX, gTouchY);
 		gTouching = false;
 		drag.active = false;
@@ -1608,8 +1673,7 @@ void pollTouch()
 	for (int slot = 0; slot < 2; ++slot) {
 		const int i = records[slot];
 		if (i < 0) continue;
-		const int x = std::clamp(sample.x[i], 0, kPanelWidth - 1);
-		const int y = std::clamp(sample.y[i], 0, kPanelHeight - 1);
+		const auto [x, y] = panelContact(sample.x[i], sample.y[i]);
 		const Phase phase = ids[slot] < 0 ? Phase::Down : Phase::Move;
 		ids[slot] = sample.id[i];
 		int &lastX = slot ? secondX : gTouchX;
@@ -1633,6 +1697,15 @@ int scanoutRowToPhysical(int row)
 	if (gDisplayCanvas.scrollRegionH() > 0) return gDisplayCanvas.rowToPhysical(row);
 #endif
 	return row;
+}
+
+bool syntheticDragActive()
+{
+#if GEA_RP2350_HAS_TOUCH
+	return gSyntheticDrag.active;
+#else
+	return false;
+#endif
 }
 
 bool startSyntheticDrag(int x1, int y1, int x2, int y2, int steps, int delayMs)
@@ -1893,6 +1966,12 @@ bool Display::init()
 		const auto bytes = static_cast<std::size_t>(gea::rp2350::kPanelWidth) * gea::rp2350::kPanelHeight * sizeof(Pixel);
 #if GEA_RP2350_FRAMEBUFFER_IN_SRAM
 		gFramebuffer = gSramFramebuffer;
+#elif GEA_RP2350_STREAM_FRAMEBUFFER
+		static_assert(bytes % XIP_CACHE_LINE_SIZE == 0);
+		gFramebuffer = allocateDisplayBuffer(bytes);
+		if (!gFramebuffer) return false;
+		gClearBuffer = allocateDisplayBuffer(bytes);
+		if (gClearBuffer) std::memset(gClearBuffer, 0, bytes);
 #else
 		gFramebuffer = static_cast<Pixel *>(gea::framework::memory::Allocator::allocatePreferSpiram(bytes, alignof(Pixel)));
 		if (!gFramebuffer) return false;
@@ -2393,8 +2472,9 @@ int Touchscreen::read(int *x, int *y)
 	gea::chips::ft6336::TouchSample sample{};
 	const bool ok = gTouchCore.read(gTouchBus, sample);
 	if (ok && sample.touching) {
-		gTouchX = std::clamp(sample.x, 0, gea::rp2350::kPanelWidth - 1);
-		gTouchY = std::clamp(sample.y, 0, gea::rp2350::kPanelHeight - 1);
+		const auto point = panelContact(sample.x, sample.y);
+		gTouchX = point.x;
+		gTouchY = point.y;
 		gTouching = true;
 		if (x) *x = gTouchX;
 		if (y) *y = gTouchY;

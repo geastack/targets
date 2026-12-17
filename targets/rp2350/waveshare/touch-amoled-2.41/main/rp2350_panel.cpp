@@ -5,6 +5,12 @@
 #include "hardware/gpio.h"
 #include "hardware/pio.h"
 #include "hardware/xip_cache.h"
+#if GEA_RP2350_STREAM_FRAMEBUFFER
+#include "hardware/regs/addressmap.h"
+#include "hardware/structs/qmi.h"
+#include "hardware/structs/xip.h"
+#include <cstring>
+#endif
 #include "pico/stdlib.h"
 
 #include <algorithm>
@@ -19,14 +25,20 @@ constexpr int kPinCs = 9;
 constexpr int kPinSclk = 10;
 constexpr int kPinDio0 = 11;
 constexpr int kPinReset = 15;
-constexpr int kXGap = 16;
+constexpr int kXGap = kPanelLandscape ? 0 : 16;
+constexpr int kYGap = kPanelLandscape ? 16 : 0;
 constexpr int kDrawRounding = 2;
 constexpr float kQspiClockDiv = 1.0f;
 // PIO clock the panel bus was tuned at (sys_clk=200MHz, div=1.0 => 200MHz PIO,
 // ~100MHz SCLK). The divider is recomputed at init from the live clk_sys so the
 // wire speed stays pinned here even when the system is overclocked past 200MHz.
 constexpr float kQspiPioTargetHz = 200000000.0f;
-constexpr int kMaxDmaChunkRows = 64;
+// Preserve the two 57,600-byte staging buffers at either scan width.
+#ifndef GEA_RP2350_PANEL_CHUNK_ROWS
+#define GEA_RP2350_PANEL_CHUNK_ROWS (450 * 64 / kPanelWidth)
+#endif
+constexpr int kMaxDmaChunkRows = GEA_RP2350_PANEL_CHUNK_ROWS;
+static_assert(kMaxDmaChunkRows >= 2 && kMaxDmaChunkRows % 2 == 0);
 constexpr int kMaxDmaDepth = 2;
 
 struct QspiState {
@@ -36,7 +48,7 @@ struct QspiState {
 	dma_channel_config dmaConfig{};
 	bool ready = false;
 	int brightness = 100;
-	int flushRows = 64;
+	int flushRows = kMaxDmaChunkRows;
 	int flushDepth = 2;
 };
 
@@ -55,7 +67,7 @@ dma_channel_config gSpanWordConfig{};
 int gSpanStallCount = 0;
 
 QspiState gQspi;
-std::uint16_t gDmaChunk[kMaxDmaDepth][kPanelWidth * kMaxDmaChunkRows];
+alignas(4) std::uint16_t gDmaChunk[kMaxDmaDepth][kPanelWidth * kMaxDmaChunkRows];
 PanelFlushStats gFlushStats;
 
 #define qspi_4wire_data_wrap_target 0
@@ -87,6 +99,9 @@ void qspiProgramInit(PIO pio, uint sm, uint offset)
 	sm_config_set_sideset_pins(&config, kPinSclk);
 	sm_config_set_out_pins(&config, kPinDio0, 4);
 	sm_config_set_out_shift(&config, false, true, 8);
+#if GEA_RP2350_STREAM_FRAMEBUFFER
+	sm_config_set_fifo_join(&config, PIO_FIFO_JOIN_TX);
+#endif
 	for (uint pin = 0; pin < 4; ++pin) {
 		pio_gpio_init(pio, kPinDio0 + pin);
 	}
@@ -171,6 +186,8 @@ void setWindow(int x0, int y0, int x1Exclusive, int y1Exclusive)
 {
 	x0 += kXGap;
 	x1Exclusive += kXGap;
+	y0 += kYGap;
+	y1Exclusive += kYGap;
 
 	select();
 	writeRegister(0x2a);
@@ -245,6 +262,9 @@ void initRegisters()
 	writeCommandData(0x51, 0x00);
 	writeCommand(0x29);
 	sleep_ms(10);
+	// Waveshare's RM690B0 Rotate_90 sequence (2.41 V2 factory example).
+	// The controller consumes 600-pixel rows directly. No CPU transpose.
+	if constexpr (kPanelLandscape) writeCommandData(0x36, 0x30);
 	writeCommandData(0x51, 0xff);
 	sleep_ms(10);
 }
@@ -362,7 +382,12 @@ bool panelInit()
 	const uint offset = pio_add_program(gQspi.pio, &qspi_4wire_data_program);
 	qspiProgramInit(gQspi.pio, gQspi.sm, offset);
 
+#ifdef GEA_RP2350_PANEL_DMA_CHANNEL
+	gQspi.dma = GEA_RP2350_PANEL_DMA_CHANNEL;
+	dma_channel_claim(gQspi.dma);
+#else
 	gQspi.dma = dma_claim_unused_channel(true);
+#endif
 	gQspi.dmaConfig = dma_channel_get_default_config(gQspi.dma);
 	channel_config_set_transfer_data_size(&gQspi.dmaConfig, DMA_SIZE_8);
 	channel_config_set_read_increment(&gQspi.dmaConfig, true);
@@ -401,6 +426,7 @@ void panelSetFlushConfig(int rows, int depth)
 	if (depth > 0) gQspi.flushDepth = std::clamp(depth, 1, kMaxDmaDepth);
 }
 
+#ifdef GEA_RP2350_PANEL_HAS_VERTICAL_SCROLL
 void panelSetVerticalScroll(int startRow)
 {
 	panelSpanFlushComplete();
@@ -429,6 +455,93 @@ void panelSetVerticalScroll(int startRow)
 	writeQspiByte(static_cast<std::uint8_t>(startRow & 0xff));
 	deselect();
 }
+#endif
+
+#if GEA_RP2350_STREAM_FRAMEBUFFER
+void setPullThreshold(uint threshold);
+
+namespace {
+// The framebuffer lives exclusively in the uncached PSRAM window. Use
+// the XIP streaming FIFO so a read miss does not hold the shared DMA
+// read port while the other core is feeding time-critical peripherals.
+// Only the single-threaded, full-frame target owns this FIFO.
+bool readDisplayWords(const std::uint16_t *src, volatile void *dst, std::uint32_t words, bool tx)
+{
+	xip_ctrl_hw->stream_ctr = 0;
+	while (!(xip_ctrl_hw->stat & XIP_STAT_FIFO_EMPTY_BITS)) (void)xip_ctrl_hw->stream_fifo;
+	auto config = dma_channel_get_default_config(gQspi.dma);
+	channel_config_set_read_increment(&config, false);
+	channel_config_set_write_increment(&config, !tx);
+	channel_config_set_bswap(&config, tx);
+	channel_config_set_transfer_data_size(&config, DMA_SIZE_32);
+	channel_config_set_dreq(&config, DREQ_XIP_STREAM);
+	dma_channel_configure(gQspi.dma, &config, dst, reinterpret_cast<const void *>(XIP_AUX_BASE), words, true);
+	xip_ctrl_hw->stream_addr = reinterpret_cast<std::uintptr_t>(src) - (XIP_NOCACHE_NOALLOC_BASE - XIP_BASE);
+	xip_ctrl_hw->stream_ctr = words;
+
+	const auto start = time_us_32();
+	while (dma_channel_is_busy(gQspi.dma)) {
+		if (time_us_32() - start > 60000) {
+			xip_ctrl_hw->stream_ctr = 0;
+			dma_channel_abort(gQspi.dma);
+			return false;
+		}
+		tight_loop_contents();
+	}
+	if (!xip_ctrl_hw->stream_ctr) return true;
+	xip_ctrl_hw->stream_ctr = 0;
+	return false;
+}
+
+bool flushDisplayRows(const std::uint16_t *src, int first, int rows)
+{
+	static bool disabled = false, verified = false;
+	const auto address = reinterpret_cast<std::uintptr_t>(src);
+	constexpr auto psram = XIP_NOCACHE_NOALLOC_BASE + 0x01000000u;
+	if (disabled || rows < 2 || (address & 3u) || address - psram >= GEA_RP2350_PSRAM_SIZE_BYTES) return false;
+
+	// We pace by the source. Quad SDR reads must not outrun the PIO
+	// (two instructions per nibble). Overrun or timeout permanently
+	// returns to the staged path, starting with this very rectangle.
+	const auto divider = (qmi_hw->m[1].timing & QMI_M1_TIMING_CLKDIV_BITS) >> QMI_M1_TIMING_CLKDIV_LSB;
+	if (clock_get_hz(clk_sys) > divider * (kQspiPioTargetHz / 2)) return false;
+	if (!verified) {
+		const auto *probe = src + ((rows - 2) / 2) * kPanelWidth;
+		if (!readDisplayWords(probe, gDmaChunk[0], kPanelWidth, false) ||
+		    std::memcmp(probe, gDmaChunk[0], kPanelWidth * sizeof(std::uint32_t)) != 0) {
+			disabled = true;
+			return false;
+		}
+		verified = true;
+	}
+
+	const auto start = time_us_32();
+	setWindow(0, first, kPanelWidth, first + rows);
+	gFlushStats.setWindowUs += time_us_32() - start;
+	select();
+	writePixelRegister(0x2c);
+	waitQspiIdle();
+	setPullThreshold(0); // 32 bits
+	const auto overrun = 1u << (PIO_FDEBUG_TXOVER_LSB + gQspi.sm);
+	gQspi.pio->fdebug = overrun;
+	const auto txStart = time_us_32();
+	const bool ok = readDisplayWords(src, &gQspi.pio->txf[gQspi.sm], kPanelWidth * rows / 2, true);
+	waitQspiIdle();
+	setPullThreshold(8);
+	gpio_put(kPinCs, 1);
+	gFlushStats.txWaitUs += time_us_32() - txStart;
+	if (!ok || (gQspi.pio->fdebug & overrun)) {
+		disabled = true;
+		return false;
+	}
+	gFlushStats.callCount++;
+	gFlushStats.chunkCount++;
+	gFlushStats.pixelCount += kPanelWidth * rows;
+	gFlushStats.totalUs += time_us_32() - start;
+	return true;
+}
+}  // namespace
+#endif
 
 void panelFlushRect(const std::uint16_t *pixels, int stridePixels, int x0, int y0, int x1, int y1)
 {
@@ -443,6 +556,10 @@ void panelFlushRect(const std::uint16_t *pixels, int stridePixels, int x0, int y
 	roundMemoryWindow(&x0, &y0, &x1, &y1);
 
 	if (stridePixels == kPanelWidth) {
+#if GEA_RP2350_STREAM_FRAMEBUFFER
+		if (!x0 && x1 == kPanelWidth - 1 &&
+		    flushDisplayRows(pixels + y0 * kPanelWidth, y0, y1 - y0 + 1)) return;
+#endif
 		streamPreparedRect(x0, y0, x1, y1, rasterFramebufferChunk, const_cast<std::uint16_t *>(pixels));
 	} else {
 		const int width = x1 - x0 + 1;

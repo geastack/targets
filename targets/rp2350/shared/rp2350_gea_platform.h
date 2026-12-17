@@ -11,6 +11,7 @@ void pollButtons();
 void dispatchQueuedEvents();
 // Starts a GEADEV DRAG synthetic touch gesture; advanced frame-by-frame from
 // pollTouch(). Returns false if touch is unavailable or a drag is running.
+bool syntheticDragActive();
 bool startSyntheticDrag(int x1, int y1, int x2, int y2, int steps, int delayMs);
 // Maps a logical display row to its framebuffer row (identity unless the
 // software scroll register's circular remap is active). Lets GEADEV
