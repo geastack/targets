@@ -71,6 +71,7 @@ public:
 	// subscriptions are to go. Returns whether to post().
 	bool closeLocked(bool wasOpen)
 	{
+		++audience_;
 		const bool drop = links_.close();
 		if (wasOpen) forgetStored_ = true;
 		return wasOpen || drop;
@@ -78,7 +79,13 @@ public:
 
 	bool writeLocked(uint16_t conn, bool open) { return links_.write(conn, open); }
 	bool anySubscriberLocked() const { return links_.anySubscriber(); }
-	int subscriberListLocked(uint16_t (&out)[N]) const { return links_.subscriberList(out); }
+	// A send queued by the app belongs to the subscribers at submission.
+	// Even a newly subscribed link with the same handle is a different recipient.
+	uint32_t audienceLocked() const { return audience_; }
+	int subscriberListLocked(uint32_t audience, uint16_t (&out)[N]) const
+	{
+		return audience == audience_ ? links_.subscriberList(out) : 0;
+	}
 	bool droppingLocked(uint16_t conn) const { return links_.dropping(conn); }
 
 	// ---- host task ----
@@ -96,6 +103,7 @@ public:
 		// the same channel already): a restored subscription may be the closed
 		// app's, so it counts as made while closed.
 		const bool open = port_.openLocked() && !(restored && forgetStored_);
+		++audience_;
 		const Subscription result = links_.subscribe(conn, on, open, trusted);
 		port_.unlock();
 		if (result == Subscription::Drop) {
@@ -123,6 +131,7 @@ public:
 		// Its stored subscription is handled: forgetLink() is not to clean up
 		// for it again.
 		port_.lock();
+		++audience_;
 		links_.forget(conn);
 		port_.unlock();
 	}
@@ -135,6 +144,7 @@ public:
 	void forgetLink(uint16_t conn, uint16_t notify)
 	{
 		port_.lock();
+		++audience_;
 		const bool wasDropping = links_.forget(conn);
 		port_.unlock();
 		if (wasDropping && notify != 0) {
@@ -242,6 +252,7 @@ public:
 	uint16_t staleFrom() const { return staleFrom_; }
 
 private:
+	uint32_t audience_ = 0;
 	Port port_;
 	Links links_;
 	// Set by a close: the host task deletes the bonds' stored subscriptions to
