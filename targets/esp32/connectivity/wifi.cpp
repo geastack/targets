@@ -450,9 +450,13 @@ public:
     setCredentials(&wifiConfig, ssid.c_str(), password.c_str());
     if (!started_ && esp_wifi_start() == ESP_OK)
       started_ = true;
+    // The disconnect event must not start a reconnect to the old network:
+    // the driver rejects a new config while the station is connecting.
+    holdReconnect_ = true;
     ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_disconnect());
     ESP_ERROR_CHECK_WITHOUT_ABORT(
         esp_wifi_set_config(WIFI_IF_STA, &wifiConfig));
+    holdReconnect_ = false;
     ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_connect());
   }
 
@@ -473,8 +477,21 @@ public:
     scanConfig.scan_time.active.min = 100;
     scanConfig.scan_time.active.max = 300;
 
-    if (esp_wifi_scan_start(&scanConfig, false) == ESP_OK)
+    // A station that lost its network reconnects in a loop, and the driver
+    // refuses to scan while it is connecting. Pause the loop for the scan.
+    const bool reconnecting = !connected_ && ssid_[0] != '\0';
+    if (reconnecting) {
+      holdReconnect_ = true;
+      esp_wifi_disconnect();
+    }
+    if (esp_wifi_scan_start(&scanConfig, false) == ESP_OK) {
       scanning_ = true;
+      if (reconnecting)
+        connectAfterScan_ = true;
+    } else if (reconnecting) {
+      esp_wifi_connect();
+    }
+    holdReconnect_ = false;
   }
 
   bool scanning() const override { return scanning_ || scanPending_; }
@@ -548,7 +565,9 @@ private:
       if (enabled_)
         ESP_LOGW(kTag, "WiFi disconnected, retrying...");
       resetConnection();
-      if (enabled_ && ssid_[0] != '\0')
+      if (scanning_)
+        connectAfterScan_ = true;
+      else if (enabled_ && ssid_[0] != '\0' && !holdReconnect_)
         esp_wifi_connect();
     } else if (eventBase == IP_EVENT && eventId == IP_EVENT_STA_GOT_IP) {
       auto *event = static_cast<ip_event_got_ip_t *>(eventData);
@@ -936,6 +955,8 @@ private:
   bool scanning_ = false;
   bool scanPending_ = false;
   bool connectAfterScan_ = false;
+  // Set around a deliberate disconnect so its event does not reconnect.
+  std::atomic<bool> holdReconnect_{false};
   int scanCount_ = 0;
   char scanSsids_[kScanMax][33]{};
   int scanRssi_[kScanMax]{};
