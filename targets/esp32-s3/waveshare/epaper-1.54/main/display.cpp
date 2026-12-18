@@ -54,6 +54,15 @@ constexpr int kFullRefreshHardCapPartials = 240;
 // (animation / held button): switch to the fast partial waveform.
 constexpr std::int64_t kFastStreakWindowUs = 1000 * 1000;
 constexpr int kLutBytes = 159;
+// Per-pixel drive (Display.setEpaperRefreshConfig({ pixelDrive: true })): the
+// RAM planes carry drive masks instead of images, one-frame scans repeat while
+// any pixel still has pulses left, and the analog supply stays up between
+// scans. A pixel whose target changes gets this many ~20 ms pulses.
+constexpr int kDriveWords = kPackedBytes / 4;
+constexpr unsigned kDriveBlackPulses = 8;
+constexpr unsigned kDriveWhitePulses = 8;
+// A cleaning full refresh after this many scans, at the next idle moment.
+constexpr int kDriveCleanScans = 2400;
 
 // Waveshare 1.54" V2 (SSD1681) waveform LUTs, from the vendor BSP
 // (docs/scratch/ref-esp32-s3-epaper-154). 153 LUT bytes + gate/source voltage
@@ -276,12 +285,16 @@ public:
 		// esp_wifi_init succeed: WiFi needs a contiguous DMA-internal pool, and the
 		// 1-bit e-paper panel has no large display staging for reserveInternal to
 		// reclaim the way the AMOLED boards do.
-		if (!pendingPack_ || !txPack_) {
+		// The worker's snapshot of the newest packed frame (CPU-only, PSRAM).
+		frame_ = static_cast<uint8_t *>(
+			heap_caps_malloc(kPackedBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+		if (!pendingPack_ || !txPack_ || !frame_) {
 			ESP_LOGE(kTag, "packed frame alloc failed");
 			return false;
 		}
 		std::memset(pendingPack_, 0xff, kPackedBytes);
 		std::memset(txPack_, 0xff, kPackedBytes);
+		std::memset(frame_, 0xff, kPackedBytes);
 
 		if (!initPanel()) {
 			ESP_LOGE(kTag, "panel init failed");
@@ -568,7 +581,7 @@ private:
 	void setDc(int level) { gpio_set_level(gea::platform::board::display.dc, level); }
 	void setRst(int level) { gpio_set_level(gea::platform::board::display.reset, level); }
 
-	void waitBusy()
+	void waitBusy(int pollMs = 5)
 	{
 		// BUSY high = controller refreshing. Full refresh holds it ~1.5 s.
 		const std::int64_t deadline = esp_timer_get_time() + 5000000;
@@ -577,7 +590,7 @@ private:
 				ESP_LOGE(kTag, "BUSY stuck high >5s");
 				return;
 			}
-			vTaskDelay(pdMS_TO_TICKS(5));
+			vTaskDelay(std::max<TickType_t>(1, pdMS_TO_TICKS(pollMs)));
 		}
 	}
 
@@ -695,11 +708,13 @@ private:
 	// Vendor partial-LUT activation: the LUT write only lands after the
 	// display-option block + the 0x22=0xC0/0x20 analog re-enable — a bare
 	// 0x32 write mid-flight leaves the previously latched waveform running.
-	void activatePartialLut(const uint8_t *lut)
+	// pingPong=false (0x37 byte 5) stops the controller copying 0x24 into 0x26
+	// after each update; pixel drive supplies both planes itself.
+	void activatePartialLut(const uint8_t *lut, bool pingPong = true)
 	{
 		setLut(lut);
 		sendCommand(0x37);
-		const uint8_t otp[10] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00};
+		const uint8_t otp[10] = {0x00, 0x00, 0x00, 0x00, 0x00, static_cast<uint8_t>(pingPong ? 0x40 : 0x00), 0x00, 0x00, 0x00, 0x00};
 		for (int i = 0; i < 10; ++i) sendData(otp[i]);
 		sendCommand(0x3C);  // border waveform
 		sendData(0x80);
@@ -886,26 +901,250 @@ private:
 
 	void refreshLoop()
 	{
+		bool driving = false;
 		for (;;) {
-			ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+			// While pixel drive has pulses left, keep scanning without waiting.
+			ulTaskNotifyTake(pdTRUE, driving ? 0 : portMAX_DELAY);
 			for (;;) {
-				bool have = false;
 				xSemaphoreTake(packMutex_, portMAX_DELAY);
 				const uint32_t seq = pendingSeq_.load(std::memory_order_acquire);
-				if (seq != transmittedSeq_) {
-					std::memcpy(txPack_, pendingPack_, kPackedBytes);
+				const bool fresh = seq != transmittedSeq_;
+				if (fresh) {
+					std::memcpy(frame_, pendingPack_, kPackedBytes);
 					if (grayscaleEnabled_) std::memcpy(txPack26_, pendingPack26_, kPackedBytes);
 					txGrayscale_ = grayscaleEnabled_;
 					transmittedSeq_ = seq;
-					have = true;
 				}
+				const bool wantDrive = pixelDriveEnabled_ && !grayscaleEnabled_;
 				xSemaphoreGive(packMutex_);
-				if (!have) break;
 				refreshInFlight_.store(true, std::memory_order_release);
+				if (wantDrive || driveEntered_) {
+					driving = driveStep(wantDrive);
+					if (driveEntered_ || !standardDue_) {
+						refreshInFlight_.store(false, std::memory_order_release);
+						break;
+					}
+				} else if (!fresh) {
+					refreshInFlight_.store(false, std::memory_order_release);
+					break;
+				}
+				// Waveform path: the newest frame, or the one pixel drive left behind.
+				standardDue_ = false;
+				std::memcpy(txPack_, frame_, kPackedBytes);
 				transmitFrame();
 				refreshInFlight_.store(false, std::memory_order_release);
 			}
 		}
+	}
+
+	// --- per-pixel drive -----------------------------------------------------
+	//
+	// After PaperBoy (Zephray) and InkBoy's esp32-ws154 driver (kuslota, MIT):
+	// the two RAM planes hold drive masks, not images. With the reinforce rows
+	// of the partial LUT zeroed, a pixel's (0x26, 0x24) bits select HOLD (00,
+	// 11), drive white (01) or drive black (10). Each scan is one ~20 ms LUT
+	// frame; every pixel whose target changed is driven for its pulse budget,
+	// then held, so unchanged pixels never see a voltage.
+
+	struct DriveCounters {
+		// 4 bit-planes count 0..15 independently for 32 pixels at once.
+		std::uint32_t target[kDriveWords];
+		std::uint32_t count[4][kDriveWords];
+	};
+
+	// The vendor (or app) partial waveform cut to one active frame: no black or
+	// white reinforcement rows (bytes 1, 37), no 15-frame group 0 (byte 60) and
+	// no idle second phase in group 1 (byte 68).
+	void loadDriveLut()
+	{
+		uint8_t lut[kLutBytes];
+		std::memcpy(lut, partialLutBytes(), kLutBytes);
+		lut[1] = lut[37] = 0;
+		lut[60] = 0;
+		lut[68] = 0;
+		activatePartialLut(lut, false);
+		loadedPartialLut_ = PartialLut::Invalid;
+		driveLutLoaded_ = true;
+		analogOn_ = true;
+	}
+
+	void setAnalog(bool on)
+	{
+		sendCommand(0x22);
+		sendData(on ? 0xc0 : 0x03);
+		sendCommand(0x20);
+		waitBusy(1);
+		analogOn_ = on;
+	}
+
+	void seedDrive(const uint8_t *shown)
+	{
+		std::memcpy(drive_->target, shown, kPackedBytes);
+		std::memset(drive_->count, 0, sizeof(drive_->count));
+	}
+
+	// Restart the budget of every pixel whose target changed, then emit the
+	// masks of the pixels with pulses left. Returns how many are still driven.
+	unsigned prepareDrive(const uint8_t *target)
+	{
+		unsigned pending = 0;
+		for (int i = 0; i < kDriveWords; ++i) {
+			std::uint32_t next;
+			std::memcpy(&next, target + i * 4, 4);
+			const std::uint32_t changed = next ^ drive_->target[i];
+			std::uint32_t active = 0;
+			for (unsigned plane = 0; plane < 4; ++plane) {
+				std::uint32_t value = drive_->count[plane][i];
+				if (changed) {
+					const std::uint32_t budget = ((kDriveBlackPulses & (1u << plane)) ? ~next : 0) |
+					                             ((kDriveWhitePulses & (1u << plane)) ? next : 0);
+					value = (value & ~changed) | (budget & changed);
+					drive_->count[plane][i] = value;
+				}
+				active |= value;
+			}
+			drive_->target[i] = next;
+			const std::uint32_t black = active & ~next;
+			const std::uint32_t white = active & next;
+			std::memcpy(driveBlack_ + i * 4, &black, 4);
+			std::memcpy(driveWhite_ + i * 4, &white, 4);
+			pending += static_cast<unsigned>(__builtin_popcount(active));
+		}
+		return pending;
+	}
+
+	// Every pixel gets its full budget toward the color it already shows, which
+	// clears the gray that short drives leave behind, without a flashing refresh.
+	void redriveAll()
+	{
+		for (int i = 0; i < kDriveWords; ++i) {
+			const std::uint32_t next = drive_->target[i];
+			for (unsigned plane = 0; plane < 4; ++plane)
+				drive_->count[plane][i] = ((kDriveBlackPulses & (1u << plane)) ? ~next : 0) |
+				                          ((kDriveWhitePulses & (1u << plane)) ? next : 0);
+		}
+	}
+
+	// Count one delivered pulse off every driven pixel.
+	void completeDrive()
+	{
+		for (int i = 0; i < kDriveWords; ++i) {
+			std::uint32_t black, white;
+			std::memcpy(&black, driveBlack_ + i * 4, 4);
+			std::memcpy(&white, driveWhite_ + i * 4, 4);
+			std::uint32_t borrow = black | white;
+			for (unsigned plane = 0; plane < 4; ++plane) {
+				const std::uint32_t old = drive_->count[plane][i];
+				drive_->count[plane][i] = old ^ borrow;
+				borrow &= ~old;
+			}
+		}
+	}
+
+	// One scan: masks into 0x26 (black) and 0x24 (white) through the DMA
+	// staging buffer, then a display-only update with the analog supply up.
+	void scanMasks(const uint8_t *black, const uint8_t *white)
+	{
+		const std::int64_t started = esp_timer_get_time();
+		std::memcpy(txPack_, black, kPackedBytes);
+		writeRam(0x26, txPack_);
+		std::memcpy(txPack_, white, kPackedBytes);
+		writeRam(0x24, txPack_);
+		const std::int64_t busyStarted = esp_timer_get_time();
+		sendCommand(0x22);
+		sendData(0x0c);
+		sendCommand(0x20);
+		waitBusy(1);
+		const std::int64_t ended = esp_timer_get_time();
+		driveLogBusyUs_ += ended - busyStarted;
+		driveLogScanUs_ += ended - started;
+		if (++driveLogScans_ >= 64) {
+			ESP_LOGI(kTag, "pixel drive: 64 scans avg %d ms (busy %d ms)",
+			         static_cast<int>(driveLogScanUs_ / 64000), static_cast<int>(driveLogBusyUs_ / 64000));
+			driveLogScans_ = 0;
+			driveLogScanUs_ = driveLogBusyUs_ = 0;
+		}
+	}
+
+	// The full (flashing) refresh of txPack_, then the vendor partial waveform.
+	void fullRefresh()
+	{
+		panelInitFull();
+		writeRam(0x24, txPack_);
+		turnOnDisplayFull();
+		writeRam(0x24, txPack_);
+		writeRam(0x26, txPack_);
+		turnOnDisplayFull();
+		hardwareReset();
+		waitBusy();
+		activatePartialLut(partialLutBytes());
+		loadedPartialLut_ = PartialLut::Standard;
+		partialsSinceFull_ = 0;
+	}
+
+	// Returns true while pixels still have pulses to deliver.
+	bool driveStep(bool wantDrive)
+	{
+		if (!driveEntered_) {
+			if (panelMode_ != PanelMode::BlackWhite) reinitBlackWhite();
+			// txPack_ still holds the last frame the waveform path showed.
+			seedDrive(txPack_);
+			driveEntered_ = true;
+			driveLutLoaded_ = false;
+			analogOn_ = false;
+			holdEndingDue_ = false;
+		}
+		if (forceFullRefresh_.exchange(false, std::memory_order_acq_rel)) {
+			std::memcpy(txPack_, frame_, kPackedBytes);
+			fullRefresh();
+			seedDrive(frame_);
+			driveLutLoaded_ = false;
+			analogOn_ = true;
+			holdEndingDue_ = false;
+			driveScans_ = 0;
+		}
+		if (redriveDue_.exchange(false, std::memory_order_acq_rel)) redriveAll();
+		const unsigned pending = prepareDrive(frame_);
+		if (pending == 0) {
+			if (holdEndingDue_) {
+				// One all-HOLD scan lets the waveform end cleanly.
+				std::memset(driveBlack_, 0, kPackedBytes);
+				std::memset(driveWhite_, 0, kPackedBytes);
+				scanMasks(driveBlack_, driveWhite_);
+				holdEndingDue_ = false;
+			}
+			if (analogOn_) setAnalog(false);
+			if (driveScans_ >= kDriveCleanScans) {
+				forceFullRefresh_.store(true, std::memory_order_release);
+				return true;
+			}
+			if (!wantDrive) exitDrive();
+			return false;
+		}
+		if (!driveLutLoaded_) loadDriveLut();
+		else if (!analogOn_) setAnalog(true);
+		scanMasks(driveBlack_, driveWhite_);
+		completeDrive();
+		holdEndingDue_ = true;
+		driveScans_++;
+		return true;
+	}
+
+	// Back to the waveform path without a flash: both planes get the image the
+	// panel shows, so the vendor partial diffs against it again.
+	void exitDrive()
+	{
+		std::memcpy(txPack_, drive_->target, kPackedBytes);
+		activatePartialLut(partialLutBytes());
+		loadedPartialLut_ = PartialLut::Standard;
+		writeRam(0x26, txPack_);
+		writeRam(0x24, txPack_);
+		driveEntered_ = false;
+		driveLutLoaded_ = false;
+		standardDue_ = std::memcmp(frame_, txPack_, kPackedBytes) != 0;
+		// activatePartialLut raised the analog supply; a standard update drops it.
+		if (!standardDue_) setAnalog(false);
+		ESP_LOGI(kTag, "pixel drive off");
 	}
 
 	enum class PartialLut : uint8_t { Standard, Fast, Invalid };
@@ -952,6 +1191,12 @@ public:
 	void requestFullRefresh()
 	{
 		if (!init()) return;
+		// Under pixel drive a clean re-drives every pixel instead: no flash.
+		if (pixelDriveEnabled_ && !grayscaleEnabled_) {
+			redriveDue_.store(true, std::memory_order_release);
+			requestRefresh();
+			return;
+		}
 		forceFullRefresh_.store(true, std::memory_order_release);
 		requestRefresh();
 	}
@@ -989,6 +1234,37 @@ public:
 			forceFullRefresh_.store(true, std::memory_order_release);
 			requestRefresh();
 		}
+	}
+
+	// Toggle per-pixel drive (see driveStep). The counters and masks (~35 KB)
+	// live in PSRAM and are allocated on the first enable. Turning it off
+	// finishes the pulses in flight, then returns to the waveform path without
+	// a flash. Ignored while grayscale is on.
+	void setPixelDrive(bool enabled)
+	{
+		if (enabled && !drive_) {
+			drive_ = static_cast<DriveCounters *>(
+				heap_caps_calloc(1, sizeof(DriveCounters), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+			driveBlack_ = static_cast<uint8_t *>(
+				heap_caps_malloc(kPackedBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+			driveWhite_ = static_cast<uint8_t *>(
+				heap_caps_malloc(kPackedBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+			if (!drive_ || !driveBlack_ || !driveWhite_) {
+				ESP_LOGE(kTag, "pixel drive alloc failed; staying on the waveform path");
+				heap_caps_free(drive_);
+				heap_caps_free(driveBlack_);
+				heap_caps_free(driveWhite_);
+				drive_ = nullptr;
+				driveBlack_ = driveWhite_ = nullptr;
+				return;
+			}
+		}
+		xSemaphoreTake(packMutex_, portMAX_DELAY);
+		const bool changed = pixelDriveEnabled_ != enabled;
+		pixelDriveEnabled_ = enabled;
+		xSemaphoreGive(packMutex_);
+		ESP_LOGI(kTag, "pixel drive %s", enabled ? "on" : "off");
+		if (changed && refreshTask_) xTaskNotifyGive(refreshTask_);
 	}
 
 private:
@@ -1067,17 +1343,7 @@ private:
 		if (dueFull) {
 			// Anti-ghosting flash: full-waveform refresh of the current frame,
 			// re-seed both RAM planes, then back to the partial LUT.
-			panelInitFull();
-			writeRam(0x24, txPack_);
-			turnOnDisplayFull();
-			writeRam(0x24, txPack_);
-			writeRam(0x26, txPack_);
-			turnOnDisplayFull();
-			hardwareReset();
-			waitBusy();
-			activatePartialLut(partialLutBytes());
-			loadedPartialLut_ = PartialLut::Standard;
-			partialsSinceFull_ = 0;
+			fullRefresh();
 		} else {
 			const PartialLut want = fastStreak ? PartialLut::Fast : PartialLut::Standard;
 			if (want != loadedPartialLut_) {
@@ -1121,6 +1387,21 @@ private:
 	uint8_t *txPack_ = nullptr;
 	uint8_t *pendingPack26_ = nullptr;
 	uint8_t *txPack26_ = nullptr;
+	uint8_t *frame_ = nullptr;  // refresh worker only
+	// Per-pixel drive; the worker owns all of it except pixelDriveEnabled_.
+	DriveCounters *drive_ = nullptr;
+	uint8_t *driveBlack_ = nullptr;
+	uint8_t *driveWhite_ = nullptr;
+	bool pixelDriveEnabled_ = false;  // guarded by packMutex_
+	bool driveEntered_ = false;
+	bool driveLutLoaded_ = false;
+	bool analogOn_ = false;
+	bool holdEndingDue_ = false;
+	bool standardDue_ = false;
+	int driveScans_ = 0;
+	int driveLogScans_ = 0;
+	std::int64_t driveLogScanUs_ = 0;
+	std::int64_t driveLogBusyUs_ = 0;
 	std::uint16_t *backgroundCache_ = nullptr;
 	std::uint16_t *backdropCache_ = nullptr;
 	TaskHandle_t refreshTask_ = nullptr;
@@ -1146,6 +1427,7 @@ private:
 	bool hasCustomPartialLut_ = false;
 	bool hasCustomFastLut_ = false;
 	std::atomic<bool> forceFullRefresh_{false};
+	std::atomic<bool> redriveDue_{false};
 	bool backgroundCacheAttempted_ = false;
 	bool backdropCacheAttempted_ = false;
 	bool initialized_ = false;
@@ -1179,6 +1461,11 @@ extern "C" void gea_epaper_full_refresh(void)
 extern "C" void gea_epaper_set_grayscale(int enabled)
 {
 	gea::platform::esp32_s3_epaper::display::DisplayBackend::instance().setGrayscale(enabled != 0);
+}
+
+extern "C" void gea_epaper_set_pixel_drive(int enabled)
+{
+	gea::platform::esp32_s3_epaper::display::DisplayBackend::instance().setPixelDrive(enabled != 0);
 }
 
 extern "C" std::uint16_t *gea_bg_cache(int *cap_px)
