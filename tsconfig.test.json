@@ -1,0 +1,10 @@
+{
+  "compilerOptions": {
+    "strict": true,
+    "target": "ES2022",
+    "module": "NodeNext",
+    "types": ["node"],
+    "noEmit": true
+  },
+  "include": ["targets/**/test/*.mts"]
+}
