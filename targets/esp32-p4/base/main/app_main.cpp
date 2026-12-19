@@ -19,6 +19,9 @@
 namespace gea::targets::esp32::wifi {
 void registerDriver();
 }
+namespace gea::targets::esp32::ethernet {
+void registerDriver();
+}
 
 // Registers the platform camera backend (host/camera.cpp) with the runtime's
 // board-independent <camera> preview seam. Forward-declared here for the same
@@ -172,6 +175,7 @@ extern "C" void app_main(void)
 #ifndef GEA_EMBEDDED_WIFI_DISABLED
 	gea::targets::esp32::wifi::registerDriver();
 #endif
+	gea::targets::esp32::ethernet::registerDriver();
 
 	// Wire the microSD card as the persistent file-cache backend (used by the
 	// runtime image host's loadFile/writeFile — e.g. the maps OSM tile cache).
