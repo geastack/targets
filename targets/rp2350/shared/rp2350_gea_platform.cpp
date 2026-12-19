@@ -2396,6 +2396,7 @@ void DisplayBackend::setEpaperRefreshConfig(double, double, double, const std::v
 void DisplayBackend::epaperFullRefresh() {}
 void DisplayBackend::setEpaperGrayscale(bool) {}
 void DisplayBackend::setEpaperPixelDrive(bool) {}
+void DisplayBackend::setEpaperPixelDriveCleaning(double, double) {}
 double DisplayBackend::nativeWidth() { return static_cast<double>(detail::DisplayOrientationState::nativeWidth()); }
 double DisplayBackend::nativeHeight() { return static_cast<double>(detail::DisplayOrientationState::nativeHeight()); }
 std::string DisplayBackend::orientation() { return detail::DisplayOrientationState::orientationString(); }
