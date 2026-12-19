@@ -6,5 +6,5 @@
     "types": ["node"],
     "noEmit": true
   },
-  "include": ["targets/**/test/*.mts"]
+  "include": ["targets/**/test/*.mts", "targets/cmake/*.mts", "targets/esp32/ldgen-cache.mts"]
 }

@@ -1,0 +1,4 @@
+#!/bin/sh
+# Generated from targets/esp32/python-ldgen-shim.sh.in: ESP-IDF's Python steps
+# start here. ldgen-cache.mts does the routing (see its header).
+exec node "@GEA_LDGEN_CACHE_SCRIPT@" "@GEA_LDGEN_REAL_PYTHON@" "$@"

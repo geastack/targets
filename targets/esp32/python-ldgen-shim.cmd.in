@@ -1,0 +1,4 @@
+@rem Generated from targets/esp32/python-ldgen-shim.cmd.in: ESP-IDF's Python steps
+@rem start here. ldgen-cache.mts does the routing (see its header).
+@node "@GEA_LDGEN_CACHE_SCRIPT@" "@GEA_LDGEN_REAL_PYTHON@" %*
+@exit /b %errorlevel%
