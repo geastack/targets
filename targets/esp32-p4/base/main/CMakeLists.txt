@@ -459,6 +459,13 @@ if(DEFINED ENV{GEA_EMBEDDED_HEAP_DIAGNOSTICS_LOG})
     set(GEA_EMBEDDED_HEAP_DIAGNOSTICS_LOG_VALUE "$ENV{GEA_EMBEDDED_HEAP_DIAGNOSTICS_LOG}")
 endif()
 
+# The framework's Ethernet adapter is real only on a board with a wired port;
+# on every other board it is a constant and its callers' wired branches are
+# not built.
+if(GEA_CUSTOM_TARGET_HAS_ETHERNET)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE GEA_EMBEDDED_ETHERNET=1)
+endif()
+
 target_compile_definitions(${COMPONENT_LIB} PRIVATE
     ${GEA_P4_BOARD_DEFINITIONS}
     GEA_STORAGE_SPIFFS=1
