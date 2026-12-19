@@ -359,6 +359,8 @@ idf_component_register(
         # calls resolve to esp_wifi_remote (C6 over esp_hosted SDIO). Native-only
         # osi_funcs stack-bump is guarded by CONFIG_SOC_WIFI_SUPPORTED inside.
         "${GEA_EMBEDDED_ROOT}/targets/esp32/connectivity/wifi.cpp"
+        # The wired port, on a board whose definition has one; an empty registration elsewhere.
+        "${GEA_EMBEDDED_ROOT}/targets/esp32/connectivity/ethernet.cpp"
         # @geastack framework C/C++ sources — single source of truth: @geastack/core/gea_sources.sh
         # (resolved via node_modules, shared with the web build).
         ${GEA_FW_APP_SENSITIVE_SOURCES}
@@ -403,6 +405,7 @@ idf_component_register(
         esp_event
         # WiFi: esp_wifi for the esp_wifi.h API headers; on P4 the implementation
         # is provided by esp_wifi_remote (esp_hosted SDIO link to the onboard C6).
+        esp_eth
         esp_wifi
         esp_wifi_remote
         esp_hosted

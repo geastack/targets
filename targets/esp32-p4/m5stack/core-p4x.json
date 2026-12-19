@@ -128,6 +128,24 @@
     "ota_0": { "type": "app", "subtype": "ota_0", "offset": "0x20000", "size": "0x7f0000" },
     "ota_1": { "type": "app", "subtype": "ota_1", "offset": "0x810000", "size": "0x7f0000" }
   },
+  "_ethernet": "10/100 Ethernet on the P4's own MAC: an IP101 PHY at address 1 on RMII, clocking the MAC from its 50MHz oscillator on GPIO32, reset on GPIO52, powered from the L3B rail. Pins per M5Stack's factory firmware (m5_corep4_pinmap.h, p4_ethernet_init.c).",
+  "ethernet": {
+    "interface": "rmii",
+    "phy": "ip101",
+    "phyAddress": 1,
+    "pins": {
+      "mdc": 31,
+      "mdio": 36,
+      "refClock": 32,
+      "txEnable": 33,
+      "txd0": 41,
+      "txd1": 35,
+      "crsDv": 28,
+      "rxd0": 29,
+      "rxd1": 30,
+      "reset": 52
+    }
+  },
   "_wireless": "The optional ESP32-C6 add-on on SDIO slot 1, 4-bit at 40MHz: CLK 43, CMD 44, D0-D3 45-48, reset 42 (active high), per M5Stack's factory sdkconfig.",
   "wireless": {
     "coprocessor": "esp32c6",

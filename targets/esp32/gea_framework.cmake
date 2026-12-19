@@ -62,6 +62,8 @@ if(GEA_EMBEDDED_APP)
     set(GEA_EMBEDDED_APP_NATIVE_SOURCE_RELS "")
     if(GEA_EMBEDDED_APP_META_LENGTH GREATER 3)
         list(SUBLIST GEA_EMBEDDED_APP_META_LIST 3 -1 GEA_EMBEDDED_APP_NATIVE_SOURCE_RELS)
+        # Objective-C sources are an app's Apple side; no ESP32 toolchain compiles them.
+        list(FILTER GEA_EMBEDDED_APP_NATIVE_SOURCE_RELS EXCLUDE REGEX "\\.mm?$")
     endif()
     if(NOT IS_ABSOLUTE "${GEA_EMBEDDED_APP_DIR}")
         message(FATAL_ERROR "GEA_EMBEDDED_APP_META must start with the app's absolute directory (got '${GEA_EMBEDDED_APP_DIR}')")

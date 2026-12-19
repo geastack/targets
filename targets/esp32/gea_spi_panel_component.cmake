@@ -584,6 +584,18 @@ endif()
 if(GEA_EMBEDDED_TARGET_FONT_ATLAS_BITS)
     list(APPEND _GEA_PANEL_FONT_ARGS --font-atlas-bits ${GEA_EMBEDDED_TARGET_FONT_ATLAS_BITS})
 endif()
+# GEA_EMBEDDED_TTF_RUNTIME_FONTS=1 in gea.defines: the firmware carries its
+# fonts as TrueType files and rasterizes each size when it is first drawn,
+# instead of baking an atlas per size the stylesheet names. For an app whose
+# sizes and fonts are not known at build time (a document viewer, a browser).
+# The define reaches the engine like every app define; the generator needs the
+# matching flag so it embeds the files.
+set(_GEA_RUNTIME_FONT_ARGS "")
+foreach(_GEA_APP_DEFINE IN LISTS GEA_EMBEDDED_APP_DEFINES)
+    if(_GEA_APP_DEFINE MATCHES "^GEA_EMBEDDED_TTF_RUNTIME_FONTS(=[1-9][0-9]*)?$")
+        set(_GEA_RUNTIME_FONT_ARGS --runtime-ttf-fonts)
+    endif()
+endforeach()
 file(GLOB_RECURSE _GEATSC_DIST_SRCS CONFIGURE_DEPENDS
     "${GEA_COMPILER}/dist/*.js"
     "${GEA_COMPILER}/dist/targets/cpp/runtime/*.cpp"
@@ -602,6 +614,7 @@ add_custom_command(
             --font-viewport-height ${GEA_EMBEDDED_TARGET_DISPLAY_HEIGHT}
             --font-device-pixel-ratio ${GEA_EMBEDDED_CSS_DEVICE_PIXEL_RATIO}
             ${_GEA_PANEL_FONT_ARGS}
+            ${_GEA_RUNTIME_FONT_ARGS}
             --pixel-panel-endian ${GEA_EMBEDDED_TARGET_PIXEL_PANEL_ENDIAN}
             --gea-ir-backend
             # Stylesheet registration as a function app_main calls at boot (and the
