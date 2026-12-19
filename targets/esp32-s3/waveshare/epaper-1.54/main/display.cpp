@@ -61,8 +61,12 @@ constexpr int kLutBytes = 159;
 constexpr int kDriveWords = kPackedBytes / 4;
 constexpr unsigned kDriveBlackPulses = 8;
 constexpr unsigned kDriveWhitePulses = 8;
-// A cleaning full refresh after this many scans, at the next idle moment.
+// Cleaning full refresh, counted in scans since the last full refresh: at the
+// next idle moment after kDriveCleanScans, or mid-animation at
+// kDriveHardCapScans. Apps retune both (0 = off) through
+// Display.setEpaperRefreshConfig({ pixelDriveCleanScans, pixelDriveHardCapScans }).
 constexpr int kDriveCleanScans = 2400;
+constexpr int kDriveHardCapScans = 7200;
 
 // Waveshare 1.54" V2 (SSD1681) waveform LUTs, from the vendor BSP
 // (docs/scratch/ref-esp32-s3-epaper-154). 153 LUT bytes + gate/source voltage
@@ -286,6 +290,10 @@ public:
 		// 1-bit e-paper panel has no large display staging for reserveInternal to
 		// reclaim the way the AMOLED boards do.
 		// The worker's snapshot of the newest packed frame (CPU-only, PSRAM).
+		// 5 KB for the display's lifetime, pixel drive on or off: drive scans
+		// many times per frame while pendingPack_ keeps changing, and one copy
+		// path keeps the worker simple. PSRAM is plentiful here; the scarce
+		// pool is the DMA-capable internal RAM, which this does not touch.
 		frame_ = static_cast<uint8_t *>(
 			heap_caps_malloc(kPackedBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
 		if (!pendingPack_ || !txPack_ || !frame_) {
@@ -588,6 +596,7 @@ private:
 		while (gpio_get_level(gea::platform::board::display.busy) == 1) {
 			if (esp_timer_get_time() > deadline) {
 				ESP_LOGE(kTag, "BUSY stuck high >5s");
+				transportFailed_ = true;
 				return;
 			}
 			vTaskDelay(std::max<TickType_t>(1, pdMS_TO_TICKS(pollMs)));
@@ -599,7 +608,7 @@ private:
 		spi_transaction_t t = {};
 		t.length = 8;
 		t.tx_buffer = &data;
-		ESP_ERROR_CHECK_WITHOUT_ABORT(spi_device_polling_transmit(spi_, &t));
+		if (ESP_ERROR_CHECK_WITHOUT_ABORT(spi_device_polling_transmit(spi_, &t)) != ESP_OK) transportFailed_ = true;
 	}
 
 	void sendCommand(uint8_t command)
@@ -625,7 +634,7 @@ private:
 		spi_transaction_t t = {};
 		t.length = static_cast<std::size_t>(len) * 8;
 		t.tx_buffer = data;
-		ESP_ERROR_CHECK_WITHOUT_ABORT(spi_device_polling_transmit(spi_, &t));
+		if (ESP_ERROR_CHECK_WITHOUT_ABORT(spi_device_polling_transmit(spi_, &t)) != ESP_OK) transportFailed_ = true;
 		setCs(1);
 	}
 
@@ -917,6 +926,8 @@ private:
 				}
 				const bool wantDrive = pixelDriveEnabled_ && !grayscaleEnabled_;
 				xSemaphoreGive(packMutex_);
+				if (!wantDrive && redriveDue_.exchange(false, std::memory_order_acq_rel))
+					forceFullRefresh_.store(true, std::memory_order_release);
 				refreshInFlight_.store(true, std::memory_order_release);
 				if (wantDrive || driveEntered_) {
 					driving = driveStep(wantDrive);
@@ -958,7 +969,9 @@ private:
 	void loadDriveLut()
 	{
 		uint8_t lut[kLutBytes];
+		xSemaphoreTake(packMutex_, portMAX_DELAY);
 		std::memcpy(lut, partialLutBytes(), kLutBytes);
+		xSemaphoreGive(packMutex_);
 		lut[1] = lut[37] = 0;
 		lut[60] = 0;
 		lut[68] = 0;
@@ -1043,8 +1056,10 @@ private:
 
 	// One scan: masks into 0x26 (black) and 0x24 (white) through the DMA
 	// staging buffer, then a display-only update with the analog supply up.
-	void scanMasks(const uint8_t *black, const uint8_t *white)
+	// False when an SPI write failed or BUSY timed out.
+	bool scanMasks(const uint8_t *black, const uint8_t *white)
 	{
+		transportFailed_ = false;
 		const std::int64_t started = esp_timer_get_time();
 		std::memcpy(txPack_, black, kPackedBytes);
 		writeRam(0x26, txPack_);
@@ -1059,11 +1074,12 @@ private:
 		driveLogBusyUs_ += ended - busyStarted;
 		driveLogScanUs_ += ended - started;
 		if (++driveLogScans_ >= 64) {
-			ESP_LOGI(kTag, "pixel drive: 64 scans avg %d ms (busy %d ms)",
+			ESP_LOGD(kTag, "pixel drive: 64 scans avg %d ms (busy %d ms)",
 			         static_cast<int>(driveLogScanUs_ / 64000), static_cast<int>(driveLogBusyUs_ / 64000));
 			driveLogScans_ = 0;
 			driveLogScanUs_ = driveLogBusyUs_ = 0;
 		}
+		return !transportFailed_;
 	}
 
 	// The full (flashing) refresh of txPack_, then the vendor partial waveform.
@@ -1080,6 +1096,7 @@ private:
 		activatePartialLut(partialLutBytes());
 		loadedPartialLut_ = PartialLut::Standard;
 		partialsSinceFull_ = 0;
+		driveScans_ = 0;
 	}
 
 	// Returns true while pixels still have pulses to deliver.
@@ -1091,42 +1108,64 @@ private:
 			seedDrive(txPack_);
 			driveEntered_ = true;
 			driveLutLoaded_ = false;
-			analogOn_ = false;
-			holdEndingDue_ = false;
-		}
-		if (forceFullRefresh_.exchange(false, std::memory_order_acq_rel)) {
-			std::memcpy(txPack_, frame_, kPackedBytes);
-			fullRefresh();
-			seedDrive(frame_);
-			driveLutLoaded_ = false;
+			// The waveform path leaves the analog supply up: activatePartialLut
+			// enables it and partial updates (0x22 = 0xCF) never disable it.
 			analogOn_ = true;
 			holdEndingDue_ = false;
-			driveScans_ = 0;
 		}
-		if (redriveDue_.exchange(false, std::memory_order_acq_rel)) redriveAll();
-		const unsigned pending = prepareDrive(frame_);
+		if (driveLutStale_.exchange(false, std::memory_order_acq_rel)) driveLutLoaded_ = false;
+		// Once drive is off, finish only the pulses already owned. New frames,
+		// cleaning and grayscale wait for the waveform path after exitDrive.
+		if (wantDrive) {
+			if (forceFullRefresh_.exchange(false, std::memory_order_acq_rel)) {
+				std::memcpy(txPack_, frame_, kPackedBytes);
+				fullRefresh();
+				seedDrive(frame_);
+				driveLutLoaded_ = false;
+				analogOn_ = true;
+				holdEndingDue_ = false;
+			}
+			if (redriveDue_.exchange(false, std::memory_order_acq_rel)) redriveAll();
+		}
+		const unsigned pending = prepareDrive(wantDrive ? frame_ : reinterpret_cast<const uint8_t *>(drive_->target));
 		if (pending == 0) {
 			if (holdEndingDue_) {
 				// One all-HOLD scan lets the waveform end cleanly.
 				std::memset(driveBlack_, 0, kPackedBytes);
 				std::memset(driveWhite_, 0, kPackedBytes);
-				scanMasks(driveBlack_, driveWhite_);
 				holdEndingDue_ = false;
+				if (!scanMasks(driveBlack_, driveWhite_)) return scanFailed();
 			}
 			if (analogOn_) setAnalog(false);
-			if (driveScans_ >= kDriveCleanScans) {
+			const int cleanScans = driveCleanScans_.load(std::memory_order_relaxed);
+			if (wantDrive && cleanScans > 0 && driveScans_ >= cleanScans) {
 				forceFullRefresh_.store(true, std::memory_order_release);
 				return true;
 			}
 			if (!wantDrive) exitDrive();
 			return false;
 		}
+		const int hardCapScans = driveHardCapScans_.load(std::memory_order_relaxed);
+		if (wantDrive && hardCapScans > 0 && driveScans_ >= hardCapScans) {
+			forceFullRefresh_.store(true, std::memory_order_release);
+			return true;
+		}
 		if (!driveLutLoaded_) loadDriveLut();
 		else if (!analogOn_) setAnalog(true);
-		scanMasks(driveBlack_, driveWhite_);
+		if (!scanMasks(driveBlack_, driveWhite_)) return scanFailed();
 		completeDrive();
 		holdEndingDue_ = true;
 		driveScans_++;
+		return true;
+	}
+
+	// A scan that did not reach the panel leaves it in an unknown state: drop
+	// the budgets instead of charging them, and rebuild with a full refresh,
+	// in drive or, once drive is off, on the waveform path after exitDrive.
+	bool scanFailed()
+	{
+		std::memset(drive_->count, 0, sizeof(drive_->count));
+		forceFullRefresh_.store(true, std::memory_order_release);
 		return true;
 	}
 
@@ -1141,7 +1180,11 @@ private:
 		writeRam(0x24, txPack_);
 		driveEntered_ = false;
 		driveLutLoaded_ = false;
-		standardDue_ = std::memcmp(frame_, txPack_, kPackedBytes) != 0;
+		// The waveform path takes the newest frame if it differs, or if a full
+		// refresh is waiting for it (setGrayscale requests one, so a pending
+		// gray frame always goes out).
+		standardDue_ = forceFullRefresh_.load(std::memory_order_acquire) ||
+		               std::memcmp(frame_, txPack_, kPackedBytes) != 0;
 		// activatePartialLut raised the analog supply; a standard update drops it.
 		if (!standardDue_) setAnalog(false);
 		ESP_LOGI(kTag, "pixel drive off");
@@ -1178,7 +1221,10 @@ public:
 		lutsChanged |= applyCustomLut(partialLut, partialLutLen, customPartialLut_, hasCustomPartialLut_, "partialLut");
 		lutsChanged |= applyCustomLut(fastLut, fastLutLen, customFastLut_, hasCustomFastLut_, "fastLut");
 		// Force the worker to re-activate whatever waveform applies next.
-		if (lutsChanged) loadedPartialLut_ = PartialLut::Invalid;
+		if (lutsChanged) {
+			loadedPartialLut_ = PartialLut::Invalid;
+			driveLutStale_.store(true, std::memory_order_release);
+		}
 		xSemaphoreGive(packMutex_);
 		ESP_LOGI(kTag,
 		         "refresh config: fullEvery=%d hardCap=%d fastWindowMs=%lld customPartial=%d customFast=%d",
@@ -1237,9 +1283,10 @@ public:
 	}
 
 	// Toggle per-pixel drive (see driveStep). The counters and masks (~35 KB)
-	// live in PSRAM and are allocated on the first enable. Turning it off
-	// finishes the pulses in flight, then returns to the waveform path without
-	// a flash. Ignored while grayscale is on.
+	// live in PSRAM, are allocated on the first enable and kept until reboot,
+	// so toggling never fragments the heap. Turning it off finishes the pulses
+	// in flight, then returns to the waveform path without a flash. Ignored
+	// while grayscale is on.
 	void setPixelDrive(bool enabled)
 	{
 		if (enabled && !drive_) {
@@ -1265,6 +1312,15 @@ public:
 		xSemaphoreGive(packMutex_);
 		ESP_LOGI(kTag, "pixel drive %s", enabled ? "on" : "off");
 		if (changed && refreshTask_) xTaskNotifyGive(refreshTask_);
+	}
+
+	// Pixel drive's cleaning thresholds in scans: < 0 keeps, 0 turns off.
+	void setPixelDriveCleaning(int cleanScans, int hardCapScans)
+	{
+		if (cleanScans >= 0) driveCleanScans_.store(cleanScans, std::memory_order_relaxed);
+		if (hardCapScans >= 0) driveHardCapScans_.store(hardCapScans, std::memory_order_relaxed);
+		ESP_LOGI(kTag, "pixel drive cleaning: clean=%d hardCap=%d scans",
+		         driveCleanScans_.load(std::memory_order_relaxed), driveHardCapScans_.load(std::memory_order_relaxed));
 	}
 
 private:
@@ -1399,6 +1455,10 @@ private:
 	bool holdEndingDue_ = false;
 	bool standardDue_ = false;
 	int driveScans_ = 0;
+	bool transportFailed_ = false;  // refresh worker only
+	std::atomic<bool> driveLutStale_{false};
+	std::atomic<int> driveCleanScans_{kDriveCleanScans};
+	std::atomic<int> driveHardCapScans_{kDriveHardCapScans};
 	int driveLogScans_ = 0;
 	std::int64_t driveLogScanUs_ = 0;
 	std::int64_t driveLogBusyUs_ = 0;
@@ -1466,6 +1526,11 @@ extern "C" void gea_epaper_set_grayscale(int enabled)
 extern "C" void gea_epaper_set_pixel_drive(int enabled)
 {
 	gea::platform::esp32_s3_epaper::display::DisplayBackend::instance().setPixelDrive(enabled != 0);
+}
+
+extern "C" void gea_epaper_set_pixel_drive_cleaning(int clean_scans, int hard_cap_scans)
+{
+	gea::platform::esp32_s3_epaper::display::DisplayBackend::instance().setPixelDriveCleaning(clean_scans, hard_cap_scans);
 }
 
 extern "C" std::uint16_t *gea_bg_cache(int *cap_px)
