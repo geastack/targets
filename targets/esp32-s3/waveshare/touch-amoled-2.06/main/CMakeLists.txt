@@ -422,28 +422,39 @@ if(GEA_APP_CANVAS_ONLY)
     set(GEA_FW_CXX_SOURCES_FOR_APP
         "${GEA_ENGINE}/ui/canvas_element.cpp"
         "${GEA_ENGINE}/canvas.cpp"
+        # The canvas present path retains and releases the images it draws.
+        "${GEA_ENGINE}/image_store.cpp"
         "${GEA_ENGINE}/bitmap_font.cpp"
         "${GEA_ENGINE}/rasterized_font.cpp"
         "${GEA_CORE}/app_frame_perf.cpp"
         "${GEA_CORE}/runtime.cpp"
+        # gea_app_entry drains a loaded program and runs worker callbacks.
+        "${GEA_CORE}/program.cpp"
+        "${GEA_HOST}/host/worker.cpp"
         "${GEA_CORE}/events.cpp"
         "${GEA_HOST}/host/timers.cpp"
         "${GEA_HOST}/host/display.cpp"
     )
-    set(GEA_FW_C_SOURCES_FOR_APP "")
+    set(GEA_FW_C_SOURCES_FOR_APP "${GEA_ENGINE}/vendor/AnimatedGIF/AnimatedGIF.c")
 endif()
 
 # The BOOT button reports to a system shell when one is installed (host/system.h).
 set(GEA_BOARD_LAUNCHER_BUTTON_SOURCES "launcher_button.cpp")
 
+# The I2C bus serves the board's own drivers (touch, PMIC, sensors), which a
+# canvas-only app does not link, and the app-facing I2C host (device_io.cpp),
+# which gea_framework.cmake links only for apps that use I2C or Power. It is
+# NC-tolerant, so a board without I2C still boots.
+if(NOT GEA_APP_CANVAS_ONLY OR NOT DEFINED GEA_EMBEDDED_CAPABILITY_DEVICE_IO OR GEA_EMBEDDED_CAPABILITY_DEVICE_IO)
+    list(APPEND GEA_EMBEDDED_BOARD_SOURCES "${GEA_EMBEDDED_ROOT}/targets/esp32/board/i2c.cpp")
+endif()
 if(NOT GEA_APP_CANVAS_ONLY)
-    # i2c.cpp, launcher_button.cpp and sdcard_mount.cpp are already NC-tolerant:
-    # each checks GPIO_NUM_NC and declines to bring its peripheral up, so a board
+    # launcher_button.cpp and sdcard_mount.cpp are already NC-tolerant: each
+    # checks GPIO_NUM_NC and declines to bring its peripheral up, so a board
     # that has none of them compiles and boots without special-casing. touch.cpp
     # is not — it binds the FT3168 controller directly — so a board with no
     # `chips.touch` takes the no-op Touchscreen instead.
     list(APPEND GEA_EMBEDDED_BOARD_SOURCES
-        "${GEA_EMBEDDED_ROOT}/targets/esp32/board/i2c.cpp"
         ${GEA_BOARD_LAUNCHER_BUTTON_SOURCES}
         "sdcard_mount.cpp"
     )
