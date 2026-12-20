@@ -1,5 +1,38 @@
 {
   "version": 1,
+  "clockProfiles": {
+    "esp32": {
+      "defaults": { "cpu": 240, "psram": 40, "flash": 40 },
+      "experimental": [{ "psram": 80, "flash": 80 }]
+    },
+    "s3": {
+      "defaults": { "cpu": 240, "psram": 80, "flash": 80 },
+      "experimental": [{ "psram": 120, "flash": 120 }]
+    },
+    "s3-qemu": {
+      "defaults": { "cpu": 240, "psram": 80, "flash": 80 }
+    },
+    "p4-base": {
+      "defaults": { "cpu": 360, "psram": 200, "flash": 40 },
+      "experimental": [{ "cpu": 400 }]
+    },
+    "p4": {
+      "defaults": { "cpu": 360, "psram": 200, "flash": 80 },
+      "experimental": [{ "cpu": 400 }]
+    },
+    "p4-v3": {
+      "defaults": { "cpu": 400, "psram": 200, "flash": 80 },
+      "experimental": [{ "psram": 250 }]
+    },
+    "s31": {
+      "defaults": { "cpu": 320, "psram": 250, "flash": 80 }
+    },
+    "rp2350": {
+      "defaults": { "cpu": 150 },
+      "legacy": { "cpu": 300 },
+      "regulatorMillivolts": { "300": 1200 }
+    }
+  },
   "platforms": {
     "esp32": {
       "supported": [
@@ -350,6 +383,7 @@
     },
     "esp32-s3-touch-amoled-2.06": {
       "overclock": {
+        "flashMode": "qio",
         "defaults": { "cpu": 240, "psram": 80, "flash": 80, "display": 80 },
         "tested": { "cpu": 240, "psram": 120, "flash": 120, "display": 80 }
       },
