@@ -1,7 +1,8 @@
 // Run the production refresh worker and pixel-drive code against a simulated
 // SSD1681: SPI writes, BUSY and FreeRTOS are doubles, the drive logic is the
 // board's own source. Covers the mode transitions, analog power, LUT reloads,
-// BUSY timeouts and the cleaning cadence.
+// BUSY timeouts, failed drive setup, recovery and exit, a panel that keeps
+// failing, and the cleaning cadence.
 import assert from 'node:assert/strict'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
@@ -25,6 +26,7 @@ const worker = between(display, '\t// --- refresh worker', '\tenum class Partial
 const modes = between(display, '\tenum class PartialLut', '\npublic:')
 const setters = between(display, '\tvoid setRefreshConfig(', '\nprivate:\n\tstatic bool applyCustomLut')
 const luts = between(display, '\tstatic bool applyCustomLut', '\n\t// 4-level grayscale refresh')
+const transmit = between(display, '\tvoid transmitFrame()', '\n\tvoid take()')
 const members = between(display, '\tSemaphoreHandle_t mutex_ = nullptr;', '\n};\n\n}  // namespace gea::platform::esp32_s3_epaper::display')
 
 const fixture = `
@@ -68,7 +70,7 @@ namespace gea::framework::display_present { struct Frame {}; }
 namespace platform_display {
 constexpr int kNativeWidth = 200;
 constexpr int kNativeHeight = 200;
-struct DisplayFlushPerfStats {};
+struct DisplayFlushPerfStats { std::int64_t txUs = 0, totalUs = 0; int chunkCount = 0, callCount = 0, pixelCount = 0; };
 }  // namespace platform_display
 namespace present = gea::framework::display_present;
 struct Stop {};
@@ -84,14 +86,25 @@ struct Panel {
   std::uint8_t command = 0, option = 0;
   int scans = 0, scanAttempts = 0, failScan = -1, failFrom = -1;
   int fulls = 0, partials = 0, grays = 0, driveLutLoads = 0;
+  // Fail the next N LUT activations, analog enables or power-downs, RAM
+  // writes or full refreshes.
+  int failLuts = 0, failAnalogOn = 0, failAnalogOff = 0, failWrites = 0, failFulls = 0;
+  bool fullBroken = false;
   std::uint8_t driveLut[kLutBytes]{};
   std::vector<std::uint8_t> ram24 = std::vector<std::uint8_t>(kPackedBytes, 0xff);
   std::vector<std::uint8_t> ram26 = std::vector<std::uint8_t>(kPackedBytes, 0xff);
   std::vector<int> black = std::vector<int>(kMaxPixels), white = std::vector<int>(kMaxPixels);
   std::vector<std::uint8_t> shown, shown26;
   void update() {
-    if (option == 0xc0) analog = true;
-    else if (option == 0x03) analog = false;
+    if (option == 0xc0) {
+      if (failAnalogOn > 0) { --failAnalogOn; busyLevel = 1; return; }
+      analog = true;
+    }
+    // A power-down whose BUSY sticks may still have dropped the supply.
+    else if (option == 0x03) {
+      analog = false;
+      if (failAnalogOff > 0) { --failAnalogOff; busyLevel = 1; }
+    }
     else if (option == 0x0c) {
       assert(analog);
       if (++scanAttempts == failScan || (failFrom > 0 && scanAttempts >= failFrom)) { busyLevel = 1; return; }
@@ -140,38 +153,43 @@ struct DisplayBackend {
   }
   void sendData(std::uint8_t d) { if (panel.command == 0x22) panel.option = d; }
   void writeRam(std::uint8_t reg, const std::uint8_t *packed) {
+    if (panel.failWrites > 0) { --panel.failWrites; transportFailed_ = true; return; }
     std::memcpy((reg == 0x26 ? panel.ram26 : panel.ram24).data(), packed, kPackedBytes);
   }
   void activatePartialLut(const std::uint8_t *lut, bool pingPong = true) {
+    if (panel.failLuts > 0) { --panel.failLuts; transportFailed_ = true; return; }
     panel.analog = true;
     if (!pingPong) {
       ++panel.driveLutLoads;
       std::memcpy(panel.driveLut, lut, kLutBytes);
     }
   }
-  void panelInitFull() { ++panel.fulls; }
-  void turnOnDisplayFull() { panel.analog = false; panel.shown.assign(txPack_, txPack_ + kPackedBytes); }
-  void hardwareReset() {}
-  void transmitFrame() {
-    if (txGrayscale_) {
-      forceFullRefresh_.exchange(false, std::memory_order_acq_rel);
-      panelMode_ = PanelMode::Gray;
-      ++panel.grays;
-      panel.analog = false;
-      panel.shown.assign(txPack_, txPack_ + kPackedBytes);
-      panel.shown26.assign(txPack26_, txPack26_ + kPackedBytes);
-      return;
-    }
-    if (panelMode_ != PanelMode::BlackWhite) reinitBlackWhite();
-    if (forceFullRefresh_.exchange(false, std::memory_order_acq_rel)) {
-      fullRefresh();
-      return;
-    }
-    ++panel.partials;
-    panel.analog = true;
-    writeRam(0x24, txPack_);
+  void panelInitFull() {
+    ++panel.fulls;
+    panel.fullBroken = panel.failFulls > 0 && panel.failFulls--;
+  }
+  void turnOnDisplayFull() {
+    if (panel.fullBroken) { transportFailed_ = true; return; }
+    panel.analog = false;
     panel.shown.assign(txPack_, txPack_ + kPackedBytes);
   }
+  // A controller reset releases BUSY.
+  void hardwareReset() { busyLevel = 0; }
+  void transmitGrayFrame(std::int64_t) {
+    forceFullRefresh_.exchange(false, std::memory_order_acq_rel);
+    panelMode_ = PanelMode::Gray;
+    ++panel.grays;
+    panel.analog = false;
+    panel.shown.assign(txPack_, txPack_ + kPackedBytes);
+    panel.shown26.assign(txPack26_, txPack26_ + kPackedBytes);
+  }
+  // A partial update shows plane 0x24.
+  void turnOnDisplayPartial() {
+    ++panel.partials;
+    panel.analog = true;
+    panel.shown = panel.ram24;
+  }
+${transmit}
 ${waitBusy}
 ${worker}
 ${modes}
@@ -326,6 +344,114 @@ void drainWithFailingScans() {
   assert(panel.fulls == 1 && panel.shown == d.app);
 }
 
+// A drive LUT that did not load charges no pulse, and the panel is rebuilt.
+void driveLutFailure() {
+  auto &d = fresh();
+  d.setPixelDrive(true);
+  settle();
+  d.setPixel(123, false);
+  d.requestRefresh();
+  panel.failLuts = 1;
+  settle();
+  assert(panel.pulses() == 0);
+  assert(panel.fulls == 1 && panel.shown == d.app && !panel.analog);
+}
+
+// An analog enable that timed out charges no pulse, and the panel is rebuilt.
+void analogEnableFailure() {
+  auto &d = fresh();
+  d.setPixelDrive(true);
+  settle();
+  d.setPixel(5, false);
+  d.requestRefresh();
+  settle();
+  assert(panel.black[5] == 8 && !panel.analog);
+  d.setPixel(6, false);
+  d.requestRefresh();
+  panel.failAnalogOn = 1;
+  settle();
+  assert(panel.black[6] == 0 && panel.pulses() == 8);
+  assert(panel.fulls == 1 && panel.shown == d.app && !panel.analog);
+}
+
+// A panel whose scans and recoveries keep failing gets kDriveMaxFailures tries,
+// is left powered down, gets one more per new frame, and recovers once it
+// answers again.
+void persistentFailure() {
+  auto &d = fresh();
+  d.setPixelDrive(true);
+  settle();
+  d.setPixel(9, false);
+  d.requestRefresh();
+  panel.failFrom = panel.scanAttempts + 1;
+  panel.failFulls = 1000;
+  settle();
+  assert(panel.fulls == kDriveMaxFailures - 1 && !panel.analog);
+  d.setPixel(10, false);
+  d.requestRefresh();
+  settle();
+  assert(panel.fulls == kDriveMaxFailures && !panel.analog);
+  panel.failFrom = -1;
+  panel.failFulls = 0;
+  d.setPixel(11, false);
+  d.requestRefresh();
+  settle();
+  assert(panel.fulls == kDriveMaxFailures + 1 && panel.shown == d.app && !panel.analog);
+  // The recovery cleared the failure count: one more failed scan is retried at once.
+  d.setPixel(12, false);
+  d.requestRefresh();
+  panel.failScan = panel.scanAttempts + 1;
+  settle();
+  assert(panel.fulls == kDriveMaxFailures + 2 && panel.shown == d.app);
+  d.setPixel(13, false);
+  d.requestRefresh();
+  settle();
+  assert(panel.black[13] == 8 && !panel.analog);
+}
+
+// A power-down that timed out after the supply dropped: the next pulse raises
+// it again instead of scanning unpowered.
+void analogOffFailure() {
+  auto &d = fresh();
+  d.setPixelDrive(true);
+  settle();
+  d.setPixel(5, false);
+  d.requestRefresh();
+  panel.failAnalogOff = 1;
+  settle();
+  assert(panel.black[5] == 8 && !panel.analog);
+  d.setPixel(6, false);
+  d.requestRefresh();
+  settle();
+  assert(panel.black[6] == 8 && panel.driveLutLoads == 2 && !panel.analog);
+}
+
+// A drive exit whose planes did not reach the panel ends in a full refresh,
+// not a partial that diffs against unknown planes; if that refresh fails too,
+// the next frame is a full refresh again.
+void exitFailure() {
+  for (const bool rebuildFails : {false, true}) {
+    auto &d = fresh();
+    d.setPixelDrive(true);
+    settle();
+    d.setPixel(3, false);
+    d.requestRefresh();
+    settle();
+    d.setPixelDrive(false);
+    panel.failWrites = 1;
+    panel.failFulls = rebuildFails ? 1 : 0;
+    settle();
+    assert(!d.driveEntered_ && panel.fulls == 1);
+    if (rebuildFails) {
+      d.setPixel(4, false);
+      d.requestRefresh();
+      settle();
+      assert(panel.fulls == 2);
+    }
+    assert(panel.partials == 0 && panel.shown == d.app);
+  }
+}
+
 void animate(DisplayBackend &d, int scans) {
   run([&](int tick, bool) {
     d.setPixel(0, tick & 1);
@@ -383,6 +509,11 @@ int main() {
   busyTimeout();
   holdScanTimeout();
   drainWithFailingScans();
+  driveLutFailure();
+  analogEnableFailure();
+  persistentFailure();
+  analogOffFailure();
+  exitFailure();
   cleaningCadence();
   redriveAtDisable();
 }
@@ -398,7 +529,7 @@ function compileAndRun(name, source) {
   return spawnSync(binary, [], { encoding: 'utf8', timeout: 60000 })
 }
 
-test('pixel drive transitions, power, LUT, timeouts and cleaning', () => {
+test('pixel drive transitions, power, LUT, timeouts, failures and cleaning', () => {
   const run = compileAndRun('pixel-drive', fixture)
   assert.equal(run.status, 0, run.stderr || String(run.error))
 })
@@ -410,9 +541,17 @@ for (const [name, from, to] of [
   ['drive consumes the grayscale refresh', '\t\tif (wantDrive) {\n\t\t\tif (forceFullRefresh_', '\t\tif (true) {\n\t\t\tif (forceFullRefresh_'],
   ['pending full refresh dropped on exit', 'standardDue_ = forceFullRefresh_.load(std::memory_order_acquire) ||', 'standardDue_ ='],
   ['drive LUT not invalidated', 'driveLutStale_.store(true, std::memory_order_release);', ''],
-  ['BUSY timeout charged as a pulse', 'if (!scanMasks(driveBlack_, driveWhite_)) return scanFailed();\n\t\tcompleteDrive();', 'scanMasks(driveBlack_, driveWhite_);\n\t\tcompleteDrive();'],
-  ['failed drain scan retried forever', '\t\tstd::memset(drive_->count, 0, sizeof(drive_->count));\n\t\tforceFullRefresh_', '\t\tforceFullRefresh_'],
-  ['failed HOLD scan waits for the next frame', 'if (!scanMasks(driveBlack_, driveWhite_)) return scanFailed();\n\t\t\t}', 'if (!scanMasks(driveBlack_, driveWhite_)) forceFullRefresh_.store(true, std::memory_order_release);\n\t\t\t}'],
+  ['BUSY timeout charged as a pulse', 'if (!ready || !scanMasks(driveBlack_, driveWhite_)) return driveFailed(wantDrive);', 'if (!ready) return driveFailed(wantDrive);\n\t\tscanMasks(driveBlack_, driveWhite_);'],
+  ['failed drain scan retried forever', '\t\tstd::memset(drive_->count, 0, sizeof(drive_->count));\n\t\tdriveLutLoaded_ = false;', '\t\tdriveLutLoaded_ = false;'],
+  ['failed HOLD scan waits for the next frame', 'if (!scanMasks(driveBlack_, driveWhite_)) return driveFailed(wantDrive);\n\t\t\t\tdriveFailures_ = 0;\n\t\t\t}', 'if (!scanMasks(driveBlack_, driveWhite_)) forceFullRefresh_.store(true, std::memory_order_release);\n\t\t\t\tdriveFailures_ = 0;\n\t\t\t}'],
+  ['drive LUT failure reset before the pulse', 'const bool ready = driveLutLoaded_ ? analogOn_ || setAnalog(true) : loadDriveLut();', 'const bool ready = (driveLutLoaded_ ? analogOn_ || setAnalog(true) : loadDriveLut()) || true;'],
+  ['analog enable failure ignored', 'analogOn_ || setAnalog(true) :', 'analogOn_ || (setAnalog(true), true) :'],
+  ['failed recovery trusted', 'if (!fullRefresh()) return driveFailed(wantDrive);', 'fullRefresh();'],
+  ['failing panel retried forever', 'if (!wantDrive || ++driveFailures_ < kDriveMaxFailures) return true;', 'if (true) return true;'],
+  ['failed power-down trusted', '\t\t\tanalogOn_ = true;\n\t\t\tdriveLutLoaded_ = false;\n\t\t\treturn false;', '\t\t\treturn false;'],
+  ['failed waveform rebuild replaced by a partial', 'if (!fullRefresh()) forceFullRefresh_.store(true, std::memory_order_release);', 'fullRefresh();'],
+  ['recovery keeps the failure count', '\t\t\t\tholdEndingDue_ = false;\n\t\t\t\tdriveFailures_ = 0;', '\t\t\t\tholdEndingDue_ = false;'],
+  ['failed exit not rebuilt', 'if (transportFailed_) forceFullRefresh_.store(true, std::memory_order_release);\n\t\tloadedPartialLut_', 'loadedPartialLut_'],
   ['BUSY timeout not reported', 'transportFailed_ = true;\n\t\t\t\treturn;', 'return;'],
   ['no hard cap on cleaning', 'if (wantDrive && hardCapScans > 0', 'if (false && hardCapScans > 0'],
   ['redrive left pending at disable', 'if (!wantDrive && redriveDue_.exchange', 'if (false && redriveDue_.exchange'],
