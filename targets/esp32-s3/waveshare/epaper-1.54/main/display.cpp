@@ -1221,10 +1221,10 @@ private:
 		loadedPartialLut_ = PartialLut::Invalid;
 		driveEntered_ = false;
 		driveLutLoaded_ = false;
-		// The waveform path takes the newest frame if it differs, or if a full
-		// refresh is waiting for it (setGrayscale requests one, so a pending
-		// gray frame always goes out).
-		standardDue_ = forceFullRefresh_.load(std::memory_order_acquire) ||
+		// The waveform path takes the newest frame if it differs, if a full
+		// refresh is waiting for it, or if it is a gray frame: drive showed only
+		// its B/W plane, and a drive step can consume setGrayscale's refresh.
+		standardDue_ = txGrayscale_ || forceFullRefresh_.load(std::memory_order_acquire) ||
 		               std::memcmp(frame_, txPack_, kPackedBytes) != 0;
 		ESP_LOGI(kTag, "pixel drive off");
 	}
