@@ -51,7 +51,11 @@ For rated operation set `CONFIG_GEA_T190_LCD_OVERCLOCK=n` in the app's
 
 ## Radio
 
-Boot runs a bounded receive-only channel activity check. Missing hardware
+The build includes RadioLib and the SX1262 driver automatically when the app
+uses `LoRa` or `LoRaWAN`. No app name or radio setting is required. Other apps
+skip radio initialization and report `radio=disabled` in BOARDINFO.
+
+With the driver included, boot runs a bounded receive-only channel activity check. Missing hardware
 leaves LoRa unavailable and the rest of the board operational. Raw and secure
 peers should share the same modulation settings. Each radio chooses
 its own transmit power. Only transmit with
@@ -143,7 +147,8 @@ an app event with RSSI in dBm and SNR in dB. Raw RX has one buffered
 packet slot, so bursts can drop packets if the app thread is busy. Each mode supports one handler. A new subscription
 replaces the previous one. Unsubscribe when leaving the screen.
 
-For custom modulation, native code may take exclusive ownership of the
+For native-only custom modulation, include `"RadioLib"` in
+`gea.targets.esp32.componentRequires`. Native code may take exclusive ownership of the
 SX1262 through `gea::platform::t190::radio()` in `t190.h`. Do not mix
 native ownership with either TypeScript interface.
 
@@ -360,7 +365,7 @@ Deep sleep restarts the app. A timer or a wake-capable pin is required.
 The default wake level is low (USER on GPIO21). Release the button before
 sleep. With both sources, either can wake the board. USB disconnects during
 sleep. Close any active LoRa or LoRaWAN session first. Shutdown puts
-the panel to sleep and disables the external rail. With a radio present, shutdown
+the panel to sleep and disables the external rail. With the radio initialized, shutdown
 requires a radio sleep hook and fails if it is unavailable or refuses sleep.
 
 Panel sleep turns off the backlight and puts the controller into sleep mode. Wake restores the selected brightness and redraws the framebuffer.

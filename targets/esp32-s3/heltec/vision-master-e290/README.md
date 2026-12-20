@@ -57,7 +57,9 @@ Calculate its completion rate as `1000 * (frames - 1) / span_ms` for two
 or more frames. This measures controller completion, not optical contrast.
 
 The two Vision Masters use the same [LoRa, secure P2P and LoRaWAN APIs](../vision-master-t190/README.md#radio).
-The shared driver starts with receive-only CAD. Attach a matching antenna
+Using `LoRa` or `LoRaWAN` automatically includes RadioLib and the shared driver,
+which starts with receive-only CAD. Apps using neither API skip the radio probe
+and report `radio=disabled` in BOARDINFO. Attach a matching antenna
 before transmitting. For the garden example, see the examples workspace
 under `apps/lora-garden-sensor`.
 
