@@ -2395,8 +2395,10 @@ void DisplayBackend::setFlushConfig(double rows, double depth) { gea::platform::
 void DisplayBackend::setEpaperRefreshConfig(double, double, double, const std::vector<std::uint8_t> &, bool, const std::vector<std::uint8_t> &, bool) {}
 void DisplayBackend::epaperFullRefresh() {}
 void DisplayBackend::setEpaperGrayscale(bool) {}
+#if defined(GEA_HOST_HAS_EPAPER_PIXEL_DRIVE) && GEA_HOST_HAS_EPAPER_PIXEL_DRIVE
 void DisplayBackend::setEpaperPixelDrive(bool) {}
 void DisplayBackend::setEpaperPixelDriveCleaning(double, double) {}
+#endif
 double DisplayBackend::nativeWidth() { return static_cast<double>(detail::DisplayOrientationState::nativeWidth()); }
 double DisplayBackend::nativeHeight() { return static_cast<double>(detail::DisplayOrientationState::nativeHeight()); }
 std::string DisplayBackend::orientation() { return detail::DisplayOrientationState::orientationString(); }
