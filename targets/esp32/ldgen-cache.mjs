@@ -22,44 +22,32 @@
 // the routing below is the same on every OS: ldgen goes through the cache,
 // any other Python step runs unchanged, stdio and exit code included.
 //
-// usage: node ldgen-cache.mts <python> [python arguments...]
+// usage: node ldgen-cache.mjs <python> [python arguments...]
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 
-interface LibraryEntry {
-  readonly size: number
-  readonly mtimeMs: number
-  readonly ino: number
-  readonly names: string
-}
-
-interface Result {
-  readonly code: number
-  readonly stdout: string
-}
-
-function run(command: string, args: readonly string[], capture: boolean): Promise<Result> {
+function run(command, args, capture) {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, {
       env: { ...process.env, LC_ALL: 'C' },
       stdio: capture ? ['ignore', 'pipe', 'inherit'] : 'inherit',
     })
-    const chunks: Buffer[] = []
-    child.stdout?.on('data', (chunk: Buffer) => chunks.push(chunk))
+    const chunks = []
+    child.stdout?.on('data', chunk => chunks.push(chunk))
     child.on('error', reject)
     child.on('close', (code) => resolve({ code: code ?? 1, stdout: Buffer.concat(chunks).toString('utf8') }))
   })
 }
 
-async function inParallel<T, R>(items: readonly T[], limit: number, work: (item: T) => Promise<R>): Promise<R[]> {
-  const results: R[] = new Array<R>(items.length)
+async function inParallel(items, limit, work) {
+  const results = new Array(items.length)
   let next = 0
-  const worker = async (): Promise<void> => {
+  const worker = async () => {
     while (next < items.length) {
       const index = next++
-      results[index] = await work(items[index] as T)
+      results[index] = await work(items[index])
     }
   }
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker))
@@ -68,7 +56,7 @@ async function inParallel<T, R>(items: readonly T[], limit: number, work: (item:
 
 // The names ldgen parses out of `objdump -h`: each object's header line and
 // each section name, in order.
-function sectionNames(dump: string): string {
+function sectionNames(dump) {
   const hash = createHash('sha256')
   for (const line of dump.split('\n')) {
     if (/^\S.*:\s+file format /.test(line)) hash.update(`O ${line.slice(0, line.indexOf(':'))}\n`)
@@ -80,7 +68,7 @@ function sectionNames(dump: string): string {
   return hash.digest('hex')
 }
 
-function fileHash(hash: ReturnType<typeof createHash>, label: string, file: string): void {
+function fileHash(hash, label, file) {
   hash.update(`\0${label}\0${file}\0`)
   try {
     hash.update(fs.readFileSync(file))
@@ -90,19 +78,19 @@ function fileHash(hash: ReturnType<typeof createHash>, label: string, file: stri
 }
 
 const [python = '', ...pythonArgs] = process.argv.slice(2)
-if (python === '') throw new Error('usage: ldgen-cache.mts <python> [python arguments...]')
+if (python === '') throw new Error('usage: ldgen-cache.mjs <python> [python arguments...]')
 const ldgen = pythonArgs[0] ?? ''
 const args = pythonArgs.slice(1)
-const passThrough = (): Promise<number> => run(python, pythonArgs, false).then((result) => result.code)
+const passThrough = () => run(python, pythonArgs, false).then((result) => result.code)
 const isLdgen = ldgen.replace(/\\/g, '/').endsWith('/tools/ldgen/ldgen.py')
 // Set once the real ldgen has been started, so a failure after that is not
 // answered by running it a second time.
 let ldgenStarted = false
 
-async function main(): Promise<number> {
-  const options = new Map<string, string>()
+async function main() {
+  const options = new Map()
   for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index] as string
+    const arg = args[index]
     // --check-mapping is the only option without a value; a run that asks for
     // the mapping check is left to ldgen alone.
     if (arg === '--check-mapping' || !arg.startsWith('--')) {
@@ -128,13 +116,13 @@ async function main(): Promise<number> {
   const libraries = fs.readFileSync(librariesFile, 'utf8').split('\n').map((line) => line.trim()).filter((line) => line !== '')
   const unique = [...new Set(libraries)]
 
-  let known: Record<string, LibraryEntry> = {}
+  let known = {}
   try {
-    known = JSON.parse(fs.readFileSync(indexFile, 'utf8')) as Record<string, LibraryEntry>
+    known = JSON.parse(fs.readFileSync(indexFile, 'utf8'))
   } catch {
     known = {}
   }
-  const entries = await inParallel(unique, 8, async (library): Promise<[string, LibraryEntry]> => {
+  const entries = await inParallel(unique, 8, async (library) => {
     const stat = fs.statSync(library)
     const previous = known[library]
     if (previous && previous.size === stat.size && previous.mtimeMs === stat.mtimeMs && previous.ino === stat.ino) return [library, previous]
@@ -142,7 +130,7 @@ async function main(): Promise<number> {
     if (dump.code !== 0) throw new Error(`${objdump} -h ${library} failed (${dump.code})`)
     return [library, { size: stat.size, mtimeMs: stat.mtimeMs, ino: stat.ino, names: sectionNames(dump.stdout) }]
   })
-  const index: Record<string, LibraryEntry> = Object.fromEntries(entries)
+  const index = Object.fromEntries(entries)
   fs.writeFileSync(indexFile, JSON.stringify(index))
 
   const hash = createHash('sha256')
@@ -187,7 +175,7 @@ async function main(): Promise<number> {
 // A failure of the cache itself never fails the build: ldgen runs as it would
 // without it.
 ;(isLdgen ? main() : ((ldgenStarted = true), passThrough()))
-  .catch(async (error: unknown) => {
+  .catch(async (error) => {
     process.stderr.write(`ldgen-cache: ${error instanceof Error ? error.message : String(error)}\n`)
     return ldgenStarted ? 1 : passThrough()
   })

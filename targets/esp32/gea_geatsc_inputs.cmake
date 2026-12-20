@@ -11,7 +11,7 @@
 #
 # The framework's own sources are not on that list. gea_geatsc_depfile_command
 # below adds a command to the step that finds them after every run and writes
-# them to the step's depfile (targets/cmake/geatsc-input-set.mts), so a file
+# them to the step's depfile (targets/cmake/geatsc-input-set.mjs), so a file
 # added to or deleted from the framework is seen without a reconfigure; a fixed
 # list missed new files and made ninja refuse to build once a listed file was
 # deleted.
@@ -35,7 +35,7 @@ set(_GEA_COMPILER_DEP_SRCS
     ${_GEATSC_GEA_PLUGIN_DIST_SRCS}
 )
 list(REMOVE_DUPLICATES _GEA_COMPILER_DEP_SRCS)
-set(_GEATSC_INPUT_SET_SCRIPT "${GEA_EMBEDDED_ROOT}/targets/cmake/geatsc-input-set.mts")
+set(_GEATSC_INPUT_SET_SCRIPT "${GEA_EMBEDDED_ROOT}/targets/cmake/geatsc-input-set.mjs")
 list(APPEND _GEA_COMPILER_DEP_SRCS "${_GEATSC_INPUT_SET_SCRIPT}")
 
 # Sets OUT_VAR to a "COMMAND ..." to splice into the geatsc add_custom_command
@@ -54,10 +54,10 @@ function(gea_geatsc_depfile_command OUT_VAR STAMP DEPFILE)
 endfunction()
 
 # ESP-IDF's linker-script generator reruns on every link and spends ~4 s
-# redoing work on unchanged inputs; targets/esp32/ldgen-cache.mts (see its
+# redoing work on unchanged inputs; targets/esp32/ldgen-cache.mjs (see its
 # header) runs it only when the script can change. IDF builds the ldgen command
 # from its PYTHON build property, read after every component is processed, so
-# the property is pointed at a one-line launcher that starts ldgen-cache.mts
+# the property is pointed at a one-line launcher that starts ldgen-cache.mjs
 # with the real interpreter; the script sends ldgen through the cache and runs
 # every other Python step unchanged, the same on every OS. IDF quotes the
 # property as one executable path, so the launcher is a file: a .cmd on
@@ -72,7 +72,7 @@ if(NOT CMAKE_SCRIPT_MODE_FILE)
     set(_gea_ldgen_shim "${CMAKE_BINARY_DIR}/gea-python-ldgen-shim.${_gea_ldgen_shim_ext}")
     if(NOT _gea_idf_python STREQUAL _gea_ldgen_shim)
         set(GEA_LDGEN_REAL_PYTHON "${_gea_idf_python}")
-        set(GEA_LDGEN_CACHE_SCRIPT "${GEA_EMBEDDED_ROOT}/targets/esp32/ldgen-cache.mts")
+        set(GEA_LDGEN_CACHE_SCRIPT "${GEA_EMBEDDED_ROOT}/targets/esp32/ldgen-cache.mjs")
         configure_file("${GEA_EMBEDDED_ROOT}/targets/esp32/python-ldgen-shim.${_gea_ldgen_shim_ext}.in" "${_gea_ldgen_shim}"
             @ONLY FILE_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
         idf_build_set_property(PYTHON "${_gea_ldgen_shim}")
