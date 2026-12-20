@@ -8,7 +8,7 @@
 // depfile after every run of the step, so a new file is tracked from the first
 // build that sees it, and a deleted one only reruns geatsc. Neither reconfigures.
 //
-// usage: node geatsc-input-set.mts --depfile <file> --target <output>
+// usage: node geatsc-input-set.mjs --depfile <file> --target <output>
 //          --query <dir> <prunes> <exts> <names> <excluded-prefixes> [--query ...]
 // Each comma-separated list may be "-" for empty. A name in <names> is matched
 // whole and an <excluded-prefixes> entry is a path prefix. Directory symlinks
@@ -16,29 +16,15 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
-interface Query {
-  readonly dir: string
-  readonly prunes: ReadonlySet<string>
-  readonly exts: ReadonlySet<string>
-  readonly names: ReadonlySet<string>
-  readonly excluded: readonly string[]
-}
-
-interface Options {
-  readonly depfile: string
-  readonly target: string
-  readonly queries: readonly Query[]
-}
-
-function list(value: string | undefined): string[] {
+function list(value) {
   if (value === undefined) throw new Error('geatsc-input-set: --query needs <dir> <prunes> <exts> <names> <excluded-prefixes>')
   return value === '-' ? [] : value.split(',').filter((entry) => entry !== '')
 }
 
-function parse(argv: readonly string[]): Options {
+function parse(argv) {
   let depfile = ''
   let target = ''
-  const queries: Query[] = []
+  const queries = []
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]
     if (arg === '--depfile') depfile = argv[++index] ?? ''
@@ -59,11 +45,11 @@ function parse(argv: readonly string[]): Options {
   return { depfile, target, queries }
 }
 
-function find(query: Query): string[] {
-  const out: string[] = []
-  const visited = new Set<string>()
-  const walk = (current: string): void => {
-    let real: string
+function find(query) {
+  const out = []
+  const visited = new Set()
+  const walk = (current) => {
+    let real
     try {
       real = fs.realpathSync(current)
     } catch {
@@ -71,7 +57,7 @@ function find(query: Query): string[] {
     }
     if (visited.has(real)) return
     visited.add(real)
-    let entries: fs.Dirent[]
+    let entries
     try {
       entries = fs.readdirSync(current, { withFileTypes: true })
     } catch {
@@ -108,7 +94,7 @@ function find(query: Query): string[] {
 
 // Make syntax: a space, '#' or '$' in a path is escaped, and each file sits on
 // its own continued line.
-const escape = (file: string): string => file.replace(/([ #])/g, '\\$1').replace(/\$/g, '$$$$')
+const escape = (file) => file.replace(/([ #])/g, '\\$1').replace(/\$/g, '$$$$')
 
 const options = parse(process.argv.slice(2))
 const files = [...new Set(options.queries.flatMap(find))]
