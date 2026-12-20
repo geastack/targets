@@ -10,6 +10,10 @@
 //
 // usage: node geatsc-input-set.mjs --depfile <file> --target <output>
 //          --query <dir> <prunes> <exts> <names> <excluded-prefixes> [--query ...]
+//        [--query-dirs-file <file> <prunes> <exts> <names>]
+// --query-dirs-file runs one query per directory listed in <file>, one per
+// line: the app's sources outside its own folder, which the geatsc step writes
+// (gea-source-dirs.txt) before this script runs. A missing file adds nothing.
 // Each comma-separated list may be "-" for empty. A name in <names> is matched
 // whole and an <excluded-prefixes> entry is a path prefix. Directory symlinks
 // are followed, as gea-find-files.mjs does by default.
@@ -39,6 +43,19 @@ function parse(argv) {
         names: new Set(list(argv[++index])),
         excluded: list(argv[++index]),
       })
+    } else if (arg === '--query-dirs-file') {
+      const file = argv[++index]
+      if (file === undefined) throw new Error('geatsc-input-set: --query-dirs-file needs a file')
+      const prunes = new Set(list(argv[++index]))
+      const exts = new Set(list(argv[++index]).map((ext) => ext.toLowerCase()))
+      const names = new Set(list(argv[++index]))
+      let dirs = []
+      try {
+        dirs = fs.readFileSync(file, 'utf8').split('\n').map((line) => line.trim()).filter(Boolean)
+      } catch {
+        // No list: the app imports nothing from outside its folder.
+      }
+      for (const dir of dirs) queries.push({ dir, prunes, exts, names, excluded: [] })
     } else throw new Error(`geatsc-input-set: unexpected argument ${arg}`)
   }
   if (depfile === '' || target === '') throw new Error('geatsc-input-set: --depfile and --target are required')

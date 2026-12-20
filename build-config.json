@@ -403,7 +403,7 @@
           "numberPrecision": "float32"
         },
         "renderer": {
-          "fuseReplayFlush": false,
+          "fuseReplayFlush": true,
           "subtreeRevealChecks": true,
           "recordInlinePositions": true,
           "adaptiveCoalescing": true,

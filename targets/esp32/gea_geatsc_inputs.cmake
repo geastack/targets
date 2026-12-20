@@ -41,8 +41,14 @@ list(APPEND _GEA_COMPILER_DEP_SRCS "${_GEATSC_INPUT_SET_SCRIPT}")
 # Sets OUT_VAR to a "COMMAND ..." to splice into the geatsc add_custom_command
 # (before it touches STAMP), which writes DEPFILE; the same command then names
 # DEPFILE with its DEPFILE keyword.
+#
+# Sources the app imports from outside its own folder are not in
+# _ACTIVE_APP_SRCS; the geatsc step lists their directories in
+# gea-source-dirs.txt beside DEPFILE (its --out-dir), and the same command scans
+# them, so editing a benchmark's shared scene reruns geatsc.
 function(gea_geatsc_depfile_command OUT_VAR STAMP DEPFILE)
     get_filename_component(_plugin_real "${GEA_PLUGIN}" REALPATH)
+    get_filename_component(_depfile_dir "${DEPFILE}" DIRECTORY)
     list(JOIN _GEA_FIND_DEFAULT_PRUNES "," _prunes)
     set(${OUT_VAR}
         COMMAND node "${_GEATSC_INPUT_SET_SCRIPT}"
@@ -50,6 +56,8 @@ function(gea_geatsc_depfile_command OUT_VAR STAMP DEPFILE)
                 --target "${STAMP}"
                 --query "${GEA_CORE}/.." "${_prunes}" ".tsx,.ts,.jsx,.js,.css,.html"
                         "package.json,tsconfig.json,vite.config.ts" "${_plugin_real}/src/,${_plugin_real}/test/"
+                --query-dirs-file "${_depfile_dir}/gea-source-dirs.txt" "${_prunes}"
+                        ".tsx,.ts,.jsx,.js,.mjs,.css,.html,.png,.jpg,.jpeg,.gif,.json" "-"
         PARENT_SCOPE)
 endfunction()
 
