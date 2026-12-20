@@ -67,6 +67,9 @@ constexpr unsigned kDriveWhitePulses = 8;
 // Display.setEpaperRefreshConfig({ pixelDriveCleanScans, pixelDriveHardCapScans }).
 constexpr int kDriveCleanScans = 2400;
 constexpr int kDriveHardCapScans = 7200;
+// Failed drive setups, scans or recoveries in a row before the worker stops
+// retrying at once and waits for the next frame.
+constexpr int kDriveMaxFailures = 3;
 
 // Waveshare 1.54" V2 (SSD1681) waveform LUTs, from the vendor BSP
 // (docs/scratch/ref-esp32-s3-epaper-154). 153 LUT bytes + gate/source voltage
@@ -965,8 +968,9 @@ private:
 
 	// The vendor (or app) partial waveform cut to one active frame: no black or
 	// white reinforcement rows (bytes 1, 37), no 15-frame group 0 (byte 60) and
-	// no idle second phase in group 1 (byte 68).
-	void loadDriveLut()
+	// no idle second phase in group 1 (byte 68). False when it did not reach the
+	// panel; the LUT then stays unloaded.
+	bool loadDriveLut()
 	{
 		uint8_t lut[kLutBytes];
 		xSemaphoreTake(packMutex_, portMAX_DELAY);
@@ -975,19 +979,32 @@ private:
 		lut[1] = lut[37] = 0;
 		lut[60] = 0;
 		lut[68] = 0;
+		transportFailed_ = false;
 		activatePartialLut(lut, false);
 		loadedPartialLut_ = PartialLut::Invalid;
+		if (transportFailed_) return false;
 		driveLutLoaded_ = true;
 		analogOn_ = true;
+		return true;
 	}
 
-	void setAnalog(bool on)
+	// False when the command did not reach the panel. The supply is then
+	// unknown: count it as up, so idle powers it down again, and reload the
+	// drive LUT, which raises it, before the next pulse.
+	bool setAnalog(bool on)
 	{
+		transportFailed_ = false;
 		sendCommand(0x22);
 		sendData(on ? 0xc0 : 0x03);
 		sendCommand(0x20);
 		waitBusy(1);
+		if (transportFailed_) {
+			analogOn_ = true;
+			driveLutLoaded_ = false;
+			return false;
+		}
 		analogOn_ = on;
+		return true;
 	}
 
 	void seedDrive(const uint8_t *shown)
@@ -1083,8 +1100,11 @@ private:
 	}
 
 	// The full (flashing) refresh of txPack_, then the vendor partial waveform.
-	void fullRefresh()
+	// False when an SPI write failed or BUSY timed out; the refresh counters and
+	// the loaded LUT are then not trusted.
+	bool fullRefresh()
 	{
+		transportFailed_ = false;
 		panelInitFull();
 		writeRam(0x24, txPack_);
 		turnOnDisplayFull();
@@ -1094,9 +1114,14 @@ private:
 		hardwareReset();
 		waitBusy();
 		activatePartialLut(partialLutBytes());
+		if (transportFailed_) {
+			loadedPartialLut_ = PartialLut::Invalid;
+			return false;
+		}
 		loadedPartialLut_ = PartialLut::Standard;
 		partialsSinceFull_ = 0;
 		driveScans_ = 0;
+		return true;
 	}
 
 	// Returns true while pixels still have pulses to deliver.
@@ -1112,6 +1137,7 @@ private:
 			// enables it and partial updates (0x22 = 0xCF) never disable it.
 			analogOn_ = true;
 			holdEndingDue_ = false;
+			driveFailures_ = 0;
 		}
 		if (driveLutStale_.exchange(false, std::memory_order_acq_rel)) driveLutLoaded_ = false;
 		// Once drive is off, finish only the pulses already owned. New frames,
@@ -1119,11 +1145,12 @@ private:
 		if (wantDrive) {
 			if (forceFullRefresh_.exchange(false, std::memory_order_acq_rel)) {
 				std::memcpy(txPack_, frame_, kPackedBytes);
-				fullRefresh();
+				if (!fullRefresh()) return driveFailed(wantDrive);
 				seedDrive(frame_);
 				driveLutLoaded_ = false;
 				analogOn_ = true;
 				holdEndingDue_ = false;
+				driveFailures_ = 0;
 			}
 			if (redriveDue_.exchange(false, std::memory_order_acq_rel)) redriveAll();
 		}
@@ -1134,7 +1161,8 @@ private:
 				std::memset(driveBlack_, 0, kPackedBytes);
 				std::memset(driveWhite_, 0, kPackedBytes);
 				holdEndingDue_ = false;
-				if (!scanMasks(driveBlack_, driveWhite_)) return scanFailed();
+				if (!scanMasks(driveBlack_, driveWhite_)) return driveFailed(wantDrive);
+				driveFailures_ = 0;
 			}
 			if (analogOn_) setAnalog(false);
 			const int cleanScans = driveCleanScans_.load(std::memory_order_relaxed);
@@ -1150,34 +1178,47 @@ private:
 			forceFullRefresh_.store(true, std::memory_order_release);
 			return true;
 		}
-		if (!driveLutLoaded_) loadDriveLut();
-		else if (!analogOn_) setAnalog(true);
-		if (!scanMasks(driveBlack_, driveWhite_)) return scanFailed();
+		const bool ready = driveLutLoaded_ ? analogOn_ || setAnalog(true) : loadDriveLut();
+		if (!ready || !scanMasks(driveBlack_, driveWhite_)) return driveFailed(wantDrive);
+		driveFailures_ = 0;
 		completeDrive();
 		holdEndingDue_ = true;
 		driveScans_++;
 		return true;
 	}
 
-	// A scan that did not reach the panel leaves it in an unknown state: drop
-	// the budgets instead of charging them, and rebuild with a full refresh,
-	// in drive or, once drive is off, on the waveform path after exitDrive.
-	bool scanFailed()
+	// A setup, scan or recovery that did not reach the panel leaves it in an
+	// unknown state: drop the budgets instead of charging them, reload the drive
+	// LUT before the next pulse, count the supply as up so idle still powers it
+	// down, and rebuild with a full refresh, in drive or, once drive is off, on
+	// the waveform path after exitDrive. After kDriveMaxFailures in a row the
+	// worker powers down and retries only when the next frame arrives.
+	bool driveFailed(bool wantDrive)
 	{
 		std::memset(drive_->count, 0, sizeof(drive_->count));
+		driveLutLoaded_ = false;
+		analogOn_ = true;
+		holdEndingDue_ = false;
 		forceFullRefresh_.store(true, std::memory_order_release);
-		return true;
+		if (!wantDrive || ++driveFailures_ < kDriveMaxFailures) return true;
+		if (driveFailures_ == kDriveMaxFailures) ESP_LOGE(kTag, "pixel drive: panel not responding, retrying on the next frame");
+		setAnalog(false);
+		return false;
 	}
 
 	// Back to the waveform path without a flash: both planes get the image the
-	// panel shows, so the vendor partial diffs against it again.
+	// panel shows, so the vendor partial diffs against it again. The analog
+	// supply is already down; the waveform path loads its own LUT before its
+	// next update.
 	void exitDrive()
 	{
 		std::memcpy(txPack_, drive_->target, kPackedBytes);
-		activatePartialLut(partialLutBytes());
-		loadedPartialLut_ = PartialLut::Standard;
+		transportFailed_ = false;
 		writeRam(0x26, txPack_);
 		writeRam(0x24, txPack_);
+		// Planes the panel did not get would make the next partial diff wrong.
+		if (transportFailed_) forceFullRefresh_.store(true, std::memory_order_release);
+		loadedPartialLut_ = PartialLut::Invalid;
 		driveEntered_ = false;
 		driveLutLoaded_ = false;
 		// The waveform path takes the newest frame if it differs, or if a full
@@ -1185,8 +1226,6 @@ private:
 		// gray frame always goes out).
 		standardDue_ = forceFullRefresh_.load(std::memory_order_acquire) ||
 		               std::memcmp(frame_, txPack_, kPackedBytes) != 0;
-		// activatePartialLut raised the analog supply; a standard update drops it.
-		if (!standardDue_) setAnalog(false);
 		ESP_LOGI(kTag, "pixel drive off");
 	}
 
@@ -1398,8 +1437,9 @@ private:
 		                     (!fastStreak && partialsSinceFull_ >= fullEvery);
 		if (dueFull) {
 			// Anti-ghosting flash: full-waveform refresh of the current frame,
-			// re-seed both RAM planes, then back to the partial LUT.
-			fullRefresh();
+			// re-seed both RAM planes, then back to the partial LUT. A failed one
+			// is retried with the next frame, not replaced by a partial.
+			if (!fullRefresh()) forceFullRefresh_.store(true, std::memory_order_release);
 		} else {
 			const PartialLut want = fastStreak ? PartialLut::Fast : PartialLut::Standard;
 			if (want != loadedPartialLut_) {
@@ -1456,6 +1496,7 @@ private:
 	bool standardDue_ = false;
 	int driveScans_ = 0;
 	bool transportFailed_ = false;  // refresh worker only
+	int driveFailures_ = 0;
 	std::atomic<bool> driveLutStale_{false};
 	std::atomic<int> driveCleanScans_{kDriveCleanScans};
 	std::atomic<int> driveHardCapScans_{kDriveHardCapScans};
