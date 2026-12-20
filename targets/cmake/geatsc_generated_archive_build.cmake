@@ -11,10 +11,12 @@ foreach(_required
     endif()
 endforeach()
 
+# Node resolves import.meta.url through workspace symlinks. Pass the same
+# physical path in argv so the archive builder recognizes its entry point.
 get_filename_component(
     _GEA_GEATSC_ARCHIVE_BUILDER
     "${CMAKE_CURRENT_LIST_DIR}/geatsc-generated-archive-build.mjs"
-    ABSOLUTE
+    REALPATH
 )
 if(NOT EXISTS "${_GEA_GEATSC_ARCHIVE_BUILDER}")
     message(FATAL_ERROR "geatsc archive builder not found: ${_GEA_GEATSC_ARCHIVE_BUILDER}")
@@ -45,6 +47,6 @@ execute_process(
         --ranlib "${GEA_GEATSC_RANLIB}"
     RESULT_VARIABLE _build_result
 )
-if(NOT _build_result EQUAL 0)
+if(NOT _build_result EQUAL 0 OR NOT EXISTS "${GEA_GEATSC_ARCHIVE}")
     message(FATAL_ERROR "Failed to build geatsc generated archive: ${GEA_GEATSC_ARCHIVE}")
 endif()

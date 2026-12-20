@@ -220,18 +220,6 @@ __attribute__((init_priority(101))) EarlyBootBeacon gEarlyBootBeacon;
 
 namespace {
 
-#ifndef GEA_RP2350_SYS_CLOCK_KHZ
-// 300 MHz: the software raster/present is pure integer compute and scales ~linearly
-// with clock. Stable at 1.20V (below the ~1.30V that 400MHz needs). The QSPI PIO
-// divides from clk_sys, so rp2350_panel.cpp pins the panel wire clock with a
-// runtime divider to keep the bus at its tuned speed regardless of this overclock.
-#define GEA_RP2350_SYS_CLOCK_KHZ 300000
-#endif
-
-#ifndef GEA_RP2350_VREG_VOLTAGE
-#define GEA_RP2350_VREG_VOLTAGE VREG_VOLTAGE_1_20
-#endif
-
 #ifndef GEA_RP2350_HAS_TOUCH
 #define GEA_RP2350_HAS_TOUCH 1
 #endif
@@ -401,11 +389,18 @@ void refreshDetailLogAndReset(int frames)
 
 void configureClock()
 {
+#ifdef GEA_RP2350_SYS_CLOCK_KHZ
 	constexpr std::uint32_t kSysClockKhz = GEA_RP2350_SYS_CLOCK_KHZ;
-	if constexpr (kSysClockKhz > 150000) {
-		vreg_set_voltage(GEA_RP2350_VREG_VOLTAGE);
-		sleep_ms(2);
-	}
+#else
+	constexpr std::uint32_t kSysClockKhz = SYS_CLK_KHZ;
+#endif
+#ifdef GEA_RP2350_VREG_VOLTAGE
+	// The board profile supplies a regulator setting only for a raised clock.
+	vreg_set_voltage(GEA_RP2350_VREG_VOLTAGE);
+	sleep_ms(2);
+#else
+	static_assert(kSysClockKhz <= SYS_CLK_KHZ, "A raised RP2350 clock requires a regulator profile");
+#endif
 	set_sys_clock_khz(kSysClockKhz, true);
 	clock_configure(clk_peri,
 	                0,
