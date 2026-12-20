@@ -268,15 +268,20 @@ if(GEA_APP_CANVAS_ONLY)
     set(GEA_FW_CXX_SOURCES
         "${GEA_ENGINE}/ui/canvas_element.cpp"
         "${GEA_ENGINE}/canvas.cpp"
+        # The canvas present path retains and releases the images it draws.
+        "${GEA_ENGINE}/image_store.cpp"
         "${GEA_ENGINE}/bitmap_font.cpp"
         "${GEA_ENGINE}/rasterized_font.cpp"
         "${GEA_CORE}/app_frame_perf.cpp"
         "${GEA_CORE}/runtime.cpp"
+        # gea_app_entry drains a loaded program and runs worker callbacks.
+        "${GEA_CORE}/program.cpp"
+        "${GEA_HOST}/host/worker.cpp"
         "${GEA_CORE}/events.cpp"
         "${GEA_HOST}/host/timers.cpp"
         "${GEA_HOST}/host/display.cpp"
     )
-    set(GEA_FW_C_SOURCES "")
+    set(GEA_FW_C_SOURCES "${GEA_ENGINE}/vendor/AnimatedGIF/AnimatedGIF.c")
     set(GEA_FW_APP_SENSITIVE_SOURCES "")
 endif()
 
@@ -289,9 +294,18 @@ list(APPEND GEA_FW_CXX_SOURCES
     "${GEA_HOST}/host/gpio.cpp"
     "${GEA_EMBEDDED_ROOT}/targets/esp32/gpio.cpp"
     "${GEA_EMBEDDED_ROOT}/targets/esp32/uart.cpp"
-    "${GEA_EMBEDDED_ROOT}/targets/esp32/device_io.cpp"
     "${GEA_EMBEDDED_ROOT}/targets/esp32/esp_now.cpp"
 )
+
+# The app-facing I2C bus and deep sleep (host/device_io.h). When the CLI's
+# analysis proved the app uses neither I2C nor Power, the answers-unavailable
+# stand-in replaces it, so the I2C master driver and the bus stay out. Without
+# the define (an older CLI) the real one stays linked.
+if(NOT DEFINED GEA_EMBEDDED_CAPABILITY_DEVICE_IO OR GEA_EMBEDDED_CAPABILITY_DEVICE_IO)
+    list(APPEND GEA_FW_CXX_SOURCES "${GEA_EMBEDDED_ROOT}/targets/esp32/device_io.cpp")
+else()
+    list(APPEND GEA_FW_CXX_SOURCES "${GEA_EMBEDDED_ROOT}/targets/esp32/device_io_absent.cpp")
+endif()
 
 # A program host's loader (geapp/geapp_loader.h), its export table and the
 # flash volume programs run from in place.
