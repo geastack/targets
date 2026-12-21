@@ -94,6 +94,8 @@ struct Panel {
   // Fail the next N LUT activations, analog enables or power-downs, RAM
   // writes or full refreshes.
   int failLuts = 0, failAnalogOn = 0, failAnalogOff = 0, failWrites = 0, failFulls = 0;
+  // Fail the next write to this RAM plane.
+  std::uint8_t failPlane = 0;
   // Whether a power-down whose BUSY sticks still dropped the supply.
   bool failedOffDrops = true;
   bool fullBroken = false;
@@ -163,6 +165,7 @@ struct DisplayBackend {
   }
   void sendData(std::uint8_t d) { if (panel.command == 0x22) panel.option = d; }
   void writeRam(std::uint8_t reg, const std::uint8_t *packed) {
+    if (reg == panel.failPlane) { panel.failPlane = 0; transportFailed_ = true; return; }
     if (panel.failWrites > 0) { --panel.failWrites; transportFailed_ = true; return; }
     std::memcpy((reg == 0x26 ? panel.ram26 : panel.ram24).data(), packed, kPackedBytes);
   }
@@ -373,6 +376,27 @@ void drainWithFailingScans() {
   assert(panel.fulls == 1 && panel.shown == d.app);
 }
 
+// A mask write that failed sends no update, since the stale plane would pulse
+// every unchanged pixel, and a failed first plane stops the scan before the
+// second. The panel is rebuilt with no pulse delivered.
+void maskWriteFailure() {
+  for (const std::uint8_t plane : {0x26, 0x24}) {
+    auto &d = fresh();
+    d.setPixelDrive(true);
+    settle();
+    d.setPixel(5, false);
+    d.requestRefresh();
+    panel.failPlane = plane;
+    const auto ram24 = panel.ram24;
+    run([](int tick, bool) { if (tick == 2) throw Stop{}; });
+    assert(panel.failPlane == 0 && panel.scanAttempts == 0 && panel.fulls == 0);
+    if (plane == 0x26) assert(panel.ram24 == ram24);
+    settle();
+    assert(panel.scanAttempts == 0 && panel.pulses() == 0);
+    assert(panel.fulls == 1 && panel.shown == d.app && panel.ram26 == d.app && !panel.analog);
+  }
+}
+
 // A drive LUT that did not load charges no pulse, and the panel is rebuilt.
 void driveLutFailure() {
   auto &d = fresh();
@@ -438,25 +462,53 @@ void persistentFailure() {
   assert(panel.black[13] == 8 && !panel.analog);
 }
 
-// A power-down that timed out, whether or not the supply dropped: the next
-// pulse raises it again instead of scanning unpowered, and the next idle
-// powers it down.
-void analogOffFailure() {
-  for (const bool drops : {true, false}) {
+// A power-down that timed out with the supply still up is retried without
+// another frame, while drive stays on and while it turns off.
+void analogOffRetry() {
+  for (const bool disable : {false, true}) {
     auto &d = fresh();
     d.setPixelDrive(true);
     settle();
     d.setPixel(5, false);
     d.requestRefresh();
     panel.failAnalogOff = 1;
-    panel.failedOffDrops = drops;
-    settle();
-    assert(panel.black[5] == 8 && panel.analog == !drops);
-    d.setPixel(6, false);
-    d.requestRefresh();
-    settle();
-    assert(panel.black[6] == 8 && panel.driveLutLoads == 2 && !panel.analog);
+    panel.failedOffDrops = false;
+    run([&](int tick, bool driving) {
+      if (disable && tick == 2) d.setPixelDrive(false);
+      if (tick > 1 && !driving) throw Stop{};
+    });
+    assert(panel.failAnalogOff == 0 && panel.black[5] == 8 && !panel.analog);
+    assert(d.driveEntered_ == !disable);
   }
+}
+
+// A power-down that keeps timing out, whether or not the supply dropped, gets
+// kDriveMaxFailures tries, also while drive turns off, and the worker then
+// blocks. The next pulse raises the supply instead of scanning unpowered, and
+// the next idle powers it down.
+void analogOffFailure() {
+  for (const bool disable : {false, true})
+    for (const bool drops : {true, false}) {
+      auto &d = fresh();
+      d.setPixelDrive(true);
+      settle();
+      d.setPixel(5, false);
+      d.requestRefresh();
+      panel.failAnalogOff = 1000;
+      panel.failedOffDrops = drops;
+      run([&](int tick, bool driving) {
+        if (disable && tick == 2) d.setPixelDrive(false);
+        if (tick > 1 && !driving) throw Stop{};
+      });
+      assert(panel.failAnalogOff == 1000 - kDriveMaxFailures);
+      assert(panel.black[5] == 8 && panel.analog == !drops && d.driveEntered_ == !disable);
+      panel.failAnalogOff = 0;
+      if (disable) d.setPixelDrive(true);
+      d.setPixel(6, false);
+      d.requestRefresh();
+      settle();
+      assert(panel.black[6] == 8 && panel.driveLutLoads == 2 && !panel.analog);
+    }
 }
 
 // A drive exit whose planes did not reach the panel ends in a full refresh,
@@ -543,9 +595,11 @@ int main() {
   busyTimeout();
   holdScanTimeout();
   drainWithFailingScans();
+  maskWriteFailure();
   driveLutFailure();
   analogEnableFailure();
   persistentFailure();
+  analogOffRetry();
   analogOffFailure();
   exitFailure();
   cleaningCadence();
@@ -585,6 +639,10 @@ for (const [name, from, to] of [
   ['analog enable failure ignored', 'analogOn_ || setAnalog(true) :', 'analogOn_ || (setAnalog(true), true) :'],
   ['failed recovery trusted', 'if (!fullRefresh()) return driveFailed(wantDrive);', 'fullRefresh();'],
   ['failing panel retried forever', 'if (!wantDrive || ++driveFailures_ < kDriveMaxFailures) return true;', 'if (true) return true;'],
+  ['second plane written after the first failed', 'writeRam(0x26, txPack_);\n\t\tif (transportFailed_) return false;\n', 'writeRam(0x26, txPack_);\n'],
+  ['failed mask write still scanned', '\t\tif (transportFailed_) return false;\n\t\tsendCommand(0x20);', '\t\tsendCommand(0x20);'],
+  ['failed power-down left for the next frame', '\t\t\t\tif (++driveFailures_ < kDriveMaxFailures) return true;\n', ''],
+  ['failed power-down retried forever', '\t\t\t\tif (++driveFailures_ < kDriveMaxFailures) return true;', '\t\t\t\tif (true) return true;'],
   ['failed power-down trusted', '\t\t\tanalogOn_ = true;\n\t\t\tdriveLutLoaded_ = false;\n\t\t\treturn false;', '\t\t\treturn false;'],
   ['failed waveform rebuild replaced by a partial', 'if (!fullRefresh()) forceFullRefresh_.store(true, std::memory_order_release);', 'fullRefresh();'],
   ['recovery keeps the failure count', '\t\t\t\tholdEndingDue_ = false;\n\t\t\t\tdriveFailures_ = 0;', '\t\t\t\tholdEndingDue_ = false;'],
