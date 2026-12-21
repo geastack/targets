@@ -2,6 +2,9 @@
 #define GEA_EMBEDDED_DISPLAY_BANDED_UI 0
 #endif
 #include "display.h"
+#ifndef GEA_EMBEDDED_DISPLAY_COHERENT_BANDS
+#define GEA_EMBEDDED_DISPLAY_COHERENT_BANDS 0
+#endif
 #include "render_worker_join.h"
 
 #include "board.h"
@@ -18,6 +21,7 @@
 #include "host/display_orientation.h"
 #endif
 
+#include <algorithm>
 #include <climits>
 #include <cstddef>
 #include <cstdint>
@@ -960,6 +964,67 @@ namespace gea::platform::esp32::display
       streamVsyncWaitUs_ += esp_timer_get_time() - t0;
       streamVsyncWaits_++;
     }
+
+#if GEA_EMBEDDED_DISPLAY_COHERENT_BANDS
+    // A crossing test per window misses a scan passing through the gap
+    // between windows. Write every band behind the SAME pass of the scan,
+    // before the next pass reads it. TE can trigger compute at any row.
+    int64_t bandReadyUs(const present::Rect &r, int64_t period) const
+    {
+      const int64_t rows = r.y1 - r.y0;
+      // Four QSPI lanes, RGB565. Even at peak wire speed the writer
+      // cannot reach the last row sooner than this.
+      const int64_t wire = rows * (r.x1 - r.x0 + 1) * 4000000LL / kQspiPclkHz;
+      const int64_t first = (r.y0 + 1) * period / platform_display::kHeight;
+      const int64_t last = (r.y1 + 1) * period / platform_display::kHeight - wire;
+      return (first > last ? first : last) + 600;
+    }
+
+    int64_t bandScanStart(const present::Rect *win, int n, int64_t now, int64_t edge, int64_t period) const
+    {
+      if (!edge || period <= 0 || now - edge > 4 * period || n <= 0) return 0;
+      const int64_t origin = edge - teLine_ * period / platform_display::kHeight;
+      // Work backwards from next-pass deadlines, reserving bus setup
+      // and the measured transfer time. Windows are ordered by row.
+      int64_t latest = 2 * period;
+      for (int i = n - 1; i >= 0; --i) {
+        const auto &r = win[i];
+        const int64_t rows = r.y1 - r.y0 + 1;
+        const int64_t cost = rows * (r.x1 - r.x0 + 1) * syncPxNsQ8_ / 256000 + 450;
+        const int64_t first = period + r.y0 * period / platform_display::kHeight - 900;
+        const int64_t last = period + r.y1 * period / platform_display::kHeight - 900;
+        latest = (latest < last ? latest : last) - cost;
+        if (first < latest) latest = first;
+      }
+      // Choose the earliest pass still reachable, including a pass
+      // already in progress when the first changed band is far down.
+      // Bound the delay even if a stalled transaction inflated the rate.
+      if (latest < 0) latest = 0;
+      const int64_t delta = now - origin - latest;
+      int64_t pass = origin + (delta / period + (delta % period > 0)) * period;
+      if (lastBandScan_ > 0 && pass < lastBandScan_ + period / 2)
+        pass += ((lastBandScan_ + period / 2 - pass + period - 1) / period) * period;
+      return pass;
+    }
+
+    void waitBand(int64_t until)
+    {
+      const int64_t tick = static_cast<int64_t>(portTICK_PERIOD_MS) * 1000;
+      const int64_t remaining = until - esp_timer_get_time();
+      if (remaining > tick + 500)
+        vTaskDelay(static_cast<TickType_t>((remaining - 500) / tick));
+      const int64_t left = until - esp_timer_get_time();
+      if (left > 0) esp_rom_delay_us(static_cast<uint32_t>(left));
+    }
+
+    void bandStats(char *out, int size) const
+    {
+      std::snprintf(out, size, "period_us=%lld batches=%u windows=%u late_start=%u late_end=%u gaps=%u",
+                    static_cast<long long>(tePeriodUs_), bandBatches_.load(), bandWindows_.load(), bandLate_.load(), bandLateEnd_.load(), bandGaps_.load());
+    }
+    int64_t lastBandScan_ = 0;
+    std::atomic<unsigned> bandBatches_{0}, bandWindows_{0}, bandLate_{0}, bandLateEnd_{0}, bandGaps_{0};
+#endif
 
     // Sync-upload tear gate. A synchronous flush writes its windows into GRAM
     // while the panel scans GRAM out; a window shows a tear when the scan line
@@ -2462,19 +2527,58 @@ namespace gea::platform::esp32::display
       const bool streamGate = !retained && raster && streamVsync_ && !vsyncEnabled_ && n > 0;
       if (streamGate)
         streamVsyncGate();
-      const bool teGate = (retained || !raster) && !streamGate && syncTeGate_ && teSync_ && !vsyncEnabled_ && !presentTe_ &&
-                          n > 0 && !softwareLandscapeActive();
+      const bool syncUpload = (retained || !raster) && !streamGate && syncTeGate_ && teSync_ &&
+                              !presentTe_ && n > 0 && !softwareLandscapeActive();
+      bool teGate = syncUpload && !vsyncEnabled_;
+#if GEA_EMBEDDED_DISPLAY_COHERENT_BANDS
+      const int64_t period = tePeriodUs_;
+      int64_t pass = 0;
+      int64_t waitUs = 0;
+      if (syncUpload && !raster) {
+        std::sort(win, win + n, [](const auto &a, const auto &b) { return a.y0 < b.y0; });
+        pass = bandScanStart(win, n, esp_timer_get_time(), lastTeUs_, period);
+        if (pass) {
+          if (lastBandScan_ && pass - lastBandScan_ > period * 3 / 2 && pass - lastBandScan_ < period * 4)
+            ++bandGaps_;
+          lastBandScan_ = pass;
+          ++bandBatches_;
+          teGate = false;
+        }
+      }
+#endif
       if (teGate)
         syncTeGate(win, n);
       const int64_t writeStartUs = esp_timer_get_time();
       for (int i = 0; i < n; i++)
       {
+#if GEA_EMBEDDED_DISPLAY_COHERENT_BANDS
+        if (pass) {
+          const int64_t before = esp_timer_get_time();
+          waitBand(pass + bandReadyUs(win[i], period));
+          const int64_t start = esp_timer_get_time();
+          waitUs += start - before;
+          ++bandWindows_;
+          if (start >= pass + period + win[i].y0 * period / platform_display::kHeight) ++bandLate_;
+        }
+#endif
         if (!flushFramebufferRect(win[i].x0, win[i].y0, win[i].x1, win[i].y1, allowPerChunkDrain, raster, rasterUser))
         {
           ok = false;
           break;
         }
+#if GEA_EMBEDDED_DISPLAY_COHERENT_BANDS
+        // A queued tail is still writing GRAM. Include it in the rate
+        // estimate and never let the next frame mutate its source.
+        if (pass) {
+          if (!waitForFlushCompleteSpin(4000)) { ok = false; break; }
+          if (esp_timer_get_time() >= pass + period + win[i].y1 * period / platform_display::kHeight)
+            ++bandLateEnd_;
+        }
+#endif
       }
+#if GEA_EMBEDDED_DISPLAY_COHERENT_BANDS
+      if (pass && ok) syncTeAccount(win, n, writeStartUs + waitUs);
+#endif
       if (ok)
       {
         canvas_.resetDirty();
@@ -3990,7 +4094,10 @@ namespace gea::platform::esp32::display
       // ahead of scanout (tear-free) despite the compute delay + frame-to-frame jitter.
       // Allow for a late DMA completion (up to 3.2 ms at 60 Hz).
       constexpr int kVsyncLeadLines = 120 + (GEA_EMBEDDED_DISPLAY_CO5300_PRESENT_CS_HELD_STREAM ? platform_display::kHeight / 5 : 0);
-      const int tearLine = platform_display::kHeight - kVsyncLeadLines;
+      // Coherent bands follow scanout, so start compute at row zero.
+      // A lead intended for writing ahead of scanout would put fast and
+      // recycling frames on opposite sides of the row-zero deadline.
+      const int tearLine = GEA_EMBEDDED_DISPLAY_COHERENT_BANDS ? 0 : platform_display::kHeight - kVsyncLeadLines;
       if (panel().setTearScanline(tearLine) != ESP_OK)
         ESP_LOGW(kTag, "TE vsync: set tear scanline %d failed", tearLine);
       else
@@ -7903,6 +8010,13 @@ namespace
 {
   using DisplayBackend = gea::platform::esp32::display::DisplayBackend;
 }
+
+#if GEA_EMBEDDED_DISPLAY_COHERENT_BANDS
+extern "C" void gea_display_panel_stats(char *out, int size)
+{
+  DisplayBackend::instance().bandStats(out, size);
+}
+#endif
 
 void platform_display::Display::flushStatsRead(int64_t *totalUs, int *callCount, int *pixelCount)
 {
