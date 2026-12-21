@@ -22,10 +22,12 @@ under a one-frame cut of the partial waveform:
   flash. Grayscale mode ignores the option.
 - If a scan, its LUT load or its analog power-up fails (an SPI error or BUSY
   stuck for 5 s), no pulse is counted and a flashing full refresh rebuilds
-  the panel. A failed power-down reloads the LUT before the next pulse, which
-  raises the supply again. After 3 failures in a row (scans, setups or rebuilds), the driver
-  powers the panel down and tries once more on each new frame, so a panel
-  that has stopped answering does not keep the worker busy.
+  the panel. A scan whose mask write fails sends no update. A failed
+  power-down is retried at once, also while drive turns off, and reloads the
+  LUT before the next pulse, which raises the supply again. After 3 failures
+  in a row (scans, setups, rebuilds or power-downs), the driver stops
+  retrying and tries again on each new frame, so a panel that has stopped
+  answering does not keep the worker busy.
 
 The method follows PaperBoy (Zephray) and InkBoy's `esp32-ws154` driver
 (kuslota, MIT). No code or waveform table is copied.
@@ -70,5 +72,5 @@ six screens: text, charts and a 1 kHz scope trace.
 `test/pixel-drive.test.mjs` runs the production worker against a simulated
 panel. It covers enable and disable during animation, switching to grayscale
 mid-drive, power-down on entry, LUT changes, BUSY timeouts, failed LUT loads,
-analog power-ups and power-downs, rebuilds and exits, a panel that keeps
-failing, and the cleaning cadence.
+mask writes, analog power-ups and power-downs, rebuilds and exits, a panel
+that keeps failing, and the cleaning cadence.

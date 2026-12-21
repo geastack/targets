@@ -67,8 +67,8 @@ constexpr unsigned kDriveWhitePulses = 8;
 // Display.setEpaperRefreshConfig({ pixelDriveCleanScans, pixelDriveHardCapScans }).
 constexpr int kDriveCleanScans = 2400;
 constexpr int kDriveHardCapScans = 7200;
-// Failed drive setups, scans or recoveries in a row before the worker stops
-// retrying at once and waits for the next frame.
+// Failed drive setups, scans, recoveries or power-downs in a row before the
+// worker stops retrying at once and waits for the next frame.
 constexpr int kDriveMaxFailures = 3;
 
 // Waveshare 1.54" V2 (SSD1681) waveform LUTs, from the vendor BSP
@@ -1073,18 +1073,22 @@ private:
 
 	// One scan: masks into 0x26 (black) and 0x24 (white) through the DMA
 	// staging buffer, then a display-only update with the analog supply up.
-	// False when an SPI write failed or BUSY timed out.
+	// False when an SPI write failed or BUSY timed out. A failed plane or
+	// option write sends no update: a stale plane paired with a new one would
+	// pulse pixels that did not change.
 	bool scanMasks(const uint8_t *black, const uint8_t *white)
 	{
 		transportFailed_ = false;
 		const std::int64_t started = esp_timer_get_time();
 		std::memcpy(txPack_, black, kPackedBytes);
 		writeRam(0x26, txPack_);
+		if (transportFailed_) return false;
 		std::memcpy(txPack_, white, kPackedBytes);
 		writeRam(0x24, txPack_);
 		const std::int64_t busyStarted = esp_timer_get_time();
 		sendCommand(0x22);
 		sendData(0x0c);
+		if (transportFailed_) return false;
 		sendCommand(0x20);
 		waitBusy(1);
 		const std::int64_t ended = esp_timer_get_time();
@@ -1164,7 +1168,13 @@ private:
 				if (!scanMasks(driveBlack_, driveWhite_)) return driveFailed(wantDrive);
 				driveFailures_ = 0;
 			}
-			if (analogOn_) setAnalog(false);
+			// A power-down that did not reach the panel is retried at once, also
+			// on the way out of drive, until kDriveMaxFailures in a row; after
+			// that the supply stays counted as up and the next frame retries.
+			if (analogOn_ && !setAnalog(false)) {
+				if (++driveFailures_ < kDriveMaxFailures) return true;
+				if (driveFailures_ == kDriveMaxFailures) ESP_LOGE(kTag, "pixel drive: analog power-down not responding");
+			}
 			const int cleanScans = driveCleanScans_.load(std::memory_order_relaxed);
 			if (wantDrive && cleanScans > 0 && driveScans_ >= cleanScans) {
 				forceFullRefresh_.store(true, std::memory_order_release);
