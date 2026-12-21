@@ -27,7 +27,7 @@ const wait = between(display, '    bool waitForFlushCompleteSpin(', '\n    esp_e
 const tailStart = display.indexOf('// Region tail: spin for the last queued chunks')
 assert.ok(tailStart >= 0)
 const tail = between(display.slice(tailStart), '        const bool ok =', '\n      }')
-const lateEdge = between(scheduler, '\t\t// An edge during the synchronous DMA drain', '\n#endif')
+const lateEdge = between(scheduler, '\t\t// An edge during the synchronous DMA drain', '\n#endif\n#if GEA_EMBEDDED_COMPARISON_BENCHMARK')
 const touchDrain = between(scheduler, '\tvoid dispatchFrameTouches()', '\n\tvoid runFrame(')
 const fixture = `
 #include <atomic>
@@ -147,9 +147,17 @@ int main() {
   te.complete(0,17000);
   assert(!te.posts);
   te.vsyncDriven_ = true;
+#if GEA_EMBEDDED_DISPLAY_COHERENT_BANDS
+  te.complete(0,26168); // outside the longer scan-following window
+#else
   te.complete(0,20000); // stale
+#endif
   te.complete(16667,17000); // already used
   assert(!te.posts);
+#if GEA_EMBEDDED_DISPLAY_COHERENT_BANDS
+  te.complete(0,23000);
+  assert(te.posts == 1 && te.eventPending_);
+#endif
   te.complete(0,17000);
   te.complete(0,17001);
   assert(te.posts == 1 && te.eventPending_);
@@ -227,6 +235,7 @@ const source = `${build}/frame-cadence.cpp`
 writeFileSync(source, fixture)
 for (const [name, flags] of [
   ['default catch-up and DMA tail', []],
+  ['coherent band scan catch-up', ['-DGEA_EMBEDDED_DISPLAY_COHERENT_BANDS=1']],
   ['board catch-up override', ['-DGEA_EMBEDDED_FRAME_SCHEDULER_MAX_CATCHUP_FRAMES_BEFORE_YIELD=60']],
   ['drop catch-up override', ['-DGEA_EMBEDDED_FRAME_SCHEDULER_DROP_CATCHUP_FRAMES=1']],
 ]) test(name, () => {

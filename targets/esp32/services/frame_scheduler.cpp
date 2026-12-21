@@ -501,7 +501,18 @@ public:
 #if !defined(GEA_EMBEDDED_DIRECT_CANVAS_CONTEXT) || !GEA_EMBEDDED_DIRECT_CANVAS_CONTEXT
 		if (callbacks.frame) dispatchFrameTouches();
 #endif
-		if (callbacks.frame) callbacks.frame(FrameScheduler::nowMs(), callbacks.context);
+		if (callbacks.frame) {
+			int frameMs = FrameScheduler::nowMs();
+#if GEA_EMBEDDED_DISPLAY_COHERENT_BANDS
+			// A queued scan edge may wait for DMA. Integrate motion against
+			// the panel clock, independent of how late the task woke up.
+			if (vsyncDriven_.load(std::memory_order_acquire)) {
+				const auto age = static_cast<uint32_t>(frameStartUs) - lastVsyncPostUs_.load(std::memory_order_acquire);
+				if (age < 10000u) frameMs = static_cast<int>((frameStartUs - age) / 1000);
+			}
+#endif
+			callbacks.frame(frameMs, callbacks.context);
+		}
 		if (vsyncDriven_.load(std::memory_order_acquire)) {
 #if !defined(GEA_EMBEDDED_DIRECT_CANVAS_CONTEXT) || !GEA_EMBEDDED_DIRECT_CANVAS_CONTEXT
 			// The phase-set is kept (watchdog stall report); only the timing reads +
@@ -721,13 +732,18 @@ public:
 		frameInProgress_.store(false, std::memory_order_release);
 		setFrameStage(FrameStage::Idle);
 		const int64_t frameDoneUs = esp_timer_get_time();
-#if GEA_EMBEDDED_DISPLAY_CO5300_PRESENT_CS_HELD_STREAM && !GEA_NATIVE_DEBUGGER
+#if (GEA_EMBEDDED_DISPLAY_CO5300_PRESENT_CS_HELD_STREAM && !GEA_NATIVE_DEBUGGER) || GEA_EMBEDDED_DISPLAY_COHERENT_BANDS
 		// An edge during the synchronous DMA drain is still usable within
 		// the extra scanline lead. Only admit an edge newer than this frame.
 		if (vsyncDriven_.load(std::memory_order_acquire)) {
 			const auto edge = lastVsyncPostUs_.load(std::memory_order_acquire);
 			const auto age = static_cast<uint32_t>(frameDoneUs) - edge;
-			if (age <= 3200u && age < frameDoneUs - frameStartUs &&
+			#if GEA_EMBEDDED_DISPLAY_COHERENT_BANDS
+			constexpr unsigned edgeBudgetUs = 9500;
+#else
+			constexpr unsigned edgeBudgetUs = 3200;
+#endif
+			if (age <= edgeBudgetUs && age < frameDoneUs - frameStartUs &&
 				!eventPending_.exchange(true, std::memory_order_acq_rel)) {
 				gea::framework::events::Event event{};
 				event.type = gea::framework::events::EventType::Frame;

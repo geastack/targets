@@ -97,6 +97,10 @@ ${pacing}
 namespace platform_display { constexpr int kHeight = 502; }
 namespace present { struct Rect { int x0, y0, x1, y1; }; }
 struct Scan {
+  static constexpr int kQspiPclkHz = 80000000;
+  int64_t lastBandScan_ = 0;
+  ${method('bandReadyUs', 'int64_t')}
+  ${method('bandScanStart', 'int64_t')}
   int teLine_ = 382;
   int64_t syncPxNsQ8_ = 100 * 256;
   static constexpr int kSyncTeStepUs = 250, kSyncTeBandRows = 4, kSyncTeMarginUs = 1000;
@@ -132,6 +136,33 @@ int main() {
       for (int count : {1,2,3})
         assert(scan.syncWriteCrosses(regions,count,edge+delta,edge,period) ==
                scan.reference(regions,count,edge+delta,edge,period));
+    }
+  }
+  // The scan is between two small writes. Neither window tears internally,
+  // but showing the old upper band with the new lower band splits the frame.
+  const present::Rect bands[] = {{0,0,479,39},{0,400,479,451}};
+  scan.teLine_ = 0;
+  scan.syncPxNsQ8_ = 60 * 256;
+  assert(!scan.syncWriteCrosses(bands, 2, edge+7000, edge, 16667));
+  assert(scan.bandScanStart(bands,2,edge,0,16667) == 0);
+  assert(scan.bandScanStart(bands,2,edge+90000,edge,16667) == 0);
+  for (int line : {0, 382}) for (int period : {16000,16667,20000}) {
+    scan.teLine_ = line;
+    for (int phase = 0; phase < period; phase += 37) {
+      auto now = edge + phase;
+      const auto pass = scan.bandScanStart(bands,2,now,edge,period);
+      assert((pass - edge + line * period / 502) % period == 0);
+      for (auto r : bands) {
+        now = std::max(now, pass + scan.bandReadyUs(r,period));
+        for (int row = r.y0; row <= r.y1; ++row) {
+          auto read = pass + row * period / 502;
+          assert(now > read && now + 30 < read + period);
+          now += 24;
+        }
+      }
+      scan.lastBandScan_ = pass;
+      assert(scan.bandScanStart(bands,2,now,edge,period) >= pass+period);
+      scan.lastBandScan_ = 0;
     }
   }
   SpinDrain slow;
