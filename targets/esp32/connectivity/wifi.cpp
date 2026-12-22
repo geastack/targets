@@ -714,6 +714,9 @@ private:
   // flight is not disturbed: its driver refuses the connect, which a P4 sees
   // as ESP_OK.
   void checkAttempt() {
+    // The timer runs again: this check is left from an attempt that ended.
+    if (esp_timer_is_active(attemptTimer_))
+      return;
     wifi_ap_record_t ap = {};
     if (!attemptLive_ || associated_ || esp_wifi_sta_get_ap_info(&ap) == ESP_OK)
       return;

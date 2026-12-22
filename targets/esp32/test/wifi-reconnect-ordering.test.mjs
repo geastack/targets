@@ -156,6 +156,7 @@ esp_err_t esp_timer_stop(esp_timer_handle_t timer) {
   timer->armed = false;
   return ESP_OK;
 }
+bool esp_timer_is_active(esp_timer_handle_t timer) { return timer->armed; }
 void fire(esp_timer_handle_t timer) {
   assert(timer->armed);
   timer->armed = false;
@@ -744,6 +745,25 @@ void slowAttempt() {
     }
 }
 
+// The timer fired just before the attempt ended, and its check, queued or
+// refused at first, arrives after the next attempt started: it makes no connect
+// and does not count against that attempt.
+void checkFromEndedAttempt() {
+  for (const bool refused : {false, true}) {
+    auto &s = connectedHome();
+    s.configure("office", "officepass");
+    deliverQueued();
+    driver.failPosts = refused ? 1 : 0;
+    fire(s.attemptTimer_);
+    lose(WIFI_REASON_NO_AP_FOUND);
+    assert(driver.connects == 2);
+    if (refused) fire(s.requestTimer_);
+    assert(driver.queue.size() == 1);
+    deliverQueued();
+    assert(driver.connects == 2 && s.attemptChecks_ == 0 && s.attemptTimer_->armed);
+  }
+}
+
 // The station associated, and its CONNECTED waits behind the check: no connect.
 void checkBeforeConnected() {
   auto &s = connectedHome();
@@ -974,6 +994,7 @@ int main() {
   stalledAttempt();
   stalledAttemptIsBounded();
   slowAttempt();
+  checkFromEndedAttempt();
   checkBeforeConnected();
   stalledAttemptDuringScan();
   scanStartsWhileRead();
@@ -1036,6 +1057,7 @@ for (const [name, from, to] of [
   ['new switch inherits the retry count', '    esp_timer_stop(attemptTimer_);\n    attemptChecks_ = 0;\n    attemptLive_ = false;', '    esp_timer_stop(attemptTimer_);\n    attemptLive_ = false;'],
   ['reconnect inherits the retry count', '        return;\n      attemptChecks_ = 0;\n', '        return;\n'],
   ['check drops a slow attempt', '    ++attemptChecks_;\n    attemptLive_ = false;', '    ++attemptChecks_;\n    leave();'],
+  ['check from an ended attempt counted', '    if (esp_timer_is_active(attemptTimer_))\n      return;\n', ''],
   ['check connects an associated station', ' || esp_wifi_sta_get_ap_info(&ap) == ESP_OK)\n      return;', ')\n      return;'],
   ['scan state read twice', 'return scanState_ != ScanState::idle;', 'return scanState_ == ScanState::running || scanState_ == ScanState::pending;'],
   ['stale SCAN_DONE ends a pending scan', '    scanState_.compare_exchange_strong(handled, ScanState::idle);', '    scanState_ = ScanState::idle;'],
