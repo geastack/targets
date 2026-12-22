@@ -196,10 +196,10 @@ struct DisplayBackend {
     panel.shown.assign(txPack_, txPack_ + kPackedBytes);
     panel.shown26.assign(txPack26_, txPack26_ + kPackedBytes);
   }
-  // A partial update shows plane 0x24.
+  // A partial update shows plane 0x24 and ends with the analog supply off.
   void turnOnDisplayPartial() {
     ++panel.partials;
-    panel.analog = true;
+    panel.analog = false;
     panel.shown = panel.ram24;
   }
 ${transmit}
@@ -249,12 +249,14 @@ void singleChange() {
   assert(!panel.analog);
 }
 
-// Entering drive on an unchanged image powers the analog supply down.
+// Entering drive on an unchanged image powers down the analog supply a full
+// refresh left on.
 void entryPowersDown() {
   auto &d = fresh();
+  d.requestFullRefresh();
   d.requestRefresh();
   settle();
-  assert(panel.partials == 1 && panel.analog);
+  assert(panel.fulls == 1 && panel.analog);
   d.setPixelDrive(true);
   settle();
   assert(panel.scans == 0 && !panel.analog);
@@ -446,16 +448,14 @@ void persistentFailure() {
   assert(panel.fulls == kDriveMaxFailures && !panel.analog);
   panel.failFrom = -1;
   panel.failFulls = 0;
+  // The recovery clears the failure count: a redrive whose first scan fails
+  // right after it is retried at once.
+  panel.failScan = panel.scanAttempts + 1;
+  d.requestFullRefresh();
   d.setPixel(11, false);
   d.requestRefresh();
   settle();
-  assert(panel.fulls == kDriveMaxFailures + 1 && panel.shown == d.app && !panel.analog);
-  // The recovery cleared the failure count: one more failed scan is retried at once.
-  d.setPixel(12, false);
-  d.requestRefresh();
-  panel.failScan = panel.scanAttempts + 1;
-  settle();
-  assert(panel.fulls == kDriveMaxFailures + 2 && panel.shown == d.app);
+  assert(panel.fulls == kDriveMaxFailures + 2 && panel.shown == d.app && !panel.analog);
   d.setPixel(13, false);
   d.requestRefresh();
   settle();
@@ -480,6 +480,21 @@ void analogOffRetry() {
     assert(panel.failAnalogOff == 0 && panel.black[5] == 8 && !panel.analog);
     assert(d.driveEntered_ == !disable);
   }
+}
+
+// A power-down that succeeds ends the streak of failed ones: the next frame
+// still gets its recovery when one LUT load fails.
+void analogOffRecovery() {
+  auto &d = fresh();
+  d.setPixelDrive(true);
+  panel.failAnalogOff = kDriveMaxFailures - 1;
+  settle();
+  assert(panel.failAnalogOff == 0 && !panel.analog);
+  d.setPixel(5, false);
+  d.requestRefresh();
+  panel.failLuts = 1;
+  settle();
+  assert(panel.fulls == 1 && panel.shown == d.app && !panel.analog);
 }
 
 // A power-down that keeps timing out, whether or not the supply dropped, gets
@@ -600,6 +615,7 @@ int main() {
   analogEnableFailure();
   persistentFailure();
   analogOffRetry();
+  analogOffRecovery();
   analogOffFailure();
   exitFailure();
   cleaningCadence();
@@ -624,7 +640,7 @@ test('pixel drive transitions, power, LUT, timeouts, failures and cleaning', () 
 
 // Prove the harness detects each regression the review found.
 for (const [name, from, to] of [
-  ['analog marked off on drive entry', 'enables it and partial updates (0x22 = 0xCF) never disable it.\n\t\t\tanalogOn_ = true;', 'analogOn_ = false;'],
+  ['analog marked off on drive entry', '(activatePartialLut), a partial update (0x22 = 0xCF) turns it off.\n\t\t\tanalogOn_ = true;', 'analogOn_ = false;'],
   ['disable keeps admitting new targets', 'prepareDrive(wantDrive ? frame_ : reinterpret_cast<const uint8_t *>(drive_->target))', 'prepareDrive(frame_)'],
   ['drive consumes the grayscale refresh', '\t\tif (wantDrive) {\n\t\t\tif (forceFullRefresh_', '\t\tif (true) {\n\t\t\tif (forceFullRefresh_'],
   ['pending full refresh dropped on exit', 'standardDue_ = txGrayscale_ || forceFullRefresh_.load(std::memory_order_acquire) ||', 'standardDue_ = txGrayscale_ ||'],
@@ -643,6 +659,7 @@ for (const [name, from, to] of [
   ['failed mask write still scanned', '\t\tif (transportFailed_) return false;\n\t\tsendCommand(0x20);', '\t\tsendCommand(0x20);'],
   ['failed power-down left for the next frame', '\t\t\t\tif (++driveFailures_ < kDriveMaxFailures) return true;\n', ''],
   ['failed power-down retried forever', '\t\t\t\tif (++driveFailures_ < kDriveMaxFailures) return true;', '\t\t\t\tif (true) return true;'],
+  ['power-down keeps the failure count', '} else {\n\t\t\t\tdriveFailures_ = 0;\n\t\t\t}', '}'],
   ['failed power-down trusted', '\t\t\tanalogOn_ = true;\n\t\t\tdriveLutLoaded_ = false;\n\t\t\treturn false;', '\t\t\treturn false;'],
   ['failed waveform rebuild replaced by a partial', 'if (!fullRefresh()) forceFullRefresh_.store(true, std::memory_order_release);', 'fullRefresh();'],
   ['recovery keeps the failure count', '\t\t\t\tholdEndingDue_ = false;\n\t\t\t\tdriveFailures_ = 0;', '\t\t\t\tholdEndingDue_ = false;'],
