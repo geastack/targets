@@ -32,6 +32,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 
 #include "esp_event.h"
@@ -73,9 +74,12 @@ constexpr EventBits_t kFailBit = BIT1;
 
 // configure() and scan() hand their driver work to the default event loop, so
 // it runs on the event task in order with the Wi-Fi events, and one task makes
-// every disconnect, config, scan and connect decision.
+// every disconnect, config, scan and connect decision. kRequestConnect is the
+// event task's own: a connect queued behind the events raised before it. Each
+// request is queued once at most: the driver waits for room to post its
+// events, and an esp_wifi_ call on the event task waits on the driver.
 ESP_EVENT_DEFINE_BASE(GEA_WIFI_STATION_REQUEST);
-enum : std::int32_t { kRequestConfigure, kRequestScan };
+enum : std::int32_t { kRequestConfigure, kRequestScan, kRequestConnect };
 struct ConfigureRequest {
   char ssid[33];
   char password[65];
@@ -95,13 +99,6 @@ public:
     // worker retries); only create what a previous attempt didn't leave behind.
     if (!eventGroup_)
       eventGroup_ = xEventGroupCreate();
-    // Keep credentials set via configure(); fall back to the build-time
-    // defaults only when none were provided before this (deferred) bring-up.
-    if (ssid_[0] == '\0') {
-      std::snprintf(ssid_, sizeof(ssid_), "%s", GEA_EMBEDDED_WIFI_SSID);
-      std::snprintf(password_, sizeof(password_), "%s",
-                    GEA_EMBEDDED_WIFI_PASSWORD);
-    }
 
     ESP_ERROR_CHECK(esp_netif_init());
     // The default event loop may already exist when WiFi is brought up lazily
@@ -126,14 +123,32 @@ public:
     ESP_ERROR_CHECK(esp_event_handler_instance_register(
         GEA_WIFI_STATION_REQUEST, ESP_EVENT_ANY_ID, &WifiStation::eventHandler,
         this, &evtRequest_));
-    requestsReady_.store(true, std::memory_order_release);
 
-    wifi_config_t wifiConfig = {};
-    setCredentials(&wifiConfig, ssid_, password_);
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifiConfig));
-    ESP_ERROR_CHECK(esp_wifi_start());
-    started_ = true;
+    {
+      // configure() stores credentials until the station has started with
+      // them, and queues requests from then on.
+      std::lock_guard<std::mutex> lock(credentialsMutex_);
+      // Keep credentials set via configure(); fall back to the build-time
+      // defaults only when none were provided before this (deferred) bring-up.
+      if (ssid_[0] == '\0') {
+        std::snprintf(ssid_, sizeof(ssid_), "%s", GEA_EMBEDDED_WIFI_SSID);
+        std::snprintf(password_, sizeof(password_), "%s",
+                      GEA_EMBEDDED_WIFI_PASSWORD);
+      }
+      wifi_config_t wifiConfig = {};
+      setCredentials(&wifiConfig, ssid_, password_);
+      ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+      ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifiConfig));
+      ESP_ERROR_CHECK(esp_wifi_start());
+      started_ = true;
+      requestsReady_.store(true, std::memory_order_release);
+    }
+    // A switch still queued when WiFi was turned off, and a scan() that found
+    // the station not started after STA_START had run.
+    if (switchQueued_ && post(kRequestConfigure, nullptr, 0) != ESP_OK)
+      switchQueued_ = false;
+    if (scanPending_ && post(kRequestScan, nullptr, 0) != ESP_OK)
+      scanPending_ = false;
     // Disable modem power-save. The default WIFI_PS_MIN_MODEM sleeps the radio
     // between DTIM beacons; over a sustained multi-minute TLS upload the link
     // goes unreliable and the server's response is lost (the device streams all
@@ -170,6 +185,17 @@ public:
         stopAccessPoint();
       if (!initialized_)
         return;
+      // Stop taking requests before the driver goes. Unregistering waits for
+      // a running handler; queued requests are dropped. A switch still queued
+      // stays queued, and the next bring-up applies it.
+      requestsReady_.store(false, std::memory_order_release);
+      if (evtRequest_) {
+        esp_event_handler_instance_unregister(GEA_WIFI_STATION_REQUEST,
+                                              ESP_EVENT_ANY_ID, evtRequest_);
+        evtRequest_ = nullptr;
+      }
+      attemptLive_ = false;
+      associated_ = false;
       if (scanning_) {
         ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_scan_stop());
         scanning_ = false;
@@ -192,13 +218,6 @@ public:
                                               evtGotIp_);
         evtGotIp_ = nullptr;
       }
-      requestsReady_.store(false, std::memory_order_release);
-      if (evtRequest_) {
-        esp_event_handler_instance_unregister(GEA_WIFI_STATION_REQUEST,
-                                              ESP_EVENT_ANY_ID, evtRequest_);
-        evtRequest_ = nullptr;
-      }
-      leaving_ = false;
       if (netif_) {
         esp_netif_destroy_default_wifi(netif_);
         netif_ = nullptr;
@@ -238,31 +257,33 @@ public:
     else
       ESP_LOGW(kTag, "esp_wifi_start failed while enabling WiFi: %s",
                esp_err_to_name(err));
-    if (started_)
-      resumeConnection();
+    // STA_START connects.
   }
 
-  bool connected() const override { return connected_; }
+  // A network switch configure() queued is not connected yet, whatever the
+  // previous network still reports. The event task resets the connection
+  // before it clears the request, so the request is read first.
+  bool connected() const override { return !switchQueued_ && connected_; }
 
   int rssi() override {
     wifi_ap_record_t ap = {};
-    if (connected_ && esp_wifi_sta_get_ap_info(&ap) == ESP_OK)
+    if (connected() && esp_wifi_sta_get_ap_info(&ap) == ESP_OK)
       rssi_ = ap.rssi;
-    return connected_ ? rssi_ : 0;
+    return connected() ? rssi_ : 0;
   }
 
   std::string ssid() override {
+    if (!connected())
+      return std::string();
     wifi_ap_record_t ap = {};
-    if (connected_ && esp_wifi_sta_get_ap_info(&ap) == ESP_OK &&
-        ap.ssid[0] != '\0') {
-      std::snprintf(ssid_, sizeof(ssid_), "%s",
-                    reinterpret_cast<const char *>(ap.ssid));
-    }
-    return connected_ ? stringOrEmpty(ssid_) : std::string();
+    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK && ap.ssid[0] != '\0')
+      return std::string(reinterpret_cast<const char *>(ap.ssid));
+    std::lock_guard<std::mutex> lock(credentialsMutex_);
+    return stringOrEmpty(ssid_);
   }
 
   std::string ip() const override {
-    return connected_ ? stringOrEmpty(ip_) : std::string("0.0.0.0");
+    return connected() ? stringOrEmpty(ip_) : std::string("0.0.0.0");
   }
 
   std::string mac() override {
@@ -458,21 +479,44 @@ public:
     }
     enabled_ = true;
 
-    // WiFi not up yet (opt-in): bring it up lazily with these credentials.
-    // Until init() registers the request handler, it has not applied ssid_
-    // yet either, so storing them is enough.
-    if (!requestsReady_.load(std::memory_order_acquire)) {
-      debugState_.store(1, std::memory_order_relaxed);
-      storeCredentials(ssid.c_str(), password.c_str());
-      resetConnection();
-      ensureBringUp();
-      return;
-    }
     ConfigureRequest request{};
     std::snprintf(request.ssid, sizeof(request.ssid), "%s", ssid.c_str());
     std::snprintf(request.password, sizeof(request.password), "%s",
                   password.c_str());
-    post(kRequestConfigure, &request, sizeof(request));
+    bool bringUp = false;
+    {
+      std::lock_guard<std::mutex> lock(credentialsMutex_);
+      // WiFi not up yet (opt-in): init() starts the station with these
+      // credentials, so storing them is enough. They replace a switch still
+      // queued from before WiFi was turned off.
+      bringUp = !requestsReady_.load(std::memory_order_acquire);
+      if (bringUp) {
+        debugState_.store(1, std::memory_order_relaxed);
+        std::snprintf(ssid_, sizeof(ssid_), "%s", request.ssid);
+        std::snprintf(password_, sizeof(password_), "%s", request.password);
+        switchQueued_ = false;
+        resetConnection();
+      } else {
+        // The network the station is on changes nothing. Any other request
+        // is a pending switch from here until the event task applies it. A
+        // request already queued applies the newest network.
+        if (connected() && std::strcmp(request.ssid, ssid_) == 0 &&
+            std::strcmp(request.password, password_) == 0)
+          return;
+        requestedNetwork_ = request;
+        if (switchQueued_.exchange(true))
+          return;
+      }
+    }
+    if (bringUp) {
+      ensureBringUp();
+      return;
+    }
+    const esp_err_t err = post(kRequestConfigure, nullptr, 0);
+    if (err != ESP_OK) {
+      switchQueued_ = false;
+      debugLastError_.store(static_cast<int>(err), std::memory_order_relaxed);
+    }
   }
 
   void scan() override {
@@ -487,7 +531,7 @@ public:
         ensureBringUp();
       return;
     }
-    if (!post(kRequestScan, nullptr, 0))
+    if (post(kRequestScan, nullptr, 0) != ESP_OK)
       scanPending_ = false;
   }
 
@@ -546,17 +590,21 @@ private:
                    void *eventData) {
     if (eventBase == GEA_WIFI_STATION_REQUEST) {
       if (eventId == kRequestConfigure)
-        applyConfigure(*static_cast<const ConfigureRequest *>(eventData));
+        applyConfigure();
       else if (eventId == kRequestScan)
         runScan();
+      else if (eventId == kRequestConnect)
+        resumeConnection();
       return;
     }
     if (eventBase == WIFI_EVENT && eventId == WIFI_EVENT_STA_START) {
       // A scan requested before the radio was up runs first; the connect
       // follows from SCAN_DONE so the two do not contend for the radio, or
-      // now if the scan cannot start.
-      if (scanPending_.exchange(false)) {
-        if (enabled_ && startScan() == ESP_OK) {
+      // now if the scan cannot start. scanning() stays true throughout.
+      if (scanPending_) {
+        const bool started = enabled_ && startScan() == ESP_OK;
+        scanPending_ = false;
+        if (started) {
           connectAfterScan_ = true;
           return;
         }
@@ -564,27 +612,39 @@ private:
       resumeConnection();
     } else if (eventBase == WIFI_EVENT &&
                eventId == WIFI_EVENT_STA_DISCONNECTED) {
+      // A disconnect from another network than the one the station joins is
+      // the network left's, which esp_wifi_remote can deliver after the next
+      // connect, or even after the next association.
       const auto *event =
-          static_cast<const wifi_event_sta_disconnected_t *>(eventData);
+          static_cast<wifi_event_sta_disconnected_t *>(eventData);
+      if (event->ssid_len != 0 &&
+          (event->ssid_len != std::strlen(ssid_) ||
+           std::memcmp(event->ssid, ssid_, event->ssid_len) != 0))
+        return;
       resetConnection();
-      // Our own leave(): whoever left resumes the connection. The event may
-      // arrive after that caller has already reconnected.
-      if (event && event->reason == WIFI_REASON_ASSOC_LEAVE &&
-          leaving_.exchange(false))
+      associated_ = false;
+      // Only the live attempt's own disconnect reconnects. leave() ends the
+      // attempt before its event, and a disconnect raised before a leave is
+      // handled before the rejoin() that starts the next attempt.
+      if (!attemptLive_.exchange(false))
         return;
       if (enabled_)
         ESP_LOGW(kTag, "WiFi disconnected, retrying...");
       resumeConnection();
     } else if (eventBase == WIFI_EVENT &&
                eventId == WIFI_EVENT_STA_CONNECTED) {
-      // A leave that raised no event (the station was not associated) is over
-      // once the station associates again: a later ASSOC_LEAVE comes from the
-      // AP. A CONNECTED raised before a leave that ran first finds the station
-      // no longer associated.
+      // An association is a live attempt, whoever started it. A CONNECTED
+      // raised before a leave finds the station no longer associated.
       wifi_ap_record_t ap = {};
-      if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK)
-        leaving_ = false;
+      if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+        attemptLive_ = true;
+        associated_ = true;
+      }
     } else if (eventBase == IP_EVENT && eventId == IP_EVENT_STA_GOT_IP) {
+      // An address raised before the live attempt associated belongs to the
+      // network left, even one queued after the next connect.
+      if (!associated_)
+        return;
       auto *event = static_cast<ip_event_got_ip_t *>(eventData);
       ESP_LOGI(kTag, "Connected! IP: " IPSTR, IP2STR(&event->ip_info.ip));
       connected_ = true;
@@ -610,28 +670,48 @@ private:
     std::snprintf(ip_, sizeof(ip_), "0.0.0.0");
   }
 
-  // Every (re)connect goes through here.
+  // Every connect goes through here, one attempt at a time: a live attempt,
+  // or the association it made, owns the station until its disconnect.
   void resumeConnection() {
-    if (!enabled_ || ssid_[0] == '\0')
+    if (!enabled_ || ssid_[0] == '\0' || attemptLive_)
       return;
     // esp_wifi_connect() aborts a running scan: connect once it is done.
     if (scanning_) {
       connectAfterScan_ = true;
       return;
     }
-    ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_connect());
+    // The driver refuses a connect while an attempt is in flight
+    // (ESP_ERR_WIFI_STATE on an ESP32-S3): that attempt stays live.
+    const esp_err_t err = esp_wifi_connect();
+    if (err == ESP_OK || err == ESP_ERR_WIFI_STATE)
+      attemptLive_ = true;
+    else
+      ESP_LOGE(kTag, "esp_wifi_connect failed: %s", esp_err_to_name(err));
   }
 
+  // The event task writes the credentials; configure() reads them from the
+  // app task.
   void storeCredentials(const char *ssid, const char *password) {
+    std::lock_guard<std::mutex> lock(credentialsMutex_);
     std::snprintf(ssid_, sizeof(ssid_), "%s", ssid);
     std::snprintf(password_, sizeof(password_), "%s", password);
   }
 
-  // A disconnect we ask for. ESP-IDF reports it as WIFI_REASON_ASSOC_LEAVE,
-  // possibly after the caller has reconnected; handleEvent ignores that one.
+  // A disconnect we ask for ends the live attempt, so its own event, raised
+  // only for an associated station, reconnects nothing.
   void leave() {
-    leaving_ = true;
+    attemptLive_ = false;
+    associated_ = false;
     ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_disconnect());
+  }
+
+  // The connect after a leave() in the same handler, queued so the leave's
+  // event and any disconnect raised before it are handled first. The event
+  // task cannot wait on its own full queue: then it connects at once, and a
+  // disconnect still queued can cost one more connect.
+  void rejoin() {
+    if (post(kRequestConnect, nullptr, 0, 0) != ESP_OK)
+      resumeConnection();
   }
 
   esp_err_t startScan() {
@@ -646,24 +726,40 @@ private:
   }
 
   // Hand a request to the event task.
-  bool post(std::int32_t request, const void *data, std::size_t size) {
-    const esp_err_t err = esp_event_post(GEA_WIFI_STATION_REQUEST, request,
-                                         data, size, pdMS_TO_TICKS(1000));
+  esp_err_t post(std::int32_t request, const void *data, std::size_t size,
+                 TickType_t wait = pdMS_TO_TICKS(1000)) {
+    const esp_err_t err =
+        esp_event_post(GEA_WIFI_STATION_REQUEST, request, data, size, wait);
     if (err != ESP_OK)
       ESP_LOGE(kTag, "WiFi request %d not queued: %s",
                static_cast<int>(request), esp_err_to_name(err));
-    return err == ESP_OK;
+    return err;
   }
 
-  // configure() on the event task. ssid_/password_ are what the driver holds:
-  // a request it rejected is not stored, so repeating it applies it again.
-  void applyConfigure(const ConfigureRequest &request) {
-    const bool unchanged = std::strcmp(request.ssid, ssid_) == 0 &&
-                           std::strcmp(request.password, password_) == 0;
-    if (unchanged && connected_)
-      return;
+  // configure() on the event task, for the newest network requested.
+  // ssid_/password_ are what the driver holds: a request it rejected is not
+  // stored, so repeating it applies it again. The switch stops pending here:
+  // connected_ now describes the network the driver holds, and only an attempt
+  // started after this sets it again. A configure() from here on queues again.
+  void applyConfigure() {
+    ConfigureRequest request;
+    {
+      std::lock_guard<std::mutex> lock(credentialsMutex_);
+      request = requestedNetwork_;
+      const bool unchanged = connected_ &&
+                             std::strcmp(request.ssid, ssid_) == 0 &&
+                             std::strcmp(request.password, password_) == 0;
+      if (!unchanged)
+        resetConnection();
+      switchQueued_ = false;
+      if (unchanged)
+        return;
+    }
+    switchTo(request);
+  }
+
+  void switchTo(const ConfigureRequest &request) {
     debugState_.store(1, std::memory_order_relaxed);
-    resetConnection();
     if (request.ssid[0] == '\0') {
       storeCredentials(request.ssid, request.password);
       return;
@@ -683,23 +779,26 @@ private:
                esp_err_to_name(err));
       debugLastError_.store(static_cast<int>(err), std::memory_order_relaxed);
     }
-    resumeConnection();
+    rejoin();
   }
 
   // scan() on the event task. The driver refuses to scan while the station is
   // connecting, as it does in a reconnect loop to a network that is gone.
   // Pause the loop for the scan and resume it once: after the scan, or now if
-  // it still cannot start.
+  // it still cannot start. The request stays pending until the scan started
+  // or failed, so scanning() stays true from scan() to SCAN_DONE.
   void runScan() {
-    if (!scanPending_.exchange(false) || !enabled_ || scanning_)
+    if (!scanPending_)
       return;
-    if (startScan() != ESP_ERR_WIFI_STATE || ssid_[0] == '\0')
-      return;
-    leave();
-    if (startScan() == ESP_OK)
-      connectAfterScan_ = true;
-    else
-      resumeConnection();
+    if (enabled_ && !scanning_ && startScan() == ESP_ERR_WIFI_STATE &&
+        ssid_[0] != '\0') {
+      leave();
+      if (startScan() == ESP_OK)
+        connectAfterScan_ = true;
+      else
+        rejoin();
+    }
+    scanPending_ = false;
   }
 
   void handleScanDone() {
@@ -932,6 +1031,7 @@ private:
         esp_timer_stop(bringUpRetryTimer_);
       }
       bringUpDeferred_ = false;
+      scanPending_ = false;
       gea::platform::display::Display::reserveInternal(0);
       ESP_LOGE(kTag, "wifi bring-up worker create failed after staging shrink; "
                      "WiFi unavailable");
@@ -974,7 +1074,7 @@ public:
 
 private:
   EventGroupHandle_t eventGroup_ = nullptr;
-  bool connected_ = false;
+  std::atomic<bool> connected_{false};
 #ifdef GEA_EMBEDDED_WIFI_DISABLED
   bool enabled_ = false;
 #else
@@ -1055,17 +1155,24 @@ private:
   esp_event_handler_instance_t evtGotIp_ = nullptr;
   esp_event_handler_instance_t evtRequest_ = nullptr;
   std::atomic<bool> requestsReady_{false};
+  // A configure() request is queued and not yet applied.
+  std::atomic<bool> switchQueued_{false};
   int rssi_ = 0;
+  std::mutex credentialsMutex_;
   char ssid_[33] = "";
   char password_[65] = "";
+  // The newest network configure() requested. Guarded by credentialsMutex_.
+  ConfigureRequest requestedNetwork_{};
   char ip_[16] = "0.0.0.0";
   char mac_[18] = "";
   // The app task and the event task both read and write these.
   std::atomic<bool> scanning_{false};
   std::atomic<bool> scanPending_{false};
   std::atomic<bool> connectAfterScan_{false};
-  // leave() was called and its ASSOC_LEAVE event has not arrived yet.
-  std::atomic<bool> leaving_{false};
+  // An esp_wifi_connect() or association whose disconnect has not arrived.
+  std::atomic<bool> attemptLive_{false};
+  // The live attempt associated, and its disconnect has not arrived.
+  std::atomic<bool> associated_{false};
   int scanCount_ = 0;
   char scanSsids_[kScanMax][33]{};
   int scanRssi_[kScanMax]{};
