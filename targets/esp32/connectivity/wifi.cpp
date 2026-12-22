@@ -185,9 +185,9 @@ public:
         stopAccessPoint();
       if (!initialized_)
         return;
-      // Stop taking requests before the driver goes. Unregistering waits for
-      // a running handler; queued requests are dropped. A switch still queued
-      // stays queued, and the next bring-up applies it.
+      // Stop taking requests before the driver goes. Unregistering leaves the
+      // requests already queued in the event loop. A switch still queued stays
+      // queued, and the next bring-up applies it.
       requestsReady_.store(false, std::memory_order_release);
       if (evtRequest_) {
         esp_event_handler_instance_unregister(GEA_WIFI_STATION_REQUEST,
@@ -614,7 +614,7 @@ private:
                eventId == WIFI_EVENT_STA_DISCONNECTED) {
       // A disconnect from another network than the one the station joins is
       // the network left's, which esp_wifi_remote can deliver after the next
-      // connect, or even after the next association.
+      // connect.
       const auto *event =
           static_cast<wifi_event_sta_disconnected_t *>(eventData);
       if (event->ssid_len != 0 &&
@@ -681,9 +681,9 @@ private:
       return;
     }
     // The driver refuses a connect while an attempt is in flight
-    // (ESP_ERR_WIFI_STATE on an ESP32-S3): that attempt stays live.
+    // (ESP_ERR_WIFI_CONN on an ESP32-S3): that attempt stays live.
     const esp_err_t err = esp_wifi_connect();
-    if (err == ESP_OK || err == ESP_ERR_WIFI_STATE)
+    if (err == ESP_OK || err == ESP_ERR_WIFI_CONN)
       attemptLive_ = true;
     else
       ESP_LOGE(kTag, "esp_wifi_connect failed: %s", esp_err_to_name(err));
@@ -745,6 +745,10 @@ private:
     ConfigureRequest request;
     {
       std::lock_guard<std::mutex> lock(credentialsMutex_);
+      // A request queued before WiFi was turned off can arrive during or after
+      // the next bring-up, which applies a switch still pending itself.
+      if (!requestsReady_ || !switchQueued_)
+        return;
       request = requestedNetwork_;
       const bool unchanged = connected_ &&
                              std::strcmp(request.ssid, ssid_) == 0 &&
@@ -761,6 +765,7 @@ private:
   void switchTo(const ConfigureRequest &request) {
     debugState_.store(1, std::memory_order_relaxed);
     if (request.ssid[0] == '\0') {
+      leave();
       storeCredentials(request.ssid, request.password);
       return;
     }

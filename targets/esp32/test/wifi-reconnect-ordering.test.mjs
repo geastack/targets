@@ -53,7 +53,7 @@ constexpr std::int32_t ESP_EVENT_ANY_ID = -1;
 #define pdMS_TO_TICKS(ms) (ms)
 #define ESP_EVENT_DEFINE_BASE(id) esp_event_base_t const id = #id
 constexpr esp_err_t ESP_OK = 0, ESP_ERR_INVALID_ARG = 0x102, ESP_ERR_TIMEOUT = 0x107, ESP_ERR_WIFI_NOT_CONNECT = 0x300f,
-                    ESP_ERR_WIFI_STATE = 0x3007, ESP_ERR_WIFI_PASSWORD = 0x300a, ESP_ERR_WIFI_NVS = 0x300c;
+                    ESP_ERR_WIFI_STATE = 0x3006, ESP_ERR_WIFI_CONN = 0x3007, ESP_ERR_WIFI_NVS = 0x3008, ESP_ERR_WIFI_PASSWORD = 0x300b;
 const char *WIFI_EVENT = "WIFI_EVENT", *IP_EVENT = "IP_EVENT";
 enum { WIFI_EVENT_STA_START, WIFI_EVENT_STA_CONNECTED, WIFI_EVENT_STA_DISCONNECTED, WIFI_EVENT_SCAN_DONE, IP_EVENT_STA_GOT_IP };
 enum { WIFI_REASON_ASSOC_LEAVE = 8, WIFI_REASON_BEACON_TIMEOUT = 200, WIFI_REASON_NO_AP_FOUND = 201 };
@@ -125,7 +125,7 @@ esp_err_t esp_event_post(esp_event_base_t base, std::int32_t id, const void *dat
 // flight.
 esp_err_t esp_wifi_connect() {
   ++driver.connects;
-  if (driver.connecting) return ESP_ERR_WIFI_STATE;
+  if (driver.connecting) return ESP_ERR_WIFI_CONN;
   driver.connecting = true;
   return ESP_OK;
 }
@@ -162,11 +162,11 @@ esp_err_t esp_wifi_start() { return ESP_OK; }
 esp_err_t esp_wifi_stop() { assert(!driver.requestsRegistered); return ESP_OK; }
 esp_err_t esp_wifi_deinit() { assert(!driver.requestsRegistered); return ESP_OK; }
 esp_err_t esp_wifi_scan_stop() { driver.scanning = false; return ESP_OK; }
-// Unregistering the request handler drops the requests still queued.
+// Queued posts stay in the event loop and reach whichever handler is registered
+// when they are delivered.
 esp_err_t esp_event_handler_instance_unregister(esp_event_base_t base, std::int32_t, esp_event_handler_instance_t) {
   if (base != GEA_WIFI_STATION_REQUEST) return ESP_OK;
   driver.requestsRegistered = false;
-  std::erase_if(driver.queue, [](const Event &event) { return event.base == GEA_WIFI_STATION_REQUEST; });
   return ESP_OK;
 }
 esp_err_t esp_wifi_scan_start(const wifi_scan_config_t *, bool) {
@@ -216,6 +216,7 @@ bool stationScanning() { return station && station->scanning(); }
 void appConfigure(const std::string &network) { station->configure(network, network + "pass"); }
 
 void deliver(const Event &event) {
+  if (event.base == GEA_WIFI_STATION_REQUEST && !driver.requestsRegistered) return;
   wifi_event_sta_disconnected_t disconnected{};
   std::memcpy(disconnected.ssid, event.ssid.data(), event.ssid.size());
   disconnected.ssid_len = static_cast<std::uint8_t>(event.ssid.size());
@@ -414,19 +415,57 @@ void lateEventsAfterRejoin() {
 
 // Turning WiFi off stops requests before the driver goes. A switch still
 // queued stays queued for the next bring-up; a configure() while off replaces
-// it and brings WiFi up with its network.
+// it and brings WiFi up with its network. The request queued before WiFi went
+// off, delivered during or after the bring-up, neither replaces that network
+// nor applies the switch twice.
 void disableWithQueuedSwitch() {
-  for (const bool configureWhileOff : {false, true}) {
-    auto &s = connectedHome();
-    s.configure("office", "officepass");
-    s.setEnabled(false);
-    assert(driver.queue.empty() && !s.connected() && driver.connects == 0);
-    assert(s.switchQueued_ && std::strcmp(s.requestedNetwork_.ssid, "office") == 0);
-    if (configureWhileOff) {
-      s.configure("cafe", "cafepass");
-      assert(driver.queue.empty() && s.bringUps == 1);
-      assert(!s.switchQueued_ && std::strcmp(s.ssid_, "cafe") == 0);
+  for (const bool configureWhileOff : {false, true})
+    for (const bool duringBringUp : {false, true}) {
+      auto &s = connectedHome();
+      s.configure("office", "officepass");
+      s.setEnabled(false);
+      assert(driver.queue.size() == 1 && !s.connected() && driver.connects == 0);
+      assert(s.switchQueued_ && std::strcmp(s.requestedNetwork_.ssid, "office") == 0);
+      if (configureWhileOff) {
+        s.configure("cafe", "cafepass");
+        assert(driver.queue.size() == 1 && s.bringUps == 1);
+        assert(!s.switchQueued_ && std::strcmp(s.ssid_, "cafe") == 0);
+      }
+      // As init() does: register, start the station, take requests, and queue
+      // a switch still pending.
+      s.enabled_ = s.initialized_ = true;
+      driver.requestsRegistered = true;
+      if (duringBringUp) deliverNext();
+      assert(driver.configs == 0 && driver.connects == 0);
+      driver.configured = s.ssid_;
+      s.started_ = true;
+      s.requestsReady_ = true;
+      if (s.switchQueued_) assert(s.post(kRequestConfigure, nullptr, 0) == ESP_OK);
+      deliver({WIFI_EVENT, WIFI_EVENT_STA_START, 0});
+      deliverQueued();
+      const std::string network = configureWhileOff ? "cafe" : "office";
+      assert(driver.configured == network && s.ssid_ == network);
+      assert(driver.connects == (configureWhileOff ? 1 : 2));
+      associate();
+      assert(s.connected());
     }
+}
+
+// An empty SSID leaves the network, or ends the attempt to join it, and nothing
+// reconnects until the next configure().
+void clearedNetwork() {
+  for (const bool reconnecting : {false, true}) {
+    auto &s = connectedHome();
+    if (reconnecting) lose(WIFI_REASON_BEACON_TIMEOUT);
+    const int connects = driver.connects;
+    s.configure("", "");
+    deliverQueued();
+    assert(!driver.associated && !driver.connecting && driver.connects == connects);
+    assert(!s.connected() && s.ssid().empty());
+    s.configure("office", "officepass");
+    deliverQueued();
+    associate();
+    assert(s.connected() && driver.configured == "office" && driver.connects == connects + 1);
   }
 }
 
@@ -663,6 +702,7 @@ int main() {
   switchDuringApply();
   lateEventsAfterRejoin();
   disableWithQueuedSwitch();
+  clearedNetwork();
   startDuringSwitch();
   staleEventsBehindSwitch();
   switchVisibility();
@@ -700,10 +740,13 @@ for (const [name, from, to] of [
   ['association not recorded', '        associated_ = true;\n      }', '      }'],
   ['stale address reported as connected', '      if (!associated_)\n        return;\n      auto *event', '      auto *event'],
   ['address before association reported', '      if (!associated_)\n        return;\n      auto *event', '      if (!attemptLive_)\n        return;\n      auto *event'],
-  ['refused connect ends the attempt in flight', '    if (err == ESP_OK || err == ESP_ERR_WIFI_STATE)\n      attemptLive_ = true;', '    if (err == ESP_OK)\n      attemptLive_ = true;'],
+  ['refused connect ends the attempt in flight', '    if (err == ESP_OK || err == ESP_ERR_WIFI_CONN)\n      attemptLive_ = true;', '    if (err == ESP_OK)\n      attemptLive_ = true;'],
   ['late leave event reconnects', '      if (event->ssid_len != 0 &&', '      if (false &&'],
   ['late leave event drops the new link', '      const auto *event =\n          static_cast<wifi_event_sta_disconnected_t *>(eventData);', '      resetConnection();\n      const auto *event =\n          static_cast<wifi_event_sta_disconnected_t *>(eventData);'],
   ['requests taken while the driver stops', '      requestsReady_.store(false, std::memory_order_release);\n      if (evtRequest_) {\n        esp_event_handler_instance_unregister(GEA_WIFI_STATION_REQUEST,\n                                              ESP_EVENT_ANY_ID, evtRequest_);\n        evtRequest_ = nullptr;\n      }\n      attemptLive_ = false;', '      attemptLive_ = false;'],
+  ['request from before a disable replaces the network', '      if (!requestsReady_ || !switchQueued_)\n        return;', '      if (!requestsReady_)\n        return;'],
+  ['switch applied during the bring-up', '      if (!requestsReady_ || !switchQueued_)\n        return;', '      if (!switchQueued_)\n        return;'],
+  ['cleared network left associated', "    if (request.ssid[0] == '\\0') {\n      leave();", "    if (request.ssid[0] == '\\0') {"],
   ['queued switch dropped on disable', '      attemptLive_ = false;\n      associated_ = false;\n      if (scanning_) {', '      attemptLive_ = false;\n      associated_ = false;\n      switchQueued_ = false;\n      if (scanning_) {'],
   ['switch connects right after its leave', '      debugLastError_.store(static_cast<int>(err), std::memory_order_relaxed);\n    }\n    rejoin();', '      debugLastError_.store(static_cast<int>(err), std::memory_order_relaxed);\n    }\n    resumeConnection();'],
   ['scan retry connects right after its leave', '      else\n        rejoin();', '      else\n        resumeConnection();'],
