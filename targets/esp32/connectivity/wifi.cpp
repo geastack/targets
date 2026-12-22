@@ -75,11 +75,23 @@ constexpr EventBits_t kFailBit = BIT1;
 // configure() and scan() hand their driver work to the default event loop, so
 // it runs on the event task in order with the Wi-Fi events, and one task makes
 // every disconnect, config, scan and connect decision. kRequestConnect is the
-// event task's own: a connect queued behind the events raised before it. Each
-// request is queued once at most: the driver waits for room to post its
-// events, and an esp_wifi_ call on the event task waits on the driver.
+// event task's own: a connect queued behind the events raised before it.
+// kRequestCheckAttempt comes from the attempt timer. The app cannot fill the
+// queue with requests: the driver waits for room to post its events, and an
+// esp_wifi_ call on the event task waits on the driver.
 ESP_EVENT_DEFINE_BASE(GEA_WIFI_STATION_REQUEST);
-enum : std::int32_t { kRequestConfigure, kRequestScan, kRequestConnect };
+enum : std::int32_t {
+  kRequestConfigure,
+  kRequestScan,
+  kRequestConnect,
+  kRequestCheckAttempt,
+  kRequestCount
+};
+constexpr std::uint64_t kRefusedRequestRetryUs = 50 * 1000;
+constexpr std::uint64_t kAttemptCheckUs = 10 * 1000 * 1000;
+constexpr int kMaxAttemptChecks = 3;
+// One value, so a reader never sees a scan between two flags.
+enum class ScanState { idle, pending, running };
 struct ConfigureRequest {
   char ssid[33];
   char password[65];
@@ -114,6 +126,7 @@ public:
     if (!initializeRadio())
       return false;
 
+    ESP_ERROR_CHECK(createStationTimers());
     ESP_ERROR_CHECK(esp_event_handler_instance_register(
         WIFI_EVENT, ESP_EVENT_ANY_ID, &WifiStation::eventHandler, this,
         &evtAnyId_));
@@ -145,10 +158,10 @@ public:
     }
     // A switch still queued when WiFi was turned off, and a scan() that found
     // the station not started after STA_START had run.
-    if (switchQueued_ && post(kRequestConfigure, nullptr, 0) != ESP_OK)
-      switchQueued_ = false;
-    if (scanPending_ && post(kRequestScan, nullptr, 0) != ESP_OK)
-      scanPending_ = false;
+    if (switchQueued_)
+      queueRequest(kRequestConfigure);
+    if (scanState_ == ScanState::pending)
+      queueRequest(kRequestScan);
     // Disable modem power-save. The default WIFI_PS_MIN_MODEM sleeps the radio
     // between DTIM beacons; over a sustained multi-minute TLS upload the link
     // goes unreliable and the server's response is lost (the device streams all
@@ -179,7 +192,7 @@ public:
     enabled_ = enabled;
 
     if (!enabled_) {
-      scanPending_ = false;
+      endScan(ScanState::pending);
       connectAfterScan_ = false;
       if (apNetif_ || apOwnsRadio_)
         stopAccessPoint();
@@ -194,11 +207,15 @@ public:
                                               ESP_EVENT_ANY_ID, evtRequest_);
         evtRequest_ = nullptr;
       }
+      esp_timer_stop(requestTimer_);
+      esp_timer_stop(attemptTimer_);
+      refusedRequests_ = 0;
+      attemptChecks_ = 0;
       attemptLive_ = false;
       associated_ = false;
-      if (scanning_) {
+      if (scanState_ == ScanState::running) {
         ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_scan_stop());
-        scanning_ = false;
+        endScan(ScanState::running);
       }
       ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_disconnect());
       ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_stop());
@@ -512,30 +529,27 @@ public:
       ensureBringUp();
       return;
     }
-    const esp_err_t err = post(kRequestConfigure, nullptr, 0);
-    if (err != ESP_OK) {
-      switchQueued_ = false;
-      debugLastError_.store(static_cast<int>(err), std::memory_order_relaxed);
-    }
+    queueRequest(kRequestConfigure);
   }
 
   void scan() override {
-    if (!enabled_ || scanning_ || scanPending_)
+    // The setup access point's radio has no station to scan with.
+    ScanState idle = ScanState::idle;
+    if (!enabled_ || apOwnsRadio_ ||
+        !scanState_.compare_exchange_strong(idle, ScanState::pending))
       return;
     // Opt-in radio: enabled() is already true before the first bring-up, so a
     // scan request is what starts it. STA_START or the request below runs it,
     // whichever comes first.
-    scanPending_ = true;
     if (!initialized_ || !started_) {
       if (!initialized_)
         ensureBringUp();
       return;
     }
-    if (post(kRequestScan, nullptr, 0) != ESP_OK)
-      scanPending_ = false;
+    queueRequest(kRequestScan);
   }
 
-  bool scanning() const override { return scanning_ || scanPending_; }
+  bool scanning() const override { return scanState_ != ScanState::idle; }
   int scanCount() const override { return scanCount_; }
 
   gea::framework::network::WifiNetwork networkAt(int index) const override {
@@ -595,19 +609,20 @@ private:
         runScan();
       else if (eventId == kRequestConnect)
         resumeConnection();
+      else if (eventId == kRequestCheckAttempt)
+        checkAttempt();
       return;
     }
     if (eventBase == WIFI_EVENT && eventId == WIFI_EVENT_STA_START) {
       // A scan requested before the radio was up runs first; the connect
       // follows from SCAN_DONE so the two do not contend for the radio, or
       // now if the scan cannot start. scanning() stays true throughout.
-      if (scanPending_) {
-        const bool started = enabled_ && startScan() == ESP_OK;
-        scanPending_ = false;
-        if (started) {
+      if (scanState_ == ScanState::pending) {
+        if (enabled_ && startScan() == ESP_OK) {
           connectAfterScan_ = true;
           return;
         }
+        endScan(ScanState::pending);
       }
       resumeConnection();
     } else if (eventBase == WIFI_EVENT &&
@@ -628,6 +643,7 @@ private:
       // handled before the rejoin() that starts the next attempt.
       if (!attemptLive_.exchange(false))
         return;
+      attemptChecks_ = 0;
       if (enabled_)
         ESP_LOGW(kTag, "WiFi disconnected, retrying...");
       resumeConnection();
@@ -676,17 +692,39 @@ private:
     if (!enabled_ || ssid_[0] == '\0' || attemptLive_)
       return;
     // esp_wifi_connect() aborts a running scan: connect once it is done.
-    if (scanning_) {
+    if (scanState_ == ScanState::running) {
       connectAfterScan_ = true;
       return;
     }
     // The driver refuses a connect while an attempt is in flight
     // (ESP_ERR_WIFI_CONN on an ESP32-S3): that attempt stays live.
     const esp_err_t err = esp_wifi_connect();
-    if (err == ESP_OK || err == ESP_ERR_WIFI_CONN)
+    if (err == ESP_OK || err == ESP_ERR_WIFI_CONN) {
       attemptLive_ = true;
-    else
+      esp_timer_stop(attemptTimer_);
+      esp_timer_start_once(attemptTimer_, kAttemptCheckUs);
+    } else {
       ESP_LOGE(kTag, "esp_wifi_connect failed: %s", esp_err_to_name(err));
+    }
+  }
+
+  // esp_wifi_connect() can return ESP_OK and start nothing: a C6 that has not
+  // handled the last disconnect yet does. An attempt still without an event
+  // when its timer fires is connected again, a bounded number of times. One in
+  // flight is not disturbed: its driver refuses the connect, which a P4 sees
+  // as ESP_OK.
+  void checkAttempt() {
+    wifi_ap_record_t ap = {};
+    if (!attemptLive_ || associated_ || esp_wifi_sta_get_ap_info(&ap) == ESP_OK)
+      return;
+    if (attemptChecks_ == kMaxAttemptChecks) {
+      ESP_LOGE(kTag, "WiFi connect got no answer after %d retries",
+               kMaxAttemptChecks);
+      return;
+    }
+    ++attemptChecks_;
+    attemptLive_ = false;
+    resumeConnection();
   }
 
   // The event task writes the credentials; configure() reads them from the
@@ -700,19 +738,16 @@ private:
   // A disconnect we ask for ends the live attempt, so its own event, raised
   // only for an associated station, reconnects nothing.
   void leave() {
+    esp_timer_stop(attemptTimer_);
+    attemptChecks_ = 0;
     attemptLive_ = false;
     associated_ = false;
     ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_disconnect());
   }
 
   // The connect after a leave() in the same handler, queued so the leave's
-  // event and any disconnect raised before it are handled first. The event
-  // task cannot wait on its own full queue: then it connects at once, and a
-  // disconnect still queued can cost one more connect.
-  void rejoin() {
-    if (post(kRequestConnect, nullptr, 0, 0) != ESP_OK)
-      resumeConnection();
-  }
+  // event and any disconnect raised before it are handled first.
+  void rejoin() { queueRequest(kRequestConnect); }
 
   esp_err_t startScan() {
     wifi_scan_config_t scanConfig = {};
@@ -721,19 +756,72 @@ private:
     scanConfig.scan_time.active.max = 300;
     const esp_err_t err = esp_wifi_scan_start(&scanConfig, false);
     if (err == ESP_OK)
-      scanning_ = true;
+      scanState_ = ScanState::running;
     return err;
   }
 
-  // Hand a request to the event task.
-  esp_err_t post(std::int32_t request, const void *data, std::size_t size,
-                 TickType_t wait = pdMS_TO_TICKS(1000)) {
-    const esp_err_t err =
-        esp_event_post(GEA_WIFI_STATION_REQUEST, request, data, size, wait);
-    if (err != ESP_OK)
-      ESP_LOGE(kTag, "WiFi request %d not queued: %s",
-               static_cast<int>(request), esp_err_to_name(err));
-    return err;
+  // Ends the scan only in the state the caller handled, so a scan() requested
+  // meanwhile is kept.
+  void endScan(ScanState handled) {
+    scanState_.compare_exchange_strong(handled, ScanState::idle);
+  }
+
+  esp_err_t createStationTimers() {
+    if (!requestTimer_) {
+      const esp_timer_create_args_t args = {
+          .callback = &WifiStation::requestTimerFired,
+          .arg = this,
+          .dispatch_method = ESP_TIMER_TASK,
+          .name = "wifi_request",
+          .skip_unhandled_events = true,
+      };
+      const esp_err_t err = esp_timer_create(&args, &requestTimer_);
+      if (err != ESP_OK)
+        return err;
+    }
+    if (attemptTimer_)
+      return ESP_OK;
+    const esp_timer_create_args_t args = {
+        .callback = &WifiStation::attemptTimerFired,
+        .arg = this,
+        .dispatch_method = ESP_TIMER_TASK,
+        .name = "wifi_attempt",
+        .skip_unhandled_events = true,
+    };
+    return esp_timer_create(&args, &attemptTimer_);
+  }
+
+  static void requestTimerFired(void *arg) {
+    static_cast<WifiStation *>(arg)->retryRefusedRequests();
+  }
+
+  static void attemptTimerFired(void *arg) {
+    auto *self = static_cast<WifiStation *>(arg);
+    if (self->requestsReady_)
+      self->queueRequest(kRequestCheckAttempt);
+  }
+
+  // Hand a request to the event task without waiting. One that a full queue
+  // refuses stays pending, and the timer queues it again.
+  void queueRequest(std::int32_t request) {
+    if (esp_event_post(GEA_WIFI_STATION_REQUEST, request, nullptr, 0, 0) ==
+        ESP_OK)
+      return;
+    refusedRequests_.fetch_or(1u << request);
+    esp_timer_start_once(requestTimer_, kRefusedRequestRetryUs);
+  }
+
+  // Each request is cleared before it is queued again, so one refused
+  // meanwhile is kept. Once WiFi is off, the next bring-up queues what is
+  // still pending.
+  void retryRefusedRequests() {
+    if (!requestsReady_)
+      return;
+    for (std::int32_t request = 0; request < kRequestCount; request++) {
+      const std::uint32_t refused = 1u << request;
+      if (refusedRequests_.fetch_and(~refused) & refused)
+        queueRequest(request);
+    }
   }
 
   // configure() on the event task, for the newest network requested.
@@ -793,23 +881,22 @@ private:
   // it still cannot start. The request stays pending until the scan started
   // or failed, so scanning() stays true from scan() to SCAN_DONE.
   void runScan() {
-    if (!scanPending_)
+    if (scanState_ != ScanState::pending)
       return;
-    if (enabled_ && !scanning_ && startScan() == ESP_ERR_WIFI_STATE &&
-        ssid_[0] != '\0') {
+    if (enabled_ && startScan() == ESP_ERR_WIFI_STATE && ssid_[0] != '\0') {
       leave();
       if (startScan() == ESP_OK)
         connectAfterScan_ = true;
       else
         rejoin();
     }
-    scanPending_ = false;
+    endScan(ScanState::pending);
   }
 
   void handleScanDone() {
     std::uint16_t found = 0;
     if (esp_wifi_scan_get_ap_num(&found) != ESP_OK) {
-      scanning_ = false;
+      endScan(ScanState::running);
       return;
     }
 
@@ -818,7 +905,7 @@ private:
       std::uint16_t actual = toRead;
       if (esp_wifi_scan_get_ap_records(&actual, scanRecords_) != ESP_OK) {
         esp_wifi_clear_ap_list();
-        scanning_ = false;
+        endScan(ScanState::running);
         return;
       }
       toRead = actual;
@@ -831,7 +918,7 @@ private:
       scanSecured_[i] = scanRecords_[i].authmode == WIFI_AUTH_OPEN ? 0 : 1;
     }
     scanCount_ = toRead;
-    scanning_ = false;
+    endScan(ScanState::running);
   }
 
   bool initializeRadio() {
@@ -912,7 +999,7 @@ private:
         debugState_.store(4, std::memory_order_relaxed);
         ESP_LOGE(kTag, "WiFi coprocessor did not come up (%s); continuing without WiFi",
                  esp_err_to_name(up));
-        scanPending_ = false;
+        endScan(ScanState::pending);
         return false;
       }
       coprocessorUp = true;
@@ -924,7 +1011,7 @@ private:
       debugState_.store(4, std::memory_order_relaxed);
       ESP_LOGE(kTag, "esp_wifi_init failed (%s); continuing without WiFi",
                esp_err_to_name(err));
-      scanPending_ = false;
+      endScan(ScanState::pending);
       return false;
     }
     initialized_ = true;
@@ -1036,7 +1123,7 @@ private:
         esp_timer_stop(bringUpRetryTimer_);
       }
       bringUpDeferred_ = false;
-      scanPending_ = false;
+      endScan(ScanState::pending);
       gea::platform::display::Display::reserveInternal(0);
       ESP_LOGE(kTag, "wifi bring-up worker create failed after staging shrink; "
                      "WiFi unavailable");
@@ -1171,13 +1258,18 @@ private:
   char ip_[16] = "0.0.0.0";
   char mac_[18] = "";
   // The app task and the event task both read and write these.
-  std::atomic<bool> scanning_{false};
-  std::atomic<bool> scanPending_{false};
+  std::atomic<ScanState> scanState_{ScanState::idle};
   std::atomic<bool> connectAfterScan_{false};
   // An esp_wifi_connect() or association whose disconnect has not arrived.
   std::atomic<bool> attemptLive_{false};
   // The live attempt associated, and its disconnect has not arrived.
   std::atomic<bool> associated_{false};
+  // Connects the attempt timer repeated for the live attempt.
+  std::atomic<int> attemptChecks_{0};
+  esp_timer_handle_t attemptTimer_ = nullptr;
+  // Requests a full event queue refused, one bit each.
+  std::atomic<std::uint32_t> refusedRequests_{0};
+  esp_timer_handle_t requestTimer_ = nullptr;
   int scanCount_ = 0;
   char scanSsids_[kScanMax][33]{};
   int scanRssi_[kScanMax]{};

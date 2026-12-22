@@ -8,7 +8,8 @@
 // connecting, and a disconnect while associated raises ASSOC_LEAVE. Whether a
 // disconnect during a connect attempt raises an event is not documented, so
 // the cases run both ways. Every case counts esp_wifi_connect() calls, and the
-// public connected() and scanning() are sampled where a reader could look.
+// public connected() and scanning() are sampled where a reader could look. No
+// request may wait for room in the event queue, and the test fires the timers.
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
@@ -41,8 +42,10 @@ const fixture = `
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 #define override
 using esp_err_t = int;
@@ -52,7 +55,7 @@ using esp_event_handler_instance_t = void *;
 constexpr std::int32_t ESP_EVENT_ANY_ID = -1;
 #define pdMS_TO_TICKS(ms) (ms)
 #define ESP_EVENT_DEFINE_BASE(id) esp_event_base_t const id = #id
-constexpr esp_err_t ESP_OK = 0, ESP_ERR_INVALID_ARG = 0x102, ESP_ERR_TIMEOUT = 0x107, ESP_ERR_WIFI_NOT_CONNECT = 0x300f,
+constexpr esp_err_t ESP_OK = 0, ESP_ERR_INVALID_ARG = 0x102, ESP_ERR_INVALID_STATE = 0x103, ESP_ERR_TIMEOUT = 0x107, ESP_ERR_WIFI_NOT_CONNECT = 0x300f,
                     ESP_ERR_WIFI_STATE = 0x3006, ESP_ERR_WIFI_CONN = 0x3007, ESP_ERR_WIFI_NVS = 0x3008, ESP_ERR_WIFI_PASSWORD = 0x300b;
 const char *WIFI_EVENT = "WIFI_EVENT", *IP_EVENT = "IP_EVENT";
 enum { WIFI_EVENT_STA_START, WIFI_EVENT_STA_CONNECTED, WIFI_EVENT_STA_DISCONNECTED, WIFI_EVENT_SCAN_DONE, IP_EVENT_STA_GOT_IP };
@@ -96,6 +99,11 @@ struct Driver {
   bool loseDuringConfig = false;
   // Refuse the next N esp_event_post calls, as a full event queue does.
   int failPosts = 0;
+  // Attempts started. The next N connects return ESP_OK and start none, as a
+  // C6 that has not handled the last disconnect does.
+  int attempts = 0, stalledConnects = 0;
+  // esp_hosted reports a connect refused during an attempt as ESP_OK.
+  bool refusalReadsOk = false;
   // The app requests this network while esp_wifi_set_config runs.
   std::string configureDuringConfig;
   bool requestsRegistered = true;
@@ -114,18 +122,66 @@ void deliver(const Event &event);
 void raise(const Event &event) {
   if (driver.inHandler) driver.queue.push_back(event); else deliver(event);
 }
-esp_err_t esp_event_post(esp_event_base_t base, std::int32_t id, const void *data, std::size_t size, TickType_t) {
+// Runs once, right after the next post is queued: the event task and the app
+// can both run before the poster does.
+std::function<void()> afterPost;
+esp_err_t esp_event_post(esp_event_base_t base, std::int32_t id, const void *data, std::size_t size, TickType_t wait) {
+  assert(wait == 0);
   if (driver.failPosts > 0) { --driver.failPosts; return ESP_ERR_TIMEOUT; }
   const auto *bytes = static_cast<const std::uint8_t *>(data);
   driver.queue.push_back({base, static_cast<int>(id), 0, {}, std::vector<std::uint8_t>(bytes, bytes + size)});
+  if (afterPost) std::exchange(afterPost, nullptr)();
   return ESP_OK;
 }
+
+// One-shot timers. As in ESP-IDF, an armed timer refuses a second start, and
+// one that fires is disarmed before its callback runs.
+struct FakeTimer { void (*callback)(void *); void *arg; bool armed = false; };
+using esp_timer_handle_t = FakeTimer *;
+enum { ESP_TIMER_TASK };
+struct esp_timer_create_args_t { void (*callback)(void *); void *arg; int dispatch_method; const char *name; bool skip_unhandled_events; };
+std::deque<FakeTimer> timers;
+esp_err_t esp_timer_create(const esp_timer_create_args_t *args, esp_timer_handle_t *timer) {
+  timers.push_back({args->callback, args->arg});
+  *timer = &timers.back();
+  return ESP_OK;
+}
+esp_err_t esp_timer_start_once(esp_timer_handle_t timer, std::uint64_t) {
+  if (timer->armed) return ESP_ERR_INVALID_STATE;
+  timer->armed = true;
+  return ESP_OK;
+}
+esp_err_t esp_timer_stop(esp_timer_handle_t timer) {
+  if (!timer->armed) return ESP_ERR_INVALID_STATE;
+  timer->armed = false;
+  return ESP_OK;
+}
+void fire(esp_timer_handle_t timer) {
+  assert(timer->armed);
+  timer->armed = false;
+  timer->callback(timer->arg);
+}
+
+// An atomic whose reader can be interrupted: betweenLoads runs once, right
+// after the next load, so a second load sees what happened in between.
+std::function<void()> betweenLoads;
+template <typename T> struct InterruptibleAtomic : std::atomic<T> {
+  using std::atomic<T>::atomic;
+  using std::atomic<T>::operator=;
+  operator T() const {
+    const T value = this->load();
+    if (betweenLoads) std::exchange(betweenLoads, nullptr)();
+    return value;
+  }
+};
 
 // Counts every call. The driver refuses a connect while an attempt is in
 // flight.
 esp_err_t esp_wifi_connect() {
   ++driver.connects;
-  if (driver.connecting) return ESP_ERR_WIFI_CONN;
+  if (driver.connecting) return driver.refusalReadsOk ? ESP_OK : ESP_ERR_WIFI_CONN;
+  if (driver.stalledConnects > 0) { --driver.stalledConnects; return ESP_OK; }
+  ++driver.attempts;
   driver.connecting = true;
   return ESP_OK;
 }
@@ -187,7 +243,11 @@ struct WifiStation {
   static constexpr int kConnectedBit = 1;
   bool apOwnsRadio_ = false, initialized_ = true, started_ = true, enabled_ = true;
   bool apStopped = false;
-  std::atomic<bool> connected_{false}, scanning_{false}, connectAfterScan_{false}, scanPending_{false};
+  std::atomic<bool> connected_{false}, connectAfterScan_{false};
+  InterruptibleAtomic<ScanState> scanState_{ScanState::idle};
+  std::atomic<int> attemptChecks_{0};
+  std::atomic<std::uint32_t> refusedRequests_{0};
+  esp_timer_handle_t attemptTimer_ = nullptr, requestTimer_ = nullptr;
   std::atomic<bool> attemptLive_{false}, associated_{false}, requestsReady_{true};
   std::atomic<int> debugState_{0}, debugLastError_{0};
   std::atomic<bool> switchQueued_{false};
@@ -257,7 +317,9 @@ void scanDone() {
 WifiStation &freshStation() {
   delete station;
   driver = Driver{};
+  timers.clear();
   station = new WifiStation();
+  assert(station->createStationTimers() == ESP_OK);
   std::snprintf(station->ssid_, sizeof(station->ssid_), "home");
   std::snprintf(station->password_, sizeof(station->password_), "homepass");
   driver.configured = "home";
@@ -440,7 +502,7 @@ void disableWithQueuedSwitch() {
       driver.configured = s.ssid_;
       s.started_ = true;
       s.requestsReady_ = true;
-      if (s.switchQueued_) assert(s.post(kRequestConfigure, nullptr, 0) == ESP_OK);
+      if (s.switchQueued_) s.queueRequest(kRequestConfigure);
       deliver({WIFI_EVENT, WIFI_EVENT_STA_START, 0});
       deliverQueued();
       const std::string network = configureWhileOff ? "cafe" : "office";
@@ -509,8 +571,8 @@ void staleEventsBehindSwitch() {
 
 // A switch reads as not connected from configure() on, so an immediate wait
 // does not return on the previous network. The same network is a no-op. A
-// config the driver rejects settles on the network it holds, a retry applies,
-// and a request the event queue refuses changes nothing.
+// config the driver rejects settles on the network it holds, and a retry
+// applies.
 void switchVisibility() {
   auto &s = connectedHome();
   s.configure("home", "homepass");
@@ -531,25 +593,224 @@ void switchVisibility() {
   assert(!s.connected() && driver.connects == 2);
   associate();
   assert(s.connected() && s.ssid() == "office");
-
-  const int disconnects = driver.disconnects;
-  driver.failPosts = 1;
-  s.configure("cafe", "cafepass");
-  assert(s.connected() && driver.queue.empty() && driver.disconnects == disconnects);
-  assert(s.debugLastError_ == ESP_ERR_TIMEOUT && !s.switchQueued_);
 }
 
-// When the event task cannot queue its own connect, it connects at once: the
-// station still comes back, with at most one extra connect.
+// A full event queue refuses a request without holding up the app. The switch
+// or scan reads as pending until the timer has queued it, however often it is
+// refused, and then runs once, for the newest network.
+void refusedRequests() {
+  for (const int refusals : {1, 3}) {
+    auto &s = connectedHome();
+    driver.failPosts = refusals;
+    s.configure("office", "officepass");
+    s.configure("cafe", "cafepass");
+    assert(!s.connected() && driver.queue.empty() && driver.disconnects == 0);
+    for (int i = 0; i < refusals; i++) fire(s.requestTimer_);
+    assert(driver.queue.size() == 1 && !s.requestTimer_->armed);
+    deliverQueued();
+    assert(driver.configured == "cafe" && driver.configs == 1 && driver.connects == 1);
+    associate();
+    assert(s.connected());
+
+    driver.failPosts = refusals;
+    s.scan();
+    s.scan();
+    assert(s.scanning() && driver.queue.empty());
+    for (int i = 0; i < refusals; i++) fire(s.requestTimer_);
+    assert(s.scanning() && driver.queue.size() == 1 && !s.requestTimer_->armed);
+    deliverQueued();
+    assert(driver.scanning && driver.scans == 1);
+    scanDone();
+    assert(!s.scanning());
+  }
+}
+
+// The queued retry runs, and a newer switch is refused, before the timer's
+// callback goes on: the newer one stays pending and applies.
+void refusedDuringRetry() {
+  auto &s = connectedHome();
+  driver.failPosts = 1;
+  s.configure("office", "officepass");
+  afterPost = [&] {
+    deliverQueued();
+    driver.failPosts = 1;
+    s.configure("cafe", "cafepass");
+  };
+  fire(s.requestTimer_);
+  assert(driver.configured == "office");
+  fire(s.requestTimer_);
+  deliverQueued();
+  assert(driver.configured == "cafe");
+  associate();
+  assert(s.connected());
+}
+
+// Turning WiFi off drops a refused scan and keeps a refused switch for the next
+// bring-up, with no timer left running.
+void disableWithRefusedRequests() {
+  auto &s = connectedHome();
+  lose(WIFI_REASON_BEACON_TIMEOUT);
+  driver.failPosts = 2;
+  s.configure("office", "officepass");
+  s.scan();
+  assert(s.requestTimer_->armed && s.attemptTimer_->armed);
+  s.setEnabled(false);
+  assert(!s.requestTimer_->armed && !s.attemptTimer_->armed && s.refusedRequests_ == 0);
+  assert(s.switchQueued_ && !s.scanning() && driver.queue.empty());
+}
+
+// The connect after a leave, refused by a full queue, is queued again behind
+// the leave's events: one connect.
 void rejoinNotQueued() {
   auto &s = connectedHome();
   s.configure("office", "officepass");
   driver.failPosts = 1;
   deliverNext();
   deliverQueued();
-  assert(driver.configured == "office" && driver.connects >= 1 && driver.connects <= 2);
+  assert(driver.configured == "office" && driver.connects == 0);
+  fire(s.requestTimer_);
+  deliverQueued();
+  assert(driver.connects == 1);
   associate();
   assert(s.connected());
+}
+
+// A connect that returns ESP_OK and starts nothing raises no event. The attempt
+// timer connects again, also when its own request is refused once.
+void stalledAttempt() {
+  for (const bool refused : {false, true}) {
+    auto &s = connectedHome();
+    driver.stalledConnects = 1;
+    s.configure("office", "officepass");
+    deliverQueued();
+    assert(driver.connects == 1 && driver.attempts == 0 && !driver.connecting && driver.queue.empty());
+    driver.failPosts = refused ? 1 : 0;
+    fire(s.attemptTimer_);
+    if (refused) fire(s.requestTimer_);
+    deliverQueued();
+    assert(driver.connects == 2 && driver.attempts == 1 && driver.disconnects == 1);
+    associate();
+    assert(s.connected() && s.ssid() == "office");
+    fire(s.attemptTimer_);
+    deliverQueued();
+    assert(s.connected() && driver.connects == 2 && !s.attemptTimer_->armed);
+  }
+}
+
+// The retries stop after kMaxAttemptChecks. An attempt that ended with an event
+// and a new configure() each start the count again.
+void stalledAttemptIsBounded() {
+  auto &s = connectedHome();
+  const auto exhaust = [&](int connects) {
+    assert(driver.connects == connects);
+    for (int i = 0; i <= kMaxAttemptChecks; i++) {
+      fire(s.attemptTimer_);
+      deliverQueued();
+    }
+    assert(driver.connects == connects + kMaxAttemptChecks && !s.attemptTimer_->armed);
+  };
+  driver.stalledConnects = 1000;
+  s.configure("office", "officepass");
+  deliverQueued();
+  exhaust(1);
+  lose(WIFI_REASON_NO_AP_FOUND);
+  exhaust(kMaxAttemptChecks + 2);
+  s.configure("office", "officepass");
+  deliverQueued();
+  exhaust(2 * kMaxAttemptChecks + 3);
+}
+
+// A healthy attempt that takes long is left alone: however often its timer
+// fires, no second attempt starts and nothing disconnects it. Its own failure
+// still reconnects once.
+void slowAttempt() {
+  for (const bool refusalReadsOk : {false, true})
+    for (const bool fails : {false, true}) {
+      auto &s = connectedHome();
+      driver.refusalReadsOk = refusalReadsOk;
+      s.configure("office", "officepass");
+      deliverQueued();
+      for (int i = 0; i <= kMaxAttemptChecks; i++) {
+        fire(s.attemptTimer_);
+        deliverQueued();
+        assert(driver.connecting && driver.attempts == 1 && driver.disconnects == 1);
+      }
+      if (fails) {
+        lose(WIFI_REASON_NO_AP_FOUND);
+        assert(driver.attempts == 2);
+      }
+      associate();
+      assert(s.connected() && driver.attempts == (fails ? 2 : 1));
+    }
+}
+
+// The station associated, and its CONNECTED waits behind the check: no connect.
+void checkBeforeConnected() {
+  auto &s = connectedHome();
+  s.configure("office", "officepass");
+  deliverQueued();
+  driver.connecting = false;
+  driver.associated = true;
+  fire(s.attemptTimer_);
+  driver.queue.push_back({WIFI_EVENT, WIFI_EVENT_STA_CONNECTED, 0});
+  driver.queue.push_back({IP_EVENT, IP_EVENT_STA_GOT_IP, 0});
+  deliverQueued();
+  assert(s.connected() && driver.connects == 1);
+}
+
+// A scan can run while an attempt is stalled. The check waits for it, since a
+// connect would abort it.
+void stalledAttemptDuringScan() {
+  auto &s = connectedHome();
+  driver.stalledConnects = 1;
+  s.configure("office", "officepass");
+  deliverQueued();
+  s.scan();
+  deliverQueued();
+  assert(driver.scanning);
+  fire(s.attemptTimer_);
+  deliverQueued();
+  assert(driver.connects == 1);
+  scanDone();
+  assert(driver.connects == 2 && driver.connecting);
+}
+
+// A reader of scanning() interrupted after a load, while the event task starts
+// the scan, reads true: for a queued scan, for the leave and retry while
+// reconnecting, and at STA_START.
+void scanStartsWhileRead() {
+  enum { queued, retried, startup };
+  for (const int path : {queued, retried, startup}) {
+    auto &s = path == startup ? freshStation() : connectedHome();
+    if (path == retried) lose(WIFI_REASON_BEACON_TIMEOUT);
+    if (path == startup) s.started_ = false;
+    s.scan();
+    if (path == startup) driver.queue.push_back({WIFI_EVENT, WIFI_EVENT_STA_START, 0});
+    betweenLoads = deliverQueued;
+    assert(s.scanning());
+    assert(!betweenLoads && driver.scanning && driver.scans == (path == retried ? 2 : 1));
+    scanDone();
+    assert(!s.scanning());
+  }
+}
+
+// A SCAN_DONE left from an earlier scan does not end one still pending.
+void staleScanDone() {
+  auto &s = connectedHome();
+  s.scan();
+  deliver({WIFI_EVENT, WIFI_EVENT_SCAN_DONE, 0});
+  assert(s.scanning());
+  deliverQueued();
+  assert(driver.scanning && s.scanning());
+}
+
+// The setup access point's radio takes no station requests, so a scan does not
+// stay pending on it.
+void scanOnAccessPoint() {
+  auto &s = freshStation();
+  s.apOwnsRadio_ = true;
+  s.scan();
+  assert(!s.scanning() && driver.queue.empty());
 }
 
 // scanning() stays true from scan() to SCAN_DONE: while queued, while the scan
@@ -589,14 +850,14 @@ void scanWhileReconnecting() {
       assert(driver.connects == 1 && driver.connecting);
       driver.failScans = rejected ? 1 : 0;
       s.scan();
-      assert(s.scanning_ || s.scanPending_);
+      assert(s.scanning());
       deliverQueued();
       assert(driver.disconnects == 1);
       if (!rejected) {
-        assert(driver.connects == 1 && s.scanning_);
+        assert(driver.connects == 1 && s.scanState_ == ScanState::running);
         scanDone();
       }
-      assert(driver.connects == 2 && !s.scanning_ && !s.scanPending_);
+      assert(driver.connects == 2 && !s.scanning());
     }
   }
 }
@@ -622,7 +883,7 @@ void scanBeforeAddress() {
   deliver({WIFI_EVENT, WIFI_EVENT_STA_CONNECTED, 0});
   s.scan();
   deliverQueued();
-  assert(driver.disconnects == 0 && s.scanning_);
+  assert(driver.disconnects == 0 && s.scanState_ == ScanState::running);
   scanDone();
   assert(driver.connects == 0);
 }
@@ -633,7 +894,7 @@ void configureDuringScan() {
   auto &s = connectedHome();
   s.scan();
   deliverQueued();
-  assert(s.scanning_);
+  assert(s.scanState_ == ScanState::running);
   s.configure("office", "officepass");
   deliverQueued();
   assert(driver.configured == "office" && driver.connects == 0);
@@ -646,7 +907,7 @@ void configureDuringScan() {
 void startupScan() {
   for (const bool rejected : {false, true}) {
     auto &s = freshStation();
-    s.scanPending_ = true;
+    s.scanState_ = ScanState::pending;
     driver.failScans = rejected ? 1 : 0;
     deliver({WIFI_EVENT, WIFI_EVENT_STA_START, 0});
     assert(driver.scans == 1 && driver.disconnects == 0);
@@ -706,7 +967,18 @@ int main() {
   startDuringSwitch();
   staleEventsBehindSwitch();
   switchVisibility();
+  refusedRequests();
+  refusedDuringRetry();
+  disableWithRefusedRequests();
   rejoinNotQueued();
+  stalledAttempt();
+  stalledAttemptIsBounded();
+  slowAttempt();
+  checkBeforeConnected();
+  stalledAttemptDuringScan();
+  scanStartsWhileRead();
+  staleScanDone();
+  scanOnAccessPoint();
   scanBusy();
   scanWhileReconnecting();
   staleFailureBehindScan();
@@ -740,26 +1012,38 @@ for (const [name, from, to] of [
   ['association not recorded', '        associated_ = true;\n      }', '      }'],
   ['stale address reported as connected', '      if (!associated_)\n        return;\n      auto *event', '      auto *event'],
   ['address before association reported', '      if (!associated_)\n        return;\n      auto *event', '      if (!attemptLive_)\n        return;\n      auto *event'],
-  ['refused connect ends the attempt in flight', '    if (err == ESP_OK || err == ESP_ERR_WIFI_CONN)\n      attemptLive_ = true;', '    if (err == ESP_OK)\n      attemptLive_ = true;'],
+  ['refused connect ends the attempt in flight', '    if (err == ESP_OK || err == ESP_ERR_WIFI_CONN) {', '    if (err == ESP_OK) {'],
   ['late leave event reconnects', '      if (event->ssid_len != 0 &&', '      if (false &&'],
   ['late leave event drops the new link', '      const auto *event =\n          static_cast<wifi_event_sta_disconnected_t *>(eventData);', '      resetConnection();\n      const auto *event =\n          static_cast<wifi_event_sta_disconnected_t *>(eventData);'],
-  ['requests taken while the driver stops', '      requestsReady_.store(false, std::memory_order_release);\n      if (evtRequest_) {\n        esp_event_handler_instance_unregister(GEA_WIFI_STATION_REQUEST,\n                                              ESP_EVENT_ANY_ID, evtRequest_);\n        evtRequest_ = nullptr;\n      }\n      attemptLive_ = false;', '      attemptLive_ = false;'],
+  ['requests taken while the driver stops', '      requestsReady_.store(false, std::memory_order_release);\n      if (evtRequest_) {\n        esp_event_handler_instance_unregister(GEA_WIFI_STATION_REQUEST,\n                                              ESP_EVENT_ANY_ID, evtRequest_);\n        evtRequest_ = nullptr;\n      }\n', ''],
   ['request from before a disable replaces the network', '      if (!requestsReady_ || !switchQueued_)\n        return;', '      if (!requestsReady_)\n        return;'],
   ['switch applied during the bring-up', '      if (!requestsReady_ || !switchQueued_)\n        return;', '      if (!switchQueued_)\n        return;'],
   ['cleared network left associated', "    if (request.ssid[0] == '\\0') {\n      leave();", "    if (request.ssid[0] == '\\0') {"],
-  ['queued switch dropped on disable', '      attemptLive_ = false;\n      associated_ = false;\n      if (scanning_) {', '      attemptLive_ = false;\n      associated_ = false;\n      switchQueued_ = false;\n      if (scanning_) {'],
+  ['queued switch dropped on disable', '      refusedRequests_ = 0;\n', '      refusedRequests_ = 0;\n      switchQueued_ = false;\n'],
   ['switch connects right after its leave', '      debugLastError_.store(static_cast<int>(err), std::memory_order_relaxed);\n    }\n    rejoin();', '      debugLastError_.store(static_cast<int>(err), std::memory_order_relaxed);\n    }\n    resumeConnection();'],
   ['scan retry connects right after its leave', '      else\n        rejoin();', '      else\n        resumeConnection();'],
-  ['configure runs on the app task', '    const esp_err_t err = post(kRequestConfigure, nullptr, 0);', '    applyConfigure();\n    const esp_err_t err = ESP_OK;'],
+  ['configure runs on the app task', '    queueRequest(kRequestConfigure);\n  }', '    applyConfigure();\n  }'],
   ['switch invisible until applied', 'bool connected() const override { return !switchQueued_ && connected_; }', 'bool connected() const override { return connected_; }'],
   ['every configure takes a queue slot', '        if (switchQueued_.exchange(true))\n          return;', '        switchQueued_ = true;'],
   ['request cleared after its switch', '      switchQueued_ = false;\n      if (unchanged)\n        return;\n    }\n    switchTo(request);\n', '      if (unchanged) {\n        switchQueued_ = false;\n        return;\n      }\n    }\n    switchTo(request);\n    switchQueued_ = false;\n'],
   ['unchanged network not a no-op', '      if (connected() && std::strcmp(request.ssid, ssid_) == 0 &&', '      if (false && std::strcmp(request.ssid, ssid_) == 0 &&'],
-  ['refused request left pending', '      switchQueued_ = false;\n      debugLastError_', '      debugLastError_'],
-  ['scan request cleared before the scan starts', '  void runScan() {\n    if (!scanPending_)\n      return;', '  void runScan() {\n    if (!scanPending_.exchange(false))\n      return;'],
-  ['startup scan cleared before it starts', '      if (scanPending_) {\n        const bool started', '      if (scanPending_.exchange(false)) {\n        const bool started'],
-  ['connect aborts a running scan', '    if (scanning_) {\n      connectAfterScan_ = true;\n      return;\n    }\n', ''],
-  ['scan drops a station without an address', '    if (enabled_ && !scanning_ && startScan() == ESP_ERR_WIFI_STATE', "    if (!connected_ && ssid_[0] != '\\0')\n      leave();\n    if (enabled_ && !scanning_ && startScan() == ESP_ERR_WIFI_STATE"],
+  ['request waits for room in the queue', 'request, nullptr, 0, 0) ==', 'request, nullptr, 0,\n                       pdMS_TO_TICKS(1000)) =='],
+  ['refused request not retried', '    esp_timer_start_once(requestTimer_, kRefusedRequestRetryUs);\n', ''],
+  ['request refused during its retry lost', '      if (refusedRequests_.fetch_and(~refused) & refused)\n        queueRequest(request);', '      if (refusedRequests_ & refused) {\n        queueRequest(request);\n        refusedRequests_.fetch_and(~refused);\n      }'],
+  ['timers left running on disable', '      esp_timer_stop(requestTimer_);\n      esp_timer_stop(attemptTimer_);\n', ''],
+  ['stalled attempt not checked', '      esp_timer_start_once(attemptTimer_, kAttemptCheckUs);\n', ''],
+  ['stalled attempt retried forever', '    if (attemptChecks_ == kMaxAttemptChecks) {', '    if (false) {'],
+  ['new switch inherits the retry count', '    esp_timer_stop(attemptTimer_);\n    attemptChecks_ = 0;\n    attemptLive_ = false;', '    esp_timer_stop(attemptTimer_);\n    attemptLive_ = false;'],
+  ['reconnect inherits the retry count', '        return;\n      attemptChecks_ = 0;\n', '        return;\n'],
+  ['check drops a slow attempt', '    ++attemptChecks_;\n    attemptLive_ = false;', '    ++attemptChecks_;\n    leave();'],
+  ['check connects an associated station', ' || esp_wifi_sta_get_ap_info(&ap) == ESP_OK)\n      return;', ')\n      return;'],
+  ['scan state read twice', 'return scanState_ != ScanState::idle;', 'return scanState_ == ScanState::running || scanState_ == ScanState::pending;'],
+  ['stale SCAN_DONE ends a pending scan', '    scanState_.compare_exchange_strong(handled, ScanState::idle);', '    scanState_ = ScanState::idle;'],
+  ['scan pending on the access point', '    if (!enabled_ || apOwnsRadio_ ||', '    if (!enabled_ ||'],
+  ['scan request cleared before the scan starts', '    if (scanState_ != ScanState::pending)\n      return;\n', '    if (scanState_ != ScanState::pending)\n      return;\n    endScan(ScanState::pending);\n'],
+  ['startup scan cleared before it starts', '      if (scanState_ == ScanState::pending) {\n', '      if (scanState_ == ScanState::pending) {\n        endScan(ScanState::pending);\n'],
+  ['connect aborts a running scan', '    if (scanState_ == ScanState::running) {\n      connectAfterScan_ = true;\n      return;\n    }\n', ''],
+  ['scan drops a station without an address', '    if (enabled_ && startScan() == ESP_ERR_WIFI_STATE', "    if (!connected_ && ssid_[0] != '\\0')\n      leave();\n    if (enabled_ && startScan() == ESP_ERR_WIFI_STATE"],
   ['rejected config left offline', '      debugLastError_.store(static_cast<int>(err), std::memory_order_relaxed);\n    }\n    rejoin();', '      debugLastError_.store(static_cast<int>(err), std::memory_order_relaxed);\n      return;\n    }\n    rejoin();'],
   ['rejected config cached', '    if (err == ESP_OK) {\n      storeCredentials(request.ssid, request.password);\n    } else {', '    storeCredentials(request.ssid, request.password);\n    if (err != ESP_OK) {'],
   ['oversized credentials stop the access point', 'if (ssid.size() > 32 || password.size() > 64) {', 'if (false) {'],
