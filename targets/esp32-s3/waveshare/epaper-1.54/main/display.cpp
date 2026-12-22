@@ -1137,8 +1137,8 @@ private:
 			seedDrive(txPack_);
 			driveEntered_ = true;
 			driveLutLoaded_ = false;
-			// The waveform path leaves the analog supply up: activatePartialLut
-			// enables it and partial updates (0x22 = 0xCF) never disable it.
+			// Count the analog supply as up: a full refresh leaves it on
+			// (activatePartialLut), a partial update (0x22 = 0xCF) turns it off.
 			analogOn_ = true;
 			holdEndingDue_ = false;
 			driveFailures_ = 0;
@@ -1174,6 +1174,8 @@ private:
 			if (analogOn_ && !setAnalog(false)) {
 				if (++driveFailures_ < kDriveMaxFailures) return true;
 				if (driveFailures_ == kDriveMaxFailures) ESP_LOGE(kTag, "pixel drive: analog power-down not responding");
+			} else {
+				driveFailures_ = 0;
 			}
 			const int cleanScans = driveCleanScans_.load(std::memory_order_relaxed);
 			if (wantDrive && cleanScans > 0 && driveScans_ >= cleanScans) {
@@ -1218,8 +1220,8 @@ private:
 
 	// Back to the waveform path without a flash: both planes get the image the
 	// panel shows, so the vendor partial diffs against it again. The analog
-	// supply is already down; the waveform path loads its own LUT before its
-	// next update.
+	// supply is already down, or its power-down kept failing and the next partial
+	// update turns it off. The waveform path loads its own LUT first.
 	void exitDrive()
 	{
 		std::memcpy(txPack_, drive_->target, kPackedBytes);
