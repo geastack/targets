@@ -38,11 +38,13 @@ const scanDone = between('  void handleScanDone() {', '  bool initializeRadio() 
 const fixture = `
 #include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <future>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -498,7 +500,13 @@ void disableWithQueuedSwitch() {
       // a switch still pending.
       s.enabled_ = s.initialized_ = true;
       driver.requestsRegistered = true;
-      if (duringBringUp) deliverNext();
+      if (duringBringUp) {
+        // init() holds the lock while the driver starts, and the driver may
+        // wait for the event task.
+        std::lock_guard<std::mutex> starting(s.credentialsMutex_);
+        auto delivered = std::async(std::launch::async, deliverNext);
+        assert(delivered.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+      }
       assert(driver.configs == 0 && driver.connects == 0);
       driver.configured = s.ssid_;
       s.started_ = true;
@@ -1016,7 +1024,7 @@ function compileAndRun(name, source) {
   const file = path.join(build, `${name}.cpp`)
   const binary = path.join(build, `${name}${process.platform === 'win32' ? '.exe' : ''}`)
   writeFileSync(file, source)
-  const compile = spawnSync(process.env.CXX || 'clang++', ['-std=c++20', '-O1', '-g', '-fsanitize=address,undefined', file, '-o', binary], { encoding: 'utf8' })
+  const compile = spawnSync(process.env.CXX || 'clang++', ['-std=c++20', '-pthread', '-O1', '-g', '-fsanitize=address,undefined', file, '-o', binary], { encoding: 'utf8' })
   assert.equal(compile.status, 0, compile.stderr || String(compile.error))
   return spawnSync(binary, [], { encoding: 'utf8', timeout: 30000 })
 }
@@ -1037,8 +1045,9 @@ for (const [name, from, to] of [
   ['late leave event reconnects', '      if (event->ssid_len != 0 &&', '      if (false &&'],
   ['late leave event drops the new link', '      const auto *event =\n          static_cast<wifi_event_sta_disconnected_t *>(eventData);', '      resetConnection();\n      const auto *event =\n          static_cast<wifi_event_sta_disconnected_t *>(eventData);'],
   ['requests taken while the driver stops', '      requestsReady_.store(false, std::memory_order_release);\n      if (evtRequest_) {\n        esp_event_handler_instance_unregister(GEA_WIFI_STATION_REQUEST,\n                                              ESP_EVENT_ANY_ID, evtRequest_);\n        evtRequest_ = nullptr;\n      }\n', ''],
-  ['request from before a disable replaces the network', '      if (!requestsReady_ || !switchQueued_)\n        return;', '      if (!requestsReady_)\n        return;'],
-  ['switch applied during the bring-up', '      if (!requestsReady_ || !switchQueued_)\n        return;', '      if (!switchQueued_)\n        return;'],
+  ['request from before a disable replaces the network', '      if (!switchQueued_)\n        return;\n', ''],
+  ['switch applied during the bring-up', '    if (!requestsReady_)\n      return;\n    ConfigureRequest request;', '    ConfigureRequest request;'],
+  ['old request waits for the bring-up', /    if \(!requestsReady_\)\n      return;\n(    ConfigureRequest request;\n    \{\n.*\n)      if \(!switchQueued_\)/, '$1      if (!requestsReady_ || !switchQueued_)'],
   ['cleared network left associated', "    if (request.ssid[0] == '\\0') {\n      leave();", "    if (request.ssid[0] == '\\0') {"],
   ['queued switch dropped on disable', '      refusedRequests_ = 0;\n', '      refusedRequests_ = 0;\n      switchQueued_ = false;\n'],
   ['switch connects right after its leave', '      debugLastError_.store(static_cast<int>(err), std::memory_order_relaxed);\n    }\n    rejoin();', '      debugLastError_.store(static_cast<int>(err), std::memory_order_relaxed);\n    }\n    resumeConnection();'],

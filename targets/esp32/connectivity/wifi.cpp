@@ -833,12 +833,15 @@ private:
   // connected_ now describes the network the driver holds, and only an attempt
   // started after this sets it again. A configure() from here on queues again.
   void applyConfigure() {
+    // A request queued before WiFi was turned off can arrive during or after
+    // the next bring-up, which applies a switch still pending itself. init()
+    // holds the lock while the driver starts, so do not wait for it here.
+    if (!requestsReady_)
+      return;
     ConfigureRequest request;
     {
       std::lock_guard<std::mutex> lock(credentialsMutex_);
-      // A request queued before WiFi was turned off can arrive during or after
-      // the next bring-up, which applies a switch still pending itself.
-      if (!requestsReady_ || !switchQueued_)
+      if (!switchQueued_)
         return;
       request = requestedNetwork_;
       const bool unchanged = connected_ &&
