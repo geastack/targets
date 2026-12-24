@@ -361,8 +361,14 @@
 /* Some memory allocation functions are declared here in addition to ff.h, so that
    they can be used also by external code when LFN feature is disabled.
  */
+#ifdef __cplusplus
+extern "C" {
+#endif
 void* ff_memalloc (unsigned msize);
 void ff_memfree(void*);
+#ifdef __cplusplus
+}
+#endif
 
 
 /*--- End of configuration options ---*/

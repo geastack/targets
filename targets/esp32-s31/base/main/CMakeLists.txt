@@ -294,7 +294,58 @@ endif()
 set(GEA_S31_BOARD_SOURCES ${GEA_CUSTOM_TARGET_DISPLAY_SOURCES} ${GEA_CUSTOM_TARGET_PERIPHERAL_SOURCES})
 set(GEA_S31_BOARD_REQUIRES ${GEA_CUSTOM_TARGET_REQUIRES})
 set(GEA_S31_BOARD_DEFINITIONS ${GEA_CUSTOM_TARGET_COMPILE_DEFINITIONS} GEA_CUSTOM_TARGET_ACTIVE=1)
-if(GEA_CUSTOM_TARGET_AUDIO_SOURCES)
+
+# A QSPI panel is a chip binding behind the shared display layer. The S31 uploads
+# to it straight from the PSRAM framebuffer: the settings are the ones the
+# ESP-Mosaico runs its panel with.
+if(GEA_CUSTOM_TARGET_DISPLAY_INTERFACE STREQUAL "qspi")
+    list(APPEND GEA_S31_BOARD_SOURCES "${GEA_EMBEDDED_ROOT}/targets/esp32/display.cpp")
+    # display.cpp: the PPA scales full-frame images (ppa_scaled_blit.h).
+    list(APPEND GEA_S31_BOARD_REQUIRES esp_driver_spi esp_driver_ppa)
+    if(NOT GEA_CUSTOM_QSPI_PCLK_HZ)
+        set(GEA_CUSTOM_QSPI_PCLK_HZ 40000000)
+    endif()
+    list(APPEND GEA_S31_BOARD_DEFINITIONS
+        GEA_EMBEDDED_PIXEL_PANEL_ENDIAN=1
+        GEA_EMBEDDED_DISPLAY_QSPI_PCLK_HZ=${GEA_CUSTOM_QSPI_PCLK_HZ}
+        GEA_EMBEDDED_DISPLAY_CO5300_FRAMEBUFFER_STREAM_FLUSH=0
+        GEA_EMBEDDED_DISPLAY_PARTIAL_FLUSH_EDGE_PAD_X_PX=0
+        GEA_EMBEDDED_DISPLAY_PARTIAL_FLUSH_EDGE_PAD_Y_PX=0
+        GEA_EMBEDDED_DISPLAY_DIRECT_PSRAM_FLUSH=1
+        GEA_EMBEDDED_DISPLAY_DIRECT_PSRAM_STREAM_PACE_CHUNKS=0
+        GEA_EMBEDDED_DISPLAY_DIRECT_PSRAM_RAMWRC_CONTINUE=1
+        GEA_EMBEDDED_DISPLAY_DIRECT_PSRAM_CS_HELD_STREAM=1
+        GEA_EMBEDDED_DISPLAY_DIRECT_PSRAM_MAX_TRANSFER_BYTES=32256
+        GEA_EMBEDDED_DISPLAY_DIRECT_PSRAM_STATIC_TX_PROBE=0
+        GEA_EMBEDDED_DISPLAY_DIRECT_PSRAM_STATIC_TX_PROBE_IDLE_FLUSH=0
+        GEA_EMBEDDED_DISPLAY_DIRECT_PSRAM_EDGE_GUARD_BYTES=0
+        GEA_EMBEDDED_DISPLAY_DIRECT_PSRAM_STAGED_PREFIX_ROWS=0
+        GEA_EMBEDDED_DISPLAY_DIRECT_PSRAM_ALIGN_TRANSFERS=1
+        GEA_EMBEDDED_DISPLAY_DIRECT_PSRAM_REQUIRE_LENGTH_ALIGNMENT=0
+        GEA_EMBEDDED_DISPLAY_DIRECT_PSRAM_PADDED_ROW_STREAM=0
+        GEA_EMBEDDED_DISPLAY_SOFTWARE_SCROLL_PADDED_STRIDE=0)
+endif()
+
+# A codec's binding comes with the peripherals; an app with no sound leaves it
+# out, together with esp_codec_dev (gea-dependencies.json).
+set(GEA_S31_CODEC_AUDIO 0)
+if(GEA_CUSTOM_TARGET_AUDIO_DRIVER STREQUAL "es8311")
+    if(GEA_EMBEDDED_CAPABILITY_AUDIO)
+        set(GEA_S31_CODEC_AUDIO 1)
+    else()
+        list(FILTER GEA_S31_BOARD_SOURCES EXCLUDE REGEX "/chip_bindings/audio/")
+    endif()
+endif()
+if(GEA_S31_CODEC_AUDIO)
+    list(APPEND GEA_S31_BOARD_SOURCES "${GEA_HOST}/audio_runtime.cpp")
+    list(APPEND GEA_S31_BOARD_REQUIRES esp_codec_dev)
+    if(GEA_EMBEDDED_CAPABILITY_AEC)
+        list(APPEND GEA_S31_BOARD_SOURCES
+            "${GEA_EMBEDDED_ROOT}/targets/esp32/chip_bindings/audio/echo_cancellation.cpp")
+        list(APPEND GEA_S31_BOARD_REQUIRES esp-sr)
+    endif()
+    list(APPEND GEA_S31_BOARD_DEFINITIONS GEA_EMBEDDED_APP_USES_AUDIO=1 GEA_BOARD_HAS_SPEAKER=1)
+elseif(GEA_CUSTOM_TARGET_AUDIO_SOURCES)
     list(APPEND GEA_S31_BOARD_SOURCES ${GEA_CUSTOM_TARGET_AUDIO_SOURCES} "${GEA_HOST}/audio_runtime.cpp")
     list(APPEND GEA_S31_BOARD_DEFINITIONS GEA_EMBEDDED_APP_USES_AUDIO=1 GEA_BOARD_HAS_SPEAKER=1)
 else()
@@ -332,6 +383,29 @@ else()
         GEA_EMBEDDED_NETWORK_SERVICES_DISABLED=1
         GEA_EMBEDDED_OTA_DISABLED=1)
 endif()
+# Bluetooth follows the app's analysed capability, as the network does: ESP-IDF
+# has no `bt` component (nor its headers) while CONFIG_BT_ENABLED is off, and the
+# CLI turns that on from the same capability.
+if(GEA_EMBEDDED_CAPABILITY_BLE)
+    list(APPEND GEA_S31_CONNECTIVITY_SOURCES "${GEA_EMBEDDED_ROOT}/targets/esp32/connectivity/ble_hid.cpp")
+    list(APPEND GEA_S31_NETWORK_REQUIRES bt)
+else()
+    list(APPEND GEA_S31_BOARD_DEFINITIONS GEA_EMBEDDED_BLE_DISABLED=1)
+endif()
+# The Bluetooth speaker is Classic Bluetooth, on the other host stack: the CLI
+# never selects it together with the LE host above.
+if(GEA_EMBEDDED_CAPABILITY_BLUETOOTH_SPEAKER)
+    list(APPEND GEA_S31_CONNECTIVITY_SOURCES "${GEA_EMBEDDED_ROOT}/targets/esp32/connectivity/bluetooth_speaker.cpp")
+    list(APPEND GEA_S31_NETWORK_REQUIRES bt)
+endif()
+if(GEA_EMBEDDED_CAPABILITY_IEEE802154)
+    list(APPEND GEA_S31_CONNECTIVITY_SOURCES "${GEA_EMBEDDED_ROOT}/targets/esp32/connectivity/ieee802154.cpp")
+    list(APPEND GEA_S31_NETWORK_REQUIRES ieee802154 esp_coex)
+endif()
+if(GEA_EMBEDDED_CAPABILITY_USB_DRIVE)
+    list(APPEND GEA_S31_BOARD_SOURCES "usb_drive.cpp")
+    list(APPEND GEA_S31_BOARD_REQUIRES esp_tinyusb)
+endif()
 # No camera on a composed S31 board: host/camera.cpp links against the absent backend.
 list(APPEND GEA_S31_BOARD_SOURCES "camera_absent.cpp")
 
@@ -352,6 +426,7 @@ idf_component_register(
         "${GEA_EMBEDDED_ROOT}/targets/esp32/services/app_runner.cpp"
         "${GEA_EMBEDDED_ROOT}/targets/esp32/services/app_state.cpp"
         "${GEA_EMBEDDED_ROOT}/targets/esp32/services/battery_service.cpp"
+        "${GEA_EMBEDDED_ROOT}/targets/esp32/services/buttons.cpp"
         "${GEA_EMBEDDED_ROOT}/targets/esp32/services/device_control.cpp"
         "${GEA_EMBEDDED_ROOT}/targets/esp32/services/frame_scheduler.cpp"
         "${GEA_EMBEDDED_ROOT}/targets/esp32/services/memory.cpp"
@@ -421,7 +496,6 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE
     # task-stack bump in wifi.cpp. Re-add `GEA_EMBEDDED_WIFI_DISABLED=1` here if
     # WiFi DMA/ISR traffic regresses the display flush. (#ifdef/#ifndef key on
     # defined-ness, so this must be ABSENT — not =0 — to enable WiFi.)
-    GEA_EMBEDDED_BLE_DISABLED=1
     GEA_EMBEDDED_AUDIO_DISABLED=0
     GEA_EMBEDDED_DEFAULT_FRAME_INTERVAL_US=16000
     GEA_EMBEDDED_FRAME_SCHEDULER_USE_ESP_TIMER=1
@@ -441,6 +515,24 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE
     ${GEA_EMBEDDED_BLE_COMPILE_DEFINITIONS}
     ${GEA_EMBEDDED_HTTPS_COMPILE_DEFINITIONS}
 )
+
+# The app reaches these drivers through weak references, which take nothing out
+# of an archive: name one symbol of each so its object is linked.
+if(GEA_EMBEDDED_CAPABILITY_IEEE802154)
+    target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,-u,gea_ieee802154_open")
+endif()
+if(GEA_EMBEDDED_CAPABILITY_BLUETOOTH_SPEAKER)
+    target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,-u,gea_bluetooth_speaker_start")
+endif()
+if(GEA_EMBEDDED_CAPABILITY_USB_DRIVE)
+    # usb_drive.cpp also keeps the USB transceiver awake after IDF sets it up,
+    # and writes to the card itself.
+    target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,-u,gea_usb_drive_start" "-Wl,--wrap=_usb_utmi_hal_init"
+        "-Wl,--wrap=tud_msc_write10_cb" "-Wl,--wrap=tud_msc_read10_cb")
+endif()
+
+include("${GEA_EMBEDDED_ROOT}/targets/esp32/gea_board_buttons.cmake")
+gea_board_buttons(${COMPONENT_LIB})
 
 # Production lockdown: gated by CONFIG_GEA_EMBEDDED_PRODUCTION_LOCKDOWN (sdkconfig.defaults).
 # When enabled, adds defines that compile out perf/heap logs and disable diagnostics server.

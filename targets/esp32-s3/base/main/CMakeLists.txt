@@ -552,7 +552,7 @@ if(NOT GEA_APP_CANVAS_ONLY)
         )
         list(APPEND GEA_EMBEDDED_TARGET_REQUIRES esp_driver_i2s)
         list(APPEND GEA_EMBEDDED_CAPABILITY_COMPILE_DEFINITIONS GEA_EMBEDDED_APP_USES_AUDIO=1 GEA_BOARD_HAS_SPEAKER=1)
-    elseif(GEA_EMBEDDED_CAPABILITY_AUDIO)
+    elseif(GEA_EMBEDDED_CAPABILITY_AUDIO AND GEA_CUSTOM_TARGET_AUDIO_DRIVER STREQUAL "es8311")
         list(APPEND GEA_EMBEDDED_TARGET_HOST_SOURCES
             "${GEA_EMBEDDED_ROOT}/targets/esp32/chip_bindings/audio/es8311.cpp"
             "${GEA_HOST}/audio_runtime.cpp"
@@ -652,6 +652,14 @@ idf_component_register(
         ${GEA_EMBEDDED_TARGET_REQUIRES}
     LDFRAGMENTS
 )
+
+# Use the same FatFs layout in the library and its callers (FF_FS_EXFAT
+# changes FIL and FATFS). IDF exposes no Kconfig switch for this.
+if(GEA_CUSTOM_TARGET_EXFAT AND TARGET idf::fatfs)
+    idf_component_get_property(_GEA_FATFS_LIB fatfs COMPONENT_LIB)
+    target_compile_options(${_GEA_FATFS_LIB} PUBLIC
+        "-include${GEA_EMBEDDED_ROOT}/targets/esp32/fatfs_ffconf.h")
+endif()
 
 # The generated geatsc runtime contains headers named string.h/number.h. Keep
 # the app output on the quoted-include path so generated `"..."` imports resolve
