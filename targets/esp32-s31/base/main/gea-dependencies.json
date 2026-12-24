@@ -1,4 +1,12 @@
 {
+  "espressif/esp_codec_dev": {
+    "when": [
+      "audio"
+    ],
+    "dependency": {
+      "version": "==1.6.2"
+    }
+  },
   "espressif/esp-sr": {
     "when": [
       "aec"
@@ -37,6 +45,14 @@
     ],
     "dependency": {
       "version": ">=1.4.0"
+    }
+  },
+  "espressif/esp_tinyusb": {
+    "when": [
+      "usb_drive"
+    ],
+    "dependency": {
+      "version": "==2.3.0"
     }
   }
 }

@@ -1,5 +1,10 @@
 #include "gea_embedded_app_config.h"
 
+#include "board.h"
+#if GEA_BOARD_HAS_KNOB
+#include "chip_bindings/input/detent_knob.h"
+#endif
+
 #ifndef GEA_EMBEDDED_BLE_DISABLED
 #include "connectivity/ble_hid.h"
 #endif
@@ -29,6 +34,7 @@ void installSdCardFileCache();
 }
 #include "memory_config.h"
 #include "runtime.h"
+#include "services/buttons.h"
 #include "services/device_control.h"
 #include "services/launcher_button.h"
 
@@ -161,6 +167,10 @@ extern "C" void app_main(void)
 #endif
 	gea::platform::esp32::services::startDeviceControlTask();
 	gea::platform::esp32::apps::startLauncherButtonTask();
+	gea::platform::esp32::buttons::start();
+#if GEA_BOARD_HAS_KNOB
+	gea::platform::esp32::input::startDetentKnobTask();
+#endif
 #if GEA_EMBEDDED_HEAP_DIAGNOSTICS_LOG
 	logHeapProbe("app_main:before_runtime");
 #endif
