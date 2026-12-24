@@ -463,6 +463,9 @@ void replayPresentCommand(const gea::platform::display::DisplayPresentCommand &c
 {
 	using Type = gea::platform::display::DisplayPresentCommandType;
 	switch (command.type) {
+		case Type::PaintRows:
+			// The canvas paints rows itself for a display without gea_display_paints_rows.
+			break;
 		case Type::Clear:
 			g_canvas.clear(command.clear.color);
 			break;
