@@ -58,6 +58,13 @@ Concrete examples in the current tree:
   also answers the `Touchscreen` surface itself, so a composed board links it
   with no board-local glue. Its reset line may be a GPIO or a pin on the
   board's I/O expander; INT is driven low across reset to fix the I2C address.
+- `touch/cst826.cpp` answers the `Touchscreen` surface itself: one task reads
+  the single-touch report over I2C when INT falls.
+- `displays/gc9b72.cpp` is a `QspiPanel` that also owns the LCD's PWM backlight.
+  With the glass mounted upside down it turns the panel's memory around, and
+  `display.cpp` uploads bottom row first (`GEA_EMBEDDED_DISPLAY_UPLOAD_BOTTOM_UP`).
+- `power/adc_battery.cpp` has no chip behind it: it samples the battery through
+  a divider on an ADC pin (`board::battery`).
 - `displays/rgb_panel.cpp` is a whole `Display` for a bare parallel RGB (DPI)
   panel on the ESP32-S3 and the ESP32-P4: the chip's LCD peripheral scans a
   PSRAM framebuffer out and there is no controller to talk to, so it does not sit behind `qspi_panel.h`. Timings and

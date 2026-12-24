@@ -120,6 +120,38 @@
       }
     }
   },
+  "esp32-s3-viewe-uedx80480050e-wb-b": {
+    "adapter": "esp32-idf",
+    "clockProfile": "s3",
+    "targetPath": "targets/esp32-s3/base",
+    "definition": "targets/esp32-s3/viewe/uedx80480050e-wb-b.json",
+    "flashSize": "16MB",
+    "appPlatform": "esp32",
+    "idfTarget": "esp32s3",
+    "esptoolChip": "esp32s3",
+    "ipcTaskStackSize": "4096",
+    "board": {
+      "label": "VIEWE UEDX80480050E-WB-B (ESP32-S3)",
+      "alias": "viewe-5",
+      "mcu": "ESP32-S3",
+      "capabilities": {
+        "display": "5 inch RGB LCD (800 × 480)",
+        "touch": "GT911",
+        "wireless": [
+          "WiFi",
+          "BLE"
+        ],
+        "storage": [
+          "16 MB flash",
+          "8 MB PSRAM",
+          "microSD"
+        ],
+        "audio": [],
+        "gps": false,
+        "sensors": []
+      }
+    }
+  },
   "esp32-s3-elecrow-crowpanel-advance-7.0": {
     "adapter": "esp32-idf",
     "clockProfile": "s3",
@@ -757,6 +789,25 @@
     "ipcTaskStackSize": "4096",
     "composable": true
   },
+  "esp32-p4-viewe-uep4s070h1024v600c-wba": {
+    "adapter": "esp32-idf",
+    "targetPath": "targets/esp32-p4/base",
+    "definition": "targets/esp32-p4/viewe/uep4s070h1024v600c-wba.json",
+    "flashSize": "16MB",
+    "appPlatform": "esp32",
+    "idfTarget": "esp32p4",
+    "esptoolChip": "esp32p4",
+    "ipcTaskStackSize": "4096",
+    "board": {
+      "label": "VIEWE UEP4S070H1024V600C-WBA (ESP32-P4)",
+      "alias": "viewe-7",
+      "mcu": "ESP32-P4",
+      "capabilities": {
+        "display": "7 inch MIPI DSI LCD (1024 × 600)",
+        "touch": "GT911"
+      }
+    }
+  },
   "esp32-p4-elecrow-crowpanel-advanced-5.0": {
     "adapter": "esp32-idf",
     "clockProfile": "p4",
@@ -1148,6 +1199,45 @@
     "idfVersion": "6.2",
     "ipcTaskStackSize": "4096",
     "composable": true
+  },
+  "esp32-s31-viewe-desknob": {
+    "adapter": "esp32-idf",
+    "clockProfile": "s31",
+    "targetPath": "targets/esp32-s31/base",
+    "definition": "targets/esp32-s31/viewe/desknob.json",
+    "flashSize": "16MB",
+    "appPlatform": "esp32",
+    "idfTarget": "esp32s31",
+    "esptoolChip": "esp32s31",
+    "idfVersion": "6.2",
+    "ipcTaskStackSize": "4096",
+    "board": {
+      "label": "VIEWE DesKnob (ESP32-S31)",
+      "alias": "viewe-desknob",
+      "mcu": "ESP32-S31",
+      "capabilities": {
+        "display": "2.1 inch round LCD (360 × 360, GC9B72 QSPI)",
+        "touch": "CST826",
+        "wireless": [
+          "WiFi 6",
+          "BLE"
+        ],
+        "storage": [
+          "16 MB flash",
+          "16 MB PSRAM",
+          "microSD"
+        ],
+        "audio": [
+          "ES8311 codec",
+          "speaker",
+          "microphone"
+        ],
+        "gps": false,
+        "sensors": [
+          "battery voltage"
+        ]
+      }
+    }
   },
   "esp32-s31-waveshare-touch-lcd-4.3c": {
     "adapter": "esp32-idf",

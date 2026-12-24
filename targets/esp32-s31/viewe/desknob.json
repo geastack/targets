@@ -1,0 +1,121 @@
+{
+  "id": "esp32-s31-viewe-desknob",
+  "extends": "esp32-s31",
+  "adapter": "esp32-idf",
+  "mcu": "esp32s31",
+  "_comment": "VIEWE SFG-VIEWE-DesKnob: an ESP32-S31NRV16 (16 MB in-package octal PSRAM) with 16 MB QIO flash inside a rotary knob, behind a round 2.1 inch 360x360 LCD. Pins and settings from VIEWE's hardware notes, schematics and viewe_desknob 0.1.2 component. The DRV2605L vibration driver on the schematic is not fitted.",
+  "flashSize": "16MB",
+  "flashMode": "qio",
+  "flashFreq": 80,
+  "_console": "The USB-C socket carries the chip's two USB ports, one per side of the plug: USB Serial/JTAG one way up, the high-speed device port the other.",
+  "console": {
+    "transport": "usb-serial-jtag"
+  },
+  "_buses": "The touch controller has this bus to itself; the audio codec is on GPIO40/35 (chips.audio.i2c).",
+  "buses": {
+    "i2c": {
+      "sda": 10,
+      "scl": 9
+    }
+  },
+  "chips": {
+    "display": {
+      "driver": "gc9b72",
+      "interface": "qspi",
+      "width": 360,
+      "height": 360,
+      "corners": "round",
+      "_pclkHz": "The rate of VIEWE's own board driver.",
+      "pclkHz": 60000000,
+      "spiHost": "spi2",
+      "_rotation": "The glass sits upside down in the housing.",
+      "rotation": 180,
+      "tePullUp": true,
+      "backlightPwmHz": 25000,
+      "pins": {
+        "cs": 17,
+        "pclk": 18,
+        "data0": 16,
+        "data1": 15,
+        "data2": 14,
+        "data3": 13,
+        "reset": 12,
+        "te": 19,
+        "backlight": 7
+      }
+    },
+    "touch": {
+      "driver": "cst826",
+      "interface": "i2c",
+      "mirrorY": true,
+      "pins": {
+        "reset": 8,
+        "interrupt": 11
+      }
+    },
+    "power": {
+      "driver": "adc_battery",
+      "interface": "adc",
+      "_dividerMilli": "15k over 10k from the battery rail (VCC_OUT). The charger's status pin is not wired.",
+      "dividerMilli": 2500,
+      "pins": {
+        "sense": 51
+      }
+    },
+    "audio": {
+      "driver": "es8311",
+      "interface": "i2s",
+      "i2c": {
+        "sda": 40,
+        "scl": 35
+      },
+      "_mclkUnused": "MCLK is routed to GPIO42, but the codec clocks itself from BCLK.",
+      "mclkUnused": true,
+      "micGainDb": 24,
+      "pins": {
+        "mclk": 42,
+        "bclk": 43,
+        "ws": 45,
+        "dout": 46,
+        "din": 44,
+        "powerAmplifier": 47
+      }
+    }
+  },
+  "storage": {
+    "microSD": {
+      "interface": "sdmmc-4bit",
+      "pins": {
+        "clk": 24,
+        "cmd": 25,
+        "data0": 20,
+        "data1": 21,
+        "data2": 22,
+        "data3": 23
+      }
+    }
+  },
+  "_usb": "The high-speed device port, on the other side of the plug from the one that flashes the board.",
+  "usb": {
+    "device": "high-speed"
+  },
+  "buttons": [
+    { "code": "Boot", "pin": 61, "activeLevel": 0, "key": "Escape" }
+  ],
+  "controls": {
+    "_launcherButton": "BOOT (GPIO61, the download strap) shares its line with the ring of twelve WS2812s.",
+    "launcherButton": {
+      "pin": 61,
+      "activeLevel": 0,
+      "sharedWs2812": {
+        "count": 12,
+        "drive": "push-pull"
+      }
+    },
+    "knob": {
+      "kind": "detent-switches",
+      "clockwise": 2,
+      "counterClockwise": 3
+    }
+  }
+}

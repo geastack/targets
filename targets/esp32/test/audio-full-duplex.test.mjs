@@ -32,13 +32,13 @@ for (const duplex of [0, 1]) {
 #include <thread>
 #define GEA_AUDIO_FULL_DUPLEX ${duplex}
 #define GEA_AUDIO_ECHO_CANCELLATION 0
-${section("#ifndef GEA_AUDIO_RECORD_GAIN_DB", "#if GEA_AUDIO_ECHO_CANCELLATION")}
+${section("#ifndef GEA_AUDIO_FULL_DUPLEX", "#if GEA_AUDIO_ECHO_CANCELLATION")}
 constexpr bool kHardwareAecReference=false;
 constexpr unsigned kAecMicrophoneCount=1;
 namespace gea::platform::audio { constexpr int deviceSampleRate=16000; }
 constexpr bool kPairedAecReference=false;
 constexpr bool kAecAggressiveNlp=true;
-constexpr float kAecMicGain=12.0f, kAecOutputGain=1.0f;
+constexpr float kAecMicGain=12.0f, kAecOutputGain=1.0f, kRecordGainDb=45.0f;
 #define ESP_CODEC_DEV_MAKE_CHANNEL_MASK(n) (1u << (n))
 #define ESP_LOGE(...) ((void)0)
 #define ESP_LOGI(...) ((void)0)
@@ -156,6 +156,17 @@ int main() {
   assert(progressed==bool(GEA_AUDIO_FULL_DUPLEX));
   { std::lock_guard<std::mutex> lock(gate); releaseRead=true; } changed.notify_all();
   capture.join(); writer.join();
+  // The other way round: a speaker in the middle of a write must not hold up
+  // an open microphone.
+  Driver playing; playing.recordOpen_=true;
+  std::unique_lock<std::mutex> speakerWrite(playing.writeMutex_);
+  std::promise<void> captured;
+  auto capturedFuture=captured.get_future();
+  std::thread listener([&] { playing.captureOnce(); captured.set_value(); });
+  const bool heard=capturedFuture.wait_for(std::chrono::milliseconds(200))==std::future_status::ready;
+  assert(heard==bool(GEA_AUDIO_FULL_DUPLEX));
+  speakerWrite.unlock();
+  listener.join();
 }
 `
   const compile = spawnSync(cxx, ['-std=c++17', '-pthread', '-fsanitize=address,undefined', '-x', 'c++', '-', '-o', output], {input: program, encoding:'utf8'})
