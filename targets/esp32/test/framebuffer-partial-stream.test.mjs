@@ -14,6 +14,7 @@ const paceStart = source.indexOf('        if (streamFlush)\n        {\n         
 assert.ok(paceStart >= 0, 'missing framebuffer stream pacing')
 const pacing = source.slice(paceStart, source.indexOf('\n#endif', paceStart))
 const spin = source.match(/    bool waitForFlushCompleteSpin\([^]*?\n    \{[^]*?\n    \}/)[0]
+const uploadRow = source.match(/  constexpr int uploadRow\([^]*?\n  \}/)[0]
 const program = `
 #include "displays/co5300/co5300.h"
 #include <algorithm>
@@ -74,6 +75,7 @@ struct SpinDrain {
   void* flushSlots_ = this;
   int flushQueueDepth_ = 2;
   unsigned blockingCalls = 0;
+  bool endPresentTail(int) { return true; }
   bool waitForFlushComplete(int reserved) { assert(reserved == 0); ++blockingCalls; return true; }
 ${spin}
 };
@@ -96,6 +98,7 @@ ${pacing}
 
 namespace platform_display { constexpr int kHeight = 502; }
 namespace present { struct Rect { int x0, y0, x1, y1; }; }
+${uploadRow}
 struct Scan {
   static constexpr int kQspiPclkHz = 80000000;
   int64_t lastBandScan_ = 0;
@@ -108,6 +111,8 @@ ${method('syncWriteCrosses', 'bool')}
   bool reference(const present::Rect *windows, int count, int64_t t, int64_t edge, int64_t period) const {
     for (int i = 0; i < count; ++i) {
       auto r = windows[i];
+      // Bottom first: the glass scans the picture from its last row.
+      if (GEA_EMBEDDED_DISPLAY_UPLOAD_BOTTOM_UP) r = {r.x0, 501 - r.y1, r.x1, 501 - r.y0};
       int64_t rows = r.y1 - r.y0 + 1;
       int64_t duration = ((rows * (r.x1-r.x0+1) * syncPxNsQ8_) >> 8) / 1000 + kSyncTeMarginUs;
       int previous = -1, sign = 0;
@@ -137,6 +142,18 @@ int main() {
         assert(scan.syncWriteCrosses(regions,count,edge+delta,edge,period) ==
                scan.reference(regions,count,edge+delta,edge,period));
     }
+  }
+  // Strips cover a region once, in the order the glass is scanned.
+  for (auto r : regions) {
+    int edgeRow = GEA_EMBEDDED_DISPLAY_UPLOAD_BOTTOM_UP ? r.y1 + 1 : r.y0;
+    for (int sent = 0, height = r.y1 - r.y0 + 1; sent < height;) {
+      const int rows = std::min(16, height - sent);
+      const int row = uploadRow(r.y0, r.y1, sent, rows);
+      if (GEA_EMBEDDED_DISPLAY_UPLOAD_BOTTOM_UP) { assert(row + rows == edgeRow); edgeRow = row; }
+      else { assert(row == edgeRow); edgeRow = row + rows; }
+      sent += rows;
+    }
+    assert(edgeRow == (GEA_EMBEDDED_DISPLAY_UPLOAD_BOTTOM_UP ? r.y0 : r.y1 + 1));
   }
   // The scan is between two small writes. Neither window tears internally,
   // but showing the old upper band with the new lower band splits the frame.
@@ -218,12 +235,14 @@ mkdirSync(buildDir, { recursive: true })
 // Windows cannot start an executable without its suffix.
 const output = join(buildDir, `test_framebuffer_partial_stream${process.platform === 'win32' ? '.exe' : ''}`)
 const chips = fileURLToPath(new URL('../../../../core/packages/chips/', import.meta.url))
-const result = spawnSync(process.env.CXX || 'clang++', [
-  '-std=c++20', '-fsanitize=address,undefined', '-DGEA_EMBEDDED_CO5300_PANEL_X_GAP=6',
-  '-DGEA_EMBEDDED_CO5300_PANEL_Y_GAP=0', '-I' + chips,
-  '-x', 'c++', '-', chips + 'displays/co5300/co5300.cpp', '-o', output,
-], { input: program, encoding: 'utf8', env: { ...process.env, TMPDIR: buildDir } })
-assert.equal(result.status, 0, result.stderr || String(result.error))
-const run = spawnSync(output, [], { encoding: 'utf8' })
-assert.equal(run.status, 0, run.stderr || String(run.error))
-console.log('partial-window stream eligibility, packed chunk limits, panel gap and pixel equivalence: PASS')
+for (const bottomUp of [0, 1]) {
+  const result = spawnSync(process.env.CXX || 'clang++', [
+    '-std=c++20', '-fsanitize=address,undefined', '-DGEA_EMBEDDED_CO5300_PANEL_X_GAP=6',
+    '-DGEA_EMBEDDED_CO5300_PANEL_Y_GAP=0', `-DGEA_EMBEDDED_DISPLAY_UPLOAD_BOTTOM_UP=${bottomUp}`, '-I' + chips,
+    '-x', 'c++', '-', chips + 'displays/co5300/co5300.cpp', '-o', output,
+  ], { input: program, encoding: 'utf8', env: { ...process.env, TMPDIR: buildDir } })
+  assert.equal(result.status, 0, result.stderr || String(result.error))
+  const run = spawnSync(output, [], { encoding: 'utf8' })
+  assert.equal(run.status, 0, `bottomUp=${bottomUp}\n${run.stderr || String(run.error)}`)
+}
+console.log('partial-window stream eligibility, packed chunk limits, panel gap and pixel equivalence, both upload directions: PASS')

@@ -40,12 +40,24 @@ if(IDF_TARGET STREQUAL "esp32p4" OR IDF_TARGET STREQUAL "esp32s31")
     set(GEA_EMBEDDED_FRAMEWORK_2D_REQUIRES esp_driver_ppa esp_driver_jpeg esp_mm)
 endif()
 
+# services/hot_code.cpp maps copies of code pages, and syncs the cache for them.
+set(GEA_EMBEDDED_FRAMEWORK_CODE_REQUIRES "")
+if(IDF_TARGET STREQUAL "esp32s3")
+    set(GEA_EMBEDDED_FRAMEWORK_CODE_REQUIRES esp_mm)
+endif()
+
+# esp_now.cpp is empty without esp_wifi's headers.
+set(GEA_EMBEDDED_FRAMEWORK_ESPNOW_REQUIRES "")
+if(GEA_EMBEDDED_CAPABILITY_ESPNOW)
+    set(GEA_EMBEDDED_FRAMEWORK_ESPNOW_REQUIRES esp_wifi esp_event)
+endif()
+
 idf_component_register(
     SRCS
         ${GEA_FW_CXX_SOURCES}
         ${GEA_FW_C_SOURCES}
         "../../i2c_transaction.c"
-    PRIV_REQUIRES esp_pm esp_ringbuf
+    PRIV_REQUIRES esp_pm esp_ringbuf ${GEA_EMBEDDED_FRAMEWORK_CODE_REQUIRES}
     INCLUDE_DIRS
         ${GEA_FW_INCLUDE_DIRS}
     LDFRAGMENTS
@@ -69,6 +81,7 @@ idf_component_register(
         esp_driver_uart
         esp_driver_i2c esp_hw_support
         ${GEA_EMBEDDED_FRAMEWORK_2D_REQUIRES}
+        ${GEA_EMBEDDED_FRAMEWORK_ESPNOW_REQUIRES}
         # gea.targets.esp32.componentRequires: the components an app's own native
         # sources need headers or PUBLIC definitions from. REQUIRES is transitive,
         # so listing them here reaches the app sources compiled into `main` without
@@ -96,6 +109,11 @@ endif()
 # archive, so a PRIVATE option would stop at the archive.
 target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl$<COMMA>-u$<COMMA>gea_gpio_link_bindings")
 target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl$<COMMA>-u$<COMMA>gea_uart_link_bindings")
+# The app reaches this driver through weak references, which take nothing out of
+# an archive.
+if(GEA_EMBEDDED_CAPABILITY_ESPNOW)
+    target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl$<COMMA>-u$<COMMA>gea_espnow_open")
+endif()
 if(GEA_EMBEDDED_APP)
     target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl$<COMMA>-u$<COMMA>gea_mjpeg_link_bindings")
 endif()

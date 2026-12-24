@@ -69,6 +69,9 @@ extern "C" void IRAM_ATTR gea_wake_application_isr()
 // A display whose panel link is slower than drawing can collect every flush
 // the app frame makes and send them once, merged, at the trailing flush.
 extern "C" void gea_display_frame_collect(bool collect) __attribute__((weak));
+// A display may still be sending the end of a frame when the next one starts.
+// It finishes here when no frame follows right away.
+extern "C" void gea_display_frame_idle() __attribute__((weak));
 
 #if GEA_EMBEDDED_COMPARISON_BENCHMARK
 #include <sys/time.h>
@@ -962,6 +965,7 @@ public:
 		const bool timerCatchUpDue = catchUpFrameDue_.exchange(false, std::memory_order_acq_rel);
 #if GEA_EMBEDDED_FRAME_SCHEDULER_DROP_CATCHUP_FRAMES
 		catchUpRequest_.store(false, std::memory_order_release);
+		if (gea_display_frame_idle) gea_display_frame_idle();
 		vTaskDelay(1);
 #else
 		// Graceful overrun: if this frame exceeded the frame budget, or the frame
@@ -982,6 +986,7 @@ public:
 #endif
 			&& (timerCatchUpDue || (frameDoneUs - frameStartUs) >= frameIntervalUs());
 		catchUpRequest_.store(catchUpRequested, std::memory_order_release);
+		if (!catchUpRequested && gea_display_frame_idle) gea_display_frame_idle();
 		bool forceIdleYield = false;
 	#if GEA_EMBEDDED_FRAME_SCHEDULER_MAX_CATCHUP_FRAMES_BEFORE_YIELD > 0
 		// A queued panel event is a busy frame too. Bound the burst, but
