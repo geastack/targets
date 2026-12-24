@@ -5,7 +5,9 @@
 # Sets _GEA_COMPILER_DEP_SRCS: the inputs of the geatsc step that are a fixed
 # list -- the codegen scripts, and @geatsc/plugin-gea as it runs (its dist/
 # build). The plugin's and the compiler's TypeScript sources are not inputs: an
-# edit there changes nothing until dist/ is rebuilt. These are DEPENDS of the
+# edit there changes nothing until dist/ is rebuilt. The compiler's C++ runtime
+# is one, though it lies among them: the step copies its headers from src/, so
+# the depfile command below lists them. These are DEPENDS of the
 # geatsc step only, never CMAKE_CONFIGURE_DEPENDS: an edit reruns geatsc, not a
 # reconfigure of the app and the bootloader (~27 s).
 #
@@ -56,6 +58,7 @@ function(gea_geatsc_depfile_command OUT_VAR STAMP DEPFILE)
                 --target "${STAMP}"
                 --query "${GEA_CORE}/.." "${_prunes}" ".tsx,.ts,.jsx,.js,.css,.html"
                         "package.json,tsconfig.json,vite.config.ts" "${_plugin_real}/src/,${_plugin_real}/test/"
+                --query "${GEA_COMPILER}/src/targets/cpp/runtime" "-" ".h,.hpp,.cpp" "-" "-"
                 --query-dirs-file "${_depfile_dir}/gea-source-dirs.txt" "${_prunes}"
                         ".tsx,.ts,.jsx,.js,.mjs,.css,.html,.png,.jpg,.jpeg,.gif,.json" "-"
         PARENT_SCOPE)
