@@ -51,6 +51,19 @@ constexpr int kMaxPixels = 64;
 // nothing and a strand that latches early shows the previous frame's colours.
 constexpr std::uint32_t kLedLatchUs = 300;
 
+#ifdef GEA_BUTTON_WS2812_PIN
+// The strand behind the button's pin: how many LEDs, and whether the line is
+// driven both ways during a frame (GEA_BUTTON_WS2812_PUSH_PULL, for a pull-up
+// too weak to raise it within a 300 ns pulse) or only pulled low.
+#ifndef GEA_BUTTON_WS2812_COUNT
+#define GEA_BUTTON_WS2812_COUNT 1
+#endif
+#ifndef GEA_BUTTON_WS2812_PUSH_PULL
+#define GEA_BUTTON_WS2812_PUSH_PULL 0
+#endif
+static_assert(GEA_BUTTON_WS2812_COUNT >= 1 && GEA_BUTTON_WS2812_COUNT <= kMaxPixels);
+#endif
+
 rmt_channel_handle_t gLedChannel = nullptr;
 rmt_encoder_handle_t gLedEncoder = nullptr;
 int gLedPin = -1;
@@ -81,6 +94,13 @@ void releaseLed()
 
 	if (parkPin >= 0) {
 		const gpio_num_t num = static_cast<gpio_num_t>(parkPin);
+#ifdef GEA_BUTTON_WS2812_PIN
+		if (parkPin == GEA_BUTTON_WS2812_PIN) {
+			gpio_set_direction(num, GPIO_MODE_INPUT);
+			gpio_pullup_en(num);
+			return;
+		}
+#endif
 		gpio_reset_pin(num);
 		gpio_set_direction(num, GPIO_MODE_OUTPUT);
 		gpio_set_level(num, 0);
@@ -252,7 +272,17 @@ namespace gea::platform::gpio {
 bool AddressableLed::attach(int pin, int count)
 {
 	if (!validPin(pin) || count <= 0 || count > kMaxPixels) return false;
-	if (gLedChannel && gLedPin == pin && gLedCount == count) return true;
+	if (gLedPin == pin && gLedCount == count) return true;
+#ifdef GEA_BUTTON_WS2812_PIN
+	if (pin == GEA_BUTTON_WS2812_PIN) {
+		if (count > GEA_BUTTON_WS2812_COUNT) return false;
+		releaseLed();
+		gLedPin = pin;
+		gLedCount = count;
+		std::memset(gLedBytes, 0, sizeof(gLedBytes));
+		return true;
+	}
+#endif
 	releaseLed();
 
 	rmt_tx_channel_config_t channel = {};
@@ -311,6 +341,47 @@ bool AddressableLed::setPixel(int index, int r, int g, int b)
 
 bool AddressableLed::show()
 {
+#ifdef GEA_BUTTON_WS2812_PIN
+	if (gLedPin == GEA_BUTTON_WS2812_PIN) {
+		// BOOT shorts the line to ground: a held button skips the frame. The pin
+		// is borrowed for that one frame, because leaving RMT routed between
+		// writes can make the button service see a held key after its 20 ms
+		// debounce.
+		constexpr auto pin = static_cast<gpio_num_t>(GEA_BUTTON_WS2812_PIN);
+		if (gpio_input_enable(pin) != ESP_OK || gpio_pullup_en(pin) != ESP_OK || !gpio_get_level(pin)) return false;
+		rmt_tx_channel_config_t channel = {};
+		channel.gpio_num = pin;
+		channel.clk_src = RMT_CLK_SRC_DEFAULT;
+		channel.resolution_hz = kLedResolutionHz;
+		channel.mem_block_symbols = 64;
+		channel.trans_queue_depth = 1;
+		if (!GEA_BUTTON_WS2812_PUSH_PULL && gpio_od_enable(pin) != ESP_OK) return false;
+		rmt_channel_handle_t txChannel = nullptr;
+		rmt_encoder_handle_t encoder = nullptr;
+		rmt_bytes_encoder_config_t bits = {};
+		bits.bit0 = { .duration0 = 3, .level0 = 1, .duration1 = 9, .level1 = 0 };
+		bits.bit1 = { .duration0 = 9, .level0 = 1, .duration1 = 3, .level1 = 0 };
+		bits.flags.msb_first = 1;
+		rmt_transmit_config_t tx = {};
+		bool sent = false;
+		if (rmt_new_tx_channel(&channel, &txChannel) == ESP_OK &&
+		    rmt_new_bytes_encoder(&bits, &encoder) == ESP_OK && rmt_enable(txChannel) == ESP_OK) {
+			esp_rom_delay_us(kLedLatchUs);
+			sent = rmt_transmit(txChannel, encoder, gLedBytes, static_cast<std::size_t>(gLedCount) * 3, &tx) == ESP_OK &&
+			       rmt_tx_wait_all_done(txChannel, 10) == ESP_OK;
+			esp_rom_delay_us(kLedLatchUs);
+			rmt_disable(txChannel);
+		}
+		if (txChannel) rmt_del_channel(txChannel);
+		if (encoder) rmt_del_encoder(encoder);
+		gpio_set_direction(pin, GPIO_MODE_INPUT);
+		gpio_pullup_en(pin);
+		// The line ends the frame low. Let the pull-up raise it before anyone
+		// reads the pin, or the next frame takes it for a held button.
+		if (GEA_BUTTON_WS2812_PUSH_PULL) esp_rom_delay_us(20);
+		return sent;
+	}
+#endif
 	if (!gLedChannel || !gLedEncoder || gLedCount <= 0) return false;
 	rmt_transmit_config_t tx = {};
 	tx.loop_count = 0;

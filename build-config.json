@@ -864,6 +864,26 @@
       },
       "cssDevicePixelRatio": 1.5
     },
+    "esp32-s3-viewe-uedx80480050e-wb-b": {
+      "supported": [
+        "compiler.generatedCodeOptimization",
+        "services.wifi",
+        "renderer.fuseReplayFlush"
+      ],
+      "defaults": {
+        "compiler": {
+          "generatedCodeOptimization": "O2",
+          "numberPrecision": "float32"
+        },
+        "services": {
+          "wifi": "auto"
+        },
+        "renderer": {
+          "fuseReplayFlush": false
+        }
+      },
+      "cssDevicePixelRatio": 1.5
+    },
     "esp32-s3-elecrow-crowpanel-advance-7.0": {
       "supported": [
         "compiler.generatedCodeOptimization",
@@ -895,7 +915,32 @@
         }
       }
     },
+    "esp32-p4-viewe-uep4s070h1024v600c-wba": {
+      "overclock": {
+        "defaults": { "cpu": 320, "psram": 200, "flash": 40 }
+      },
+      "supported": [
+        "compiler.generatedCodeOptimization"
+      ],
+      "defaults": {
+        "compiler": {
+          "generatedCodeOptimization": "O2",
+          "numberPrecision": "float32"
+        }
+      }
+    },
     "esp32-p4-elecrow-crowpanel-advanced-5.0": {
+      "supported": [
+        "compiler.generatedCodeOptimization"
+      ],
+      "defaults": {
+        "compiler": {
+          "generatedCodeOptimization": "O2",
+          "numberPrecision": "float32"
+        }
+      }
+    },
+    "esp32-s31-viewe-desknob": {
       "supported": [
         "compiler.generatedCodeOptimization"
       ],
