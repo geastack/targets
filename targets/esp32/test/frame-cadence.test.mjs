@@ -24,6 +24,7 @@ const defaults = between(scheduler, '#ifndef GEA_EMBEDDED_FRAME_SCHEDULER_DROP_C
 const catchup = between(scheduler, '\t\tconst bool timerCatchUpDue =', '\n\t\t}\n\n\tvoid setFrameIntervalMs')
 const blockingWait = between(display, '    bool waitForFlushComplete(int reservedSlots', '\n    // Like waitForFlushComplete()')
 const wait = between(display, '    bool waitForFlushCompleteSpin(', '\n    esp_err_t tryConfigureFlushPipelineCandidate')
+const presentTail = between(display, '    bool endPresentTail(', '\n    const char *flushStageName')
 const tailStart = display.indexOf('// Region tail: spin for the last queued chunks')
 assert.ok(tailStart >= 0)
 const tail = between(display.slice(tailStart), '        const bool ok =', '\n      }')
@@ -36,6 +37,8 @@ const fixture = `
 #include <vector>
 ${defaults}
 std::vector<int> delays;
+int idles = 0;
+void gea_display_frame_idle() { ++idles; }
 void vTaskDelay(int ticks) { delays.push_back(ticks); }
 namespace gea::framework::events {
   enum class EventType { Frame, Touch };
@@ -78,7 +81,13 @@ int64_t nowUs = 0, dmaDoneAt = 0;
 unsigned reservedSlots = 0;
 int64_t esp_timer_get_time() { nowUs += 25; return nowUs; }
 unsigned uxSemaphoreGetCount(void *) { return nowUs >= dmaDoneAt ? 2 - reservedSlots : 0; }
+#define GEA_EMBEDDED_DISPLAY_CO5300_PRESENT_CS_HELD_STREAM 1
+namespace qspi_panel {
+  struct Panel { int closes = 0; int64_t closedAt = 0; void endColorStream() { ++closes; closedAt = nowUs; } } panel;
+  Panel &qspiPanel() { return panel; }
+}
 struct Flush {
+  std::atomic<bool> presentTail_{false};
   void *flushSlots_ = this;
   int flushQueueDepth_ = 2, blockingCalls = 0, closes = 0, lastReserved = -1;
   bool fallbackResult = true;
@@ -87,6 +96,7 @@ struct Flush {
   void setFlushStage(FlushStage, int) {}
   void closeCsHeldStream() { ++closes; }
   bool waitForFlushComplete(int reserved = 0) { lastReserved = reserved; ++blockingCalls; if (fallbackResult) nowUs = dmaDoneAt; return fallbackResult; }
+  ${presentTail}
   ${wait}
   bool finish() { const int64_t waitStartUs = esp_timer_get_time(); ${tail} }
 };
@@ -103,6 +113,7 @@ void xSemaphoreGive(void *handle) { ++static_cast<Slots*>(handle)->count; }
 struct BlockingFlush {
   void *flushSlots_;
   int flushQueueDepth_ = 2;
+  bool endPresentTail(int = 0) { return true; }
   ${blockingWait}
 };
 bool canReuseAfterNextSync(bool dsi, int frontPorch, int elapsed, unsigned g_frameSeq = 1) {
@@ -205,6 +216,23 @@ int main() {
   s.finish(0, 17000);
   assert(delays.empty() && !s.catchUpRequest_);
 #endif
+  // Only a frame that is followed right away may leave the panel's bus held.
+  Scheduler resting;
+  idles = 0;
+  resting.finish(0, 17000);
+  assert(idles == !resting.catchUpRequest_);
+  idles = 0;
+  resting.finish(0, 1000);
+  assert(idles == 1);
+  // The end of a present is waited for once, by whoever comes next, and the bus
+  // is given back only after the last strip has been sent.
+  Flush sending;
+  nowUs = 0; dmaDoneAt = 2700;
+  assert(sending.endPresentTail() && qspi_panel::panel.closes == 0 && nowUs == 0);
+  sending.presentTail_ = true;
+  assert(sending.waitForFlushCompleteSpin() && qspi_panel::panel.closes == 1);
+  assert(qspi_panel::panel.closedAt >= dmaDoneAt && !sending.presentTail_);
+  assert(sending.endPresentTail() && qspi_panel::panel.closes == 1);
   Flush normal;
   nowUs = 0; dmaDoneAt = 2700; // two normal 64-row QSPI chunks
   assert(normal.finish() && normal.blockingCalls == 0 && normal.closes == 1);
@@ -227,6 +255,12 @@ int main() {
   nowUs = 0; dmaDoneAt = 20000;
   assert(delayedBand.waitForFlushCompleteSpin(4000, 1));
   assert(delayedBand.blockingCalls == 1 && delayedBand.lastReserved == 1);
+  // The next region has painted its first strip meanwhile and holds a slot.
+  Flush following;
+  nowUs = 0; dmaDoneAt = 2700;
+  following.presentTail_ = true;
+  assert(following.endPresentTail(1) && following.blockingCalls == 0 && qspi_panel::panel.closes == 2);
+  assert(qspi_panel::panel.closedAt >= dmaDoneAt);
 }
 `
 const build = `${root}/test/.build`
@@ -279,6 +313,7 @@ test('debug FPS caps timer, TE and input/catch-up admission and handles timestam
 #define GEA_EMBEDDED_FRAME_SCHEDULER_USE_ESP_TIMER 0
 ${defaults}
 std::vector<int> delays;
+void gea_display_frame_idle() {}
 void vTaskDelay(int ticks) { delays.push_back(ticks); }
 uint32_t clockUs=0;
 int64_t esp_timer_get_time() { return clockUs; }

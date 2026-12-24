@@ -322,6 +322,14 @@ endif()
 # (services/panic_hook.cpp) rather than wrapping it themselves.
 list(APPEND GEA_FW_CXX_SOURCES "${GEA_EMBEDDED_ROOT}/targets/esp32/services/panic_hook.cpp")
 
+# The ESP32-S3's ROM memmove copies byte by byte (services/memmove.cpp).
+if(CONFIG_IDF_TARGET_ESP32S3)
+    list(APPEND GEA_FW_CXX_SOURCES "${GEA_EMBEDDED_ROOT}/targets/esp32/services/memmove.cpp")
+endif()
+
+# Runs a busy app's code from PSRAM on the ESP32-S3; empty elsewhere.
+list(APPEND GEA_FW_CXX_SOURCES "${GEA_EMBEDDED_ROOT}/targets/esp32/services/hot_code.cpp")
+
 function(gea_framework_compile_definitions)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE ${ARGN})
     if(TARGET idf::gea_framework)
@@ -452,6 +460,11 @@ function(gea_apply_app_native_build)
 
     # services/panic_hook.cpp: the shared panic handler wrapper.
     target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_panic_handler" "-Wl,-u,__wrap_esp_panic_handler")
+
+    # services/memmove.cpp: word copies in place of the ESP32-S3 ROM's.
+    if(CONFIG_IDF_TARGET_ESP32S3)
+        target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=memmove" "-Wl,-u,__wrap_memmove")
+    endif()
 
     # Home exports its own symbols to the programs it loads. The table is a
     # reserved array filled from the linked ELF's symbol table after the link

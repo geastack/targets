@@ -16,12 +16,15 @@
 #include "graphics/font.h"
 #include "memory_config.h"
 #include "services/comparison_benchmark.h"
+#include "services/frame_task_loans.h"
+#include "services/hot_code.h"
 #include "services/frame_scheduler.h" // setVSync → FrameScheduler::setVsyncDriven (TE single-clock)
 #if GEA_EMBEDDED_DISPLAY_SOFTWARE_LANDSCAPE_PRIMARY
 #include "host/display_orientation.h"
 #endif
 
 #include <algorithm>
+#include <numeric>
 #include <climits>
 #include <cstddef>
 #include <cstdint>
@@ -99,6 +102,7 @@ static std::atomic<bool> gColumnFrameDone{false};
 // Persistent transfer evidence, independent of serial logging or perf builds.
 static std::atomic<uint32_t> gCompletedDisplayChunks{0};
 extern "C" bool gea_display_vertical_runs() { return true; }
+extern "C" bool gea_display_paints_rows() { return true; }
 
 extern "C" uint32_t gea_display_completed_chunks() {
   return gCompletedDisplayChunks.load(std::memory_order_relaxed);
@@ -111,6 +115,7 @@ extern "C" uint32_t gea_display_completed_chunks() {
 extern "C" bool gea_render_parallel_submit(void (*fn)(void *, int, int), void *ctx, int y0, int y1);
 extern "C" void gea_render_parallel_wait();
 extern "C" void gea_render_parallel_wait_blocking();
+extern "C" void gea_render_parallel_release();
 
 // gea3d full-frame continuous-DMA experiment: DISABLED. Measured on-device — a
 // 411KB frame can't sit in internal SRAM (dma_capable) because the whole DRAM
@@ -239,6 +244,33 @@ namespace gea::platform::esp32::display
 #define GEA_EMBEDDED_DISPLAY_FULL_FRAME_TRANSFERS 0
 #endif
 
+// The panel is mounted upside down: its controller mirrors both axes, but the
+// glass is still scanned from its own first row, which is now the picture's last.
+// Send every region's strips bottom first so the upload runs the way the scan
+// does; top first, the two would meet mid-picture and tear on every frame.
+#ifndef GEA_EMBEDDED_DISPLAY_UPLOAD_BOTTOM_UP
+#define GEA_EMBEDDED_DISPLAY_UPLOAD_BOTTOM_UP 0
+#endif
+#if GEA_EMBEDDED_DISPLAY_UPLOAD_BOTTOM_UP
+#if GEA_EMBEDDED_DISPLAY_BANDED_UI || GEA_EMBEDDED_DISPLAY_COHERENT_BANDS || GEA_EMBEDDED_DISPLAY_FULL_FRAME_TRANSFERS || \
+    GEA_EMBEDDED_DISPLAY_SOFTWARE_LANDSCAPE_PRIMARY
+#error "This display mode orders its own strips top first"
+#endif
+// One window written continuously can only be filled downwards.
+#undef GEA_EMBEDDED_DISPLAY_CO5300_STREAM_FLUSH
+#define GEA_EMBEDDED_DISPLAY_CO5300_STREAM_FLUSH 0
+#undef GEA_EMBEDDED_DISPLAY_CO5300_FRAMEBUFFER_STREAM_FLUSH
+#define GEA_EMBEDDED_DISPLAY_CO5300_FRAMEBUFFER_STREAM_FLUSH 0
+#undef GEA_EMBEDDED_DISPLAY_CO5300_FRAMEBUFFER_CS_HELD_STREAM
+#define GEA_EMBEDDED_DISPLAY_CO5300_FRAMEBUFFER_CS_HELD_STREAM 0
+#undef GEA_EMBEDDED_DISPLAY_CO5300_PRESENT_CS_HELD_STREAM
+#define GEA_EMBEDDED_DISPLAY_CO5300_PRESENT_CS_HELD_STREAM 0
+#endif
+
+#ifndef GEA_BOARD_DISPLAY_TE_PULLUP
+#define GEA_BOARD_DISPLAY_TE_PULLUP 0
+#endif
+
 // DIAGNOSTIC: collapse all dirty flush windows into a single bounding box, so a
 // frame flushes as one window's worth of row-chunks instead of N fragmented
 // windows. Used to A/B whether per-chunk transaction overhead (not pixel
@@ -289,6 +321,11 @@ namespace gea::platform::esp32::display
 // Optional three-plane RGB565 cache. Async presentation alone must not
 // reserve its six bytes per screen pixel or its internal overlap mask.
 #ifndef GEA_EMBEDDED_DISPLAY_LAYER_CACHE
+#define GEA_EMBEDDED_DISPLAY_LAYER_CACHE 0
+#endif
+#if GEA_EMBEDDED_DISPLAY_UPLOAD_BOTTOM_UP
+// Its presenter blends the strip below while the current one is sent.
+#undef GEA_EMBEDDED_DISPLAY_LAYER_CACHE
 #define GEA_EMBEDDED_DISPLAY_LAYER_CACHE 0
 #endif
 #ifndef GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT
@@ -400,6 +437,12 @@ namespace gea::platform::esp32::display
 #define GEA_EMBEDDED_DISPLAY_DOUBLE_BUFFER 0
 #endif
 
+  // The first row of the next strip of `rows` rows, `sent` rows into y0..y1.
+  constexpr int uploadRow(int y0, int y1, int sent, int rows)
+  {
+    return GEA_EMBEDDED_DISPLAY_UPLOAD_BOTTOM_UP ? y1 + 1 - sent - rows : y0 + sent;
+  }
+
   constexpr std::uint16_t kConsoleForeground = pixel::fromRgb565(0xFFFF);
   constexpr std::uint16_t kConsoleBackground = pixel::fromRgb565(0x0000);
   constexpr int kFlushChunkDefault = GEA_EMBEDDED_DISPLAY_FLUSH_CHUNK_MAX;
@@ -463,6 +506,9 @@ namespace gea::platform::esp32::display
   // frees nothing and WiFi's task-stack + RX buffers never fit. Dropping to 1-deep
   // for the brief bring-up window releases one ~6.5 KB DMA-capable buffer — enough
   // for the WiFi RX buffers — and is restored (grows back) on reserveInternal(0).
+  // See DisplayBackend::lendInternal.
+  constexpr int kLentFlushRows = 4;
+  constexpr std::size_t kLentReserveBytes = 9 * 1024;
   constexpr std::size_t kFlushBufferMinBytes =
       static_cast<std::size_t>(kFlushScanlineWidth) * kFlushChunkMin * sizeof(std::uint16_t);
   // Partial-flush window edge pad. The CO5300 drops a single edge pixel on
@@ -806,6 +852,24 @@ namespace gea::platform::esp32::display
     }
 #endif
 
+    // The last strip of a present may still be on its way to the panel when the
+    // present returns, with the bus still held for it. Whatever needs the panel,
+    // the strip buffers or the bus next waits for it here. `reservedSlots` counts
+    // the strips the caller holds itself.
+    bool endPresentTail(int reservedSlots = 0)
+    {
+#if GEA_EMBEDDED_DISPLAY_CO5300_PRESENT_CS_HELD_STREAM
+      if (!presentTail_.exchange(false, std::memory_order_acq_rel))
+        return true;
+      const bool drained = waitForFlushCompleteSpin(4000, reservedSlots);
+      qspi_panel::qspiPanel().endColorStream();
+      return drained;
+#else
+      (void)reservedSlots;
+      return true;
+#endif
+    }
+
     const char *flushStageName() const
     {
       return stageName(flushStage_.load(std::memory_order_acquire));
@@ -1040,8 +1104,12 @@ namespace gea::platform::esp32::display
       int64_t t = startUs; // when window i starts, relative to the edge
       for (int i = 0; i < n; i++)
       {
-        const int64_t y0 = win[i].y0 - kSyncTeBandRows;
-        const int64_t y1 = win[i].y1 + kSyncTeBandRows;
+        // Rows as the glass scans them: from the picture's last on a panel
+        // uploaded bottom first.
+        const int top = GEA_EMBEDDED_DISPLAY_UPLOAD_BOTTOM_UP ? platform_display::kHeight - 1 - win[i].y1 : win[i].y0;
+        const int bottom = top + win[i].y1 - win[i].y0;
+        const int64_t y0 = top - kSyncTeBandRows;
+        const int64_t y1 = bottom + kSyncTeBandRows;
         const int64_t rows = win[i].y1 - win[i].y0 + 1;
         const int64_t px = rows * (win[i].x1 - win[i].x0 + 1);
         const int64_t write = ((px * pxNsQ8) >> 8) / 1000 + kSyncTeMarginUs;
@@ -1062,7 +1130,7 @@ namespace gea::platform::esp32::display
               ? (uint32_t(phase) * uint32_t(H)) / uint32_t(period)
               : (phase * H) / period;
           const int64_t scan = teLine_ + offset >= H ? teLine_ + offset - H : teLine_ + offset;
-          const int64_t writer = win[i].y0 + (narrow
+          const int64_t writer = top + (narrow
               ? (uint32_t(rows) * uint32_t(dt)) / uint32_t(write)
               : (rows * dt) / (write > 0 ? write : 1));
           phase += kSyncTeStepUs;
@@ -1461,6 +1529,9 @@ namespace gea::platform::esp32::display
     // presents at half scale. Without the scratch it stays at full scale.
     void setPresentScale(int scale)
     {
+#if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT
+      if (scale != presentScale_) waitPresentIdleUnlessPresenter();
+#endif
       if (scale >= 2 && !halfScratch_)
       {
         halfScratch_ = static_cast<std::uint16_t *>(heap_caps_aligned_alloc(16, kHalfScratchBytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
@@ -1497,7 +1568,7 @@ namespace gea::platform::esp32::display
       const std::size_t live = static_cast<std::size_t>(flushBufferBytes());
       const std::size_t base = (live > 0 && live < kFlushBufferMaxBytes) ? live : kFlushBufferMaxBytes;
       const std::size_t budget = (bytes == 0)
-                                     ? kFlushBufferMaxBytes
+                                     ? unreservedFlushBudget()
                                      : (live == 0 || bytes + kFlushBufferMinBytes >= base)
                                            ? kFlushBufferMinBytes
                                            : (base - bytes);
@@ -1507,6 +1578,110 @@ namespace gea::platform::esp32::display
         g_flushBudgetDirty = true;
       }
     }
+
+    // What the staging may use while connectivity reserves nothing.
+    std::size_t unreservedFlushBudget() const { return lentFlushBudget_ ? lentFlushBudget_ : kFlushBufferMaxBytes; }
+
+    // Lends a program on-chip RAM for as long as it keeps it, a few blocks at
+    // most. A frame that is slow to paint has no use for staging that holds
+    // several milliseconds of transfer, so what the heap cannot spare comes out
+    // of that; the panel is left with two short slots. Null when even they
+    // would not fit.
+    void *lendInternal(std::size_t bytes)
+    {
+      return onFrameTask() ? lendHere(bytes) : loans_.ask(bytes, std::chrono::seconds(1));
+    }
+
+    void takeBackInternal(void *block)
+    {
+      if (onFrameTask())
+        takeBackHere(block);
+      else
+        loans_.giveBack(block);
+    }
+
+    // Before the first frame there is nobody to ask.
+    bool onFrameTask() const { return !frameTask_ || frameTask_ == xTaskGetCurrentTaskHandle(); }
+
+    void serveLoans()
+    {
+      noteFrameTask();
+      loans_.serve([this](std::size_t bytes) { return lendHere(bytes); }, [this](void *block) { takeBackHere(block); });
+    }
+
+    void *lendHere(std::size_t bytes)
+    {
+      constexpr std::uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT;
+      void **const slot = std::find(lent_, lent_ + kMaxLent, nullptr);
+      if (bytes == 0 || slot == lent_ + kMaxLent)
+        return nullptr;
+      void *block = nullptr;
+      // The render worker's stack is idle while an app paints by itself. If it
+      // is needed after all, it comes back in external RAM.
+      gea_render_parallel_release();
+      const std::size_t spare = heap_caps_get_free_size(caps);
+      const std::size_t staging = static_cast<std::size_t>(flushBufferBytes());
+      // What the drivers can still allocate afterwards; no less than before if
+      // they had less.
+      const std::size_t kept = spare < kLentReserveBytes ? spare : kLentReserveBytes;
+      const std::size_t least = static_cast<std::size_t>(kFlushScanlineWidth) * kLentFlushRows * sizeof(std::uint16_t) * 2;
+      const bool fits = spare + staging >= bytes + kept + least;
+      if (fits && spare >= bytes + kept)
+        block = heap_caps_aligned_alloc(16, bytes, caps);
+      // Before the first frame this may be any task.
+      if (fits && !block && frameTask_ && !flushBuffersFromPool_ && waitForFlushIdle())
+      {
+        const std::size_t before = g_flushBudgetBytes;
+        const std::size_t beforeLent = lentFlushBudget_;
+        teardownFlushPipeline();
+        block = heap_caps_aligned_alloc(16, bytes, caps);
+        if (block)
+          g_flushBudgetBytes = lentFlushBudget_ = spare + staging - bytes - kept;
+        if (configureFlushPipeline(requestedFlushChunkRows_, requestedFlushQueueDepth_) != ESP_OK && block)
+        {
+          heap_caps_free(block);
+          block = nullptr;
+          lentFlushBudget_ = beforeLent;
+          g_flushBudgetBytes = before;
+          configureFlushPipeline(requestedFlushChunkRows_, requestedFlushQueueDepth_);
+        }
+      }
+      *slot = block;
+      // Who asks for this has more work than the chip's own memory can feed.
+      if (block)
+        gea::platform::esp32::services::keepHotCode();
+      ESP_LOGI(kTag, "%s %u bytes of on-chip RAM: %u free, %u staged before; %u free, %u staged now", block ? "Lent" : "Kept",
+               static_cast<unsigned>(bytes), static_cast<unsigned>(spare), static_cast<unsigned>(staging),
+               static_cast<unsigned>(heap_caps_get_free_size(caps)), static_cast<unsigned>(flushBufferBytes()));
+      return block;
+    }
+
+    void takeBackHere(void *block)
+    {
+      void **const slot = std::find(lent_, lent_ + kMaxLent, block);
+      if (!block || slot == lent_ + kMaxLent)
+        return;
+      heap_caps_free(block);
+      *slot = nullptr;
+      if (std::any_of(lent_, lent_ + kMaxLent, [](const void *other) { return other != nullptr; }))
+        return;
+      gea::platform::esp32::services::dropHotCode();
+      if (!lentFlushBudget_)
+        return;
+      if (frameTask_)
+        gea_render_parallel_release();
+      // The staging grows back with the next frame, unless connectivity has
+      // reserved more of it in the meantime.
+      if (g_flushBudgetBytes == lentFlushBudget_)
+      {
+        g_flushBudgetBytes = kFlushBufferMaxBytes;
+        g_flushBudgetDirty = true;
+      }
+      lentFlushBudget_ = 0;
+    }
+
+    void noteFrameTask() { frameTask_ = xTaskGetCurrentTaskHandle(); }
+
     // Apply a pending reserveInternal() staging resize. MUST run on the frame task
     // (configureFlushPipeline tears down/reallocates staging and waits for DMA
     // idle internally). Called once per frame so the shrink lands even when the
@@ -1574,6 +1749,7 @@ namespace gea::platform::esp32::display
       if (!present::valid(logical))
         return true;
 
+      forgetPresentedPainter();
       lastPanelUpdateWasPresent_ = false;
       setFlushStage(FlushStage::WaitComplete, 0);
       const int64_t entryWaitStartUs = esp_timer_get_time();
@@ -1892,7 +2068,11 @@ namespace gea::platform::esp32::display
       // A framebuffer rect is about to reach the panel — its content is no
       // longer canvas-present-sourced. present() re-asserts the flag after
       // its regions transmit (they pass through here).
+      forgetPresentedPainter();
       lastPanelUpdateWasPresent_ = false;
+#if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT
+      lastUploadSwapped_ = source == presentBuffer_;
+#endif
       x0 = region.x0;
       y0 = region.y0;
       x1 = region.x1;
@@ -1945,7 +2125,11 @@ namespace gea::platform::esp32::display
       if (!raster && allowDirect && canDirectFramebufferFlush(source, x0, width, totalRows, waitAtEnd))
       {
         const std::uint16_t *directSource = directPsramSourceFor(source);
+#if GEA_EMBEDDED_DISPLAY_UPLOAD_BOTTOM_UP
+        const DirectFlushResult directResult = flushFramebufferRowsDirectBottomUp(directSource, y0, y1);
+#else
         const DirectFlushResult directResult = flushFramebufferRectDirect(directSource, x0, y0, x1, y1);
+#endif
         if (directResult == DirectFlushResult::Done)
           return true;
         if (directResult == DirectFlushResult::Failed)
@@ -2009,13 +2193,12 @@ namespace gea::platform::esp32::display
         const int rows = fits < requested ? fits : requested;
         return rows - rows % kFlushChunkMin;
       }();
-      for (int row = y0; row <= y1; row += packedChunkRows)
+      for (int sent = 0; sent < totalRows; sent += packedChunkRows)
       {
-        int chunkRows = packedChunkRows;
-        if (row + chunkRows > y1 + 1)
-          chunkRows = y1 - row + 1;
+        const int chunkRows = std::min(packedChunkRows, totalRows - sent);
         if (chunkRows <= 0)
           break;
+        const int row = uploadRow(y0, y1, sent, chunkRows);
 
         const int pixelCount = width * chunkRows;
         setFlushDetail(x0, row, x1, row + chunkRows - 1, chunkRows, pixelCount);
@@ -2276,6 +2459,13 @@ namespace gea::platform::esp32::display
           return;
       }
 #endif
+      // The same for a present whose last strips are still being sent.
+      if (presentTail_.load(std::memory_order_acquire))
+      {
+        int dx0, dy0, dx1, dy1;
+        if (!canvas_.dirty(&dx0, &dy0, &dx1, &dy1))
+          return;
+      }
       if (!panel().initialized() || !frameBuffer_ || !flushBuffers_[0] || !flushSlots_ || flushQueueDepth_ <= 0)
         return;
 
@@ -2546,6 +2736,9 @@ namespace gea::platform::esp32::display
         }
       }
 #endif
+#if GEA_EMBEDDED_DISPLAY_UPLOAD_BOTTOM_UP
+      std::sort(win, win + n, [](const present::Rect &a, const present::Rect &b) { return a.y1 > b.y1; });
+#endif
       if (teGate)
         syncTeGate(win, n);
       const int64_t writeStartUs = esp_timer_get_time();
@@ -2643,6 +2836,7 @@ namespace gea::platform::esp32::display
     void startColumnRange(ColumnRange paint)
     {
       gColumnRange = paint;
+      endPresentTail();
       if (!paint || !gColumnSource.paint || flushQueueDepth_ < 2 ||
           xSemaphoreTake(flushSlots_, 0) != pdTRUE) return;
       const int width = columnWidth();
@@ -2993,7 +3187,9 @@ namespace gea::platform::esp32::display
       // take the band only when there are several regions AND the band it merges into
       // wouldn't flush far more than the regions' real combined area (else we'd be
       // re-sending mostly-unchanged pixels — a loss for a few small scattered updates).
-      if (regionCount >= 2)
+      // An app that names its changed rows paints them itself, which costs far more
+      // than one more window.
+      if (regionCount >= 2 && !present::namesChangedRows(current.commands.front()))
       {
         long long sumArea = 0;
         int y0 = platform_display::kHeight;
@@ -3083,6 +3279,28 @@ namespace gea::platform::esp32::display
       if (firstChangedRow_ < layerH) {
         paintChanges(current);
         firstChangedRow_ = layerH;
+      }
+#endif
+#if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT && !GEA_EMBEDDED_DISPLAY_LAYER_CACHE
+      // Only hand over owned primitives. extractFrame copied every circle,
+      // including its color. The next present extracts into independent
+      // storage before panel() joins the reader and permits another swap.
+      using CommandType = platform_display::DisplayPresentCommandType;
+      if (skipDiff && presentScale_ == 1 && presentAsyncOn_.load(std::memory_order_acquire) &&
+          current.commands.size() > 1 && current.commands.front().type == CommandType::Clear &&
+          std::all_of(current.commands.begin() + 1, current.commands.end(),
+                      [](const auto &cmd) { return cmd.type == CommandType::FillCirclesRgb565; }) &&
+          presentAsyncReady(true))
+      {
+        std::swap(previousPresentFrame_, current);
+        previousPresentValid_ = true;
+        lastPanelUpdateWasPresent_ = true;
+        externalPresentDamageCount_ = 0;
+        canvas_.resetDirty();
+        circleBatch_ = true;
+        presentBusy_.store(true, std::memory_order_release);
+        xTaskNotifyGive(presentTask_);
+        return true;
       }
 #endif
       long long flushedPx = 0;
@@ -3230,13 +3448,12 @@ namespace gea::platform::esp32::display
 #if GEA_EMBEDDED_DISPLAY_CO5300_STREAM_FLUSH && GEA_EMBEDDED_DISPLAY_CO5300_STREAM_PACE_CHUNKS > 0
       int streamChunksSincePace = 0;
 #endif
-      for (int row = y0; row <= y1; row += flushChunkRows_)
+      for (int sent = 0; sent <= y1 - y0; sent += flushChunkRows_)
       {
-        int chunkRows = flushChunkRows_;
-        if (row + chunkRows > y1 + 1)
-          chunkRows = y1 - row + 1;
+        const int chunkRows = std::min(flushChunkRows_, y1 - y0 + 1 - sent);
         if (chunkRows <= 0)
           break;
+        const int row = uploadRow(y0, y1, sent, chunkRows);
 
         const int pixelCount = width * chunkRows;
         setFlushDetail(x0, row, x1, row + chunkRows - 1, chunkRows, pixelCount);
@@ -3686,6 +3903,17 @@ namespace gea::platform::esp32::display
       return &replayCanvas();
     }
 
+    // A frame kept for captures keeps its painter too, and with it everything
+    // the painter can reach. Once other pixels cover it that is only a leak.
+    void forgetPresentedPainter()
+    {
+      auto &commands = previousPresentFrame_.commands;
+      if (!lastPanelUpdateWasPresent_ || commands.empty() || !commands.front().painter)
+        return;
+      previousPresentFrame_.clear();
+      previousPresentValid_ = false;
+    }
+
     bool copySnapshotRgb565(std::uint16_t *dst, int pixelCapacity, int *width, int *height, bool presented)
     {
       const int logicalWidth = logicalDisplayWidth();
@@ -3725,7 +3953,7 @@ namespace gea::platform::esp32::display
 #if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT
       // Only while presenting asynchronously: a synchronous flush sends
       // frameBuffer_, and presentBuffer_ keeps the last async frame.
-      if (presented && presentTask_ && presentAsyncOn_.load(std::memory_order_acquire))
+      if (presented && presentTask_ && lastUploadSwapped_ && presentAsyncOn_.load(std::memory_order_acquire))
       {
         waitPresentIdleUnlessPresenter();
         source = presentBuffer_;
@@ -3779,7 +4007,7 @@ namespace gea::platform::esp32::display
 #if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT
       // Only while presenting asynchronously: a synchronous flush sends
       // frameBuffer_, and presentBuffer_ keeps the last async frame.
-      if (presented && presentTask_ && presentAsyncOn_.load(std::memory_order_acquire))
+      if (presented && presentTask_ && lastUploadSwapped_ && presentAsyncOn_.load(std::memory_order_acquire))
       {
         waitPresentIdleUnlessPresenter();
         source = presentBuffer_;
@@ -4059,7 +4287,7 @@ namespace gea::platform::esp32::display
       // TE-less board (e.g. amoled-1.8).
       cfg.pin_bit_mask = 1ULL << (static_cast<unsigned>(te) & 63u);
       cfg.mode = GPIO_MODE_INPUT;
-      cfg.pull_up_en = GPIO_PULLUP_DISABLE;
+      cfg.pull_up_en = GEA_BOARD_DISPLAY_TE_PULLUP ? GPIO_PULLUP_ENABLE : GPIO_PULLUP_DISABLE;
       cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
       cfg.intr_type = GPIO_INTR_POSEDGE; // TE asserts high at VBlank start
       if (gpio_config(&cfg) != ESP_OK)
@@ -4120,7 +4348,17 @@ namespace gea::platform::esp32::display
 #if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT
       waitPresentIdleUnlessPresenter();
 #endif
+      endPresentTail();
       return qspi_panel::qspiPanel();
+    }
+
+    bool onPresentTask() const
+    {
+#if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT
+      return presentTask_ && xTaskGetCurrentTaskHandle() == presentTask_;
+#else
+      return false;
+#endif
     }
 
 #if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT
@@ -4194,6 +4432,11 @@ namespace gea::platform::esp32::display
     }
 
     bool externalPresenter_ = false;
+#if !GEA_EMBEDDED_DISPLAY_LAYER_CACHE
+    bool circleBatch_ = false;
+    int circleFrames_ = 0;
+    int64_t circleStart_ = 0, circleUploadUs_ = 0;
+#endif
 #if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT && GEA_EMBEDDED_DISPLAY_LAYER_CACHE
     bool streamBatch_ = false;
     bool canStreamBatch(const present::Frame &f) const
@@ -4216,6 +4459,36 @@ namespace gea::platform::esp32::display
       for (;;)
       {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+#if !GEA_EMBEDDED_DISPLAY_LAYER_CACHE
+        if (self->circleBatch_) {
+          self->circleBatch_ = false;
+          const int64_t uploadStart = esp_timer_get_time();
+          self->streamStats_ = {};
+          constexpr int w = platform_display::kWidth, h = platform_display::kHeight;
+          if (self->presentRegion({0, 0, w - 1, h - 1}, self->previousPresentFrame_)) {
+            self->flushOdometerPixels_.fetch_add(w * h, std::memory_order_relaxed);
+            self->flushOdometerCalls_.fetch_add(1, std::memory_order_relaxed);
+            const int64_t done = esp_timer_get_time();
+            if (!self->circleStart_) self->circleStart_ = uploadStart;
+            self->circleUploadUs_ += done - uploadStart;
+            if (++self->circleFrames_ == 120) {
+              ESP_LOGI(kTag, "circle DMA completed=120 us=%lld uploadUs=%lld",
+                       static_cast<long long>(done - self->circleStart_),
+                       static_cast<long long>(self->circleUploadUs_));
+              self->circleStart_ = done;
+              self->circleUploadUs_ = 0;
+              self->circleFrames_ = 0;
+            }
+          } else {
+            ESP_LOGW(kTag, "circle batch upload failed");
+            self->previousPresentValid_ = false;
+          }
+          self->presentDone_.fetch_add(1, std::memory_order_release);
+          self->presentBusy_.store(false, std::memory_order_release);
+          xSemaphoreGive(self->presentIdle_);
+          continue;
+        }
+#endif
 #if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT && GEA_EMBEDDED_DISPLAY_LAYER_CACHE
         if (const auto *f = self->blending_.load(std::memory_order_acquire)) {
           self->blendAhead(*f);
@@ -4657,7 +4930,7 @@ namespace gea::platform::esp32::display
 
     // Lazily sets up the second buffer and the present task. False (and the
     // synchronous path for good) when either cannot be had.
-    bool presentAsyncReady()
+    bool presentAsyncReady(bool streaming = false)
     {
       if (presentTask_)
         return true;
@@ -4680,9 +4953,13 @@ namespace gea::platform::esp32::display
       TaskHandle_t task = nullptr;
       externalPresenter_ = false;
       constexpr int stackBytes = GEA_EMBEDDED_DISPLAY_LAYER_CACHE ? 7168 : 6144;
-      BaseType_t created = xTaskCreatePinnedToCore(presentTaskEntry, "gea_present", stackBytes, this, uxTaskPriorityGet(nullptr), &task, tskNO_AFFINITY);
+      // Feed the next DMA slot as soon as the ISR frees it. The producer
+      // runs during the slot wait, leaving the other core to the simulation.
+      const UBaseType_t priority = std::min<UBaseType_t>(uxTaskPriorityGet(nullptr) + (streaming ? 1 : 0), configMAX_PRIORITIES - 1);
+      const BaseType_t core = streaming ? xPortGetCoreID() : tskNO_AFFINITY;
+      BaseType_t created = xTaskCreatePinnedToCore(presentTaskEntry, "gea_present", stackBytes, this, priority, &task, core);
 #if CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY
-      if (created != pdPASS) { externalPresenter_ = true; created = xTaskCreatePinnedToCoreWithCaps(presentTaskEntry, "gea_present", stackBytes, this, uxTaskPriorityGet(nullptr), &task, tskNO_AFFINITY, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+      if (created != pdPASS) { externalPresenter_ = true; created = xTaskCreatePinnedToCoreWithCaps(presentTaskEntry, "gea_present", stackBytes, this, priority, &task, core, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
       }
 #endif
       if (created != pdPASS)
@@ -4819,7 +5096,9 @@ namespace gea::platform::esp32::display
     {
       if (chunk <= kFlushChunkMin)
         return 0;
-      chunk -= 4;
+      // Every strip costs a pass through the painting code: give up no more rows
+      // than it takes.
+      chunk -= kFlushChunkMin;
       return chunk < kFlushChunkMin ? kFlushChunkMin : chunk;
     }
 
@@ -4845,6 +5124,10 @@ namespace gea::platform::esp32::display
 
     bool waitForFlushIdle()
     {
+#if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT
+      waitPresentIdleUnlessPresenter();
+#endif
+      endPresentTail();
       if (!flushSlots_ || flushQueueDepth_ <= 0)
         return true;
 
@@ -4868,6 +5151,7 @@ namespace gea::platform::esp32::display
 #if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT
       waitPresentIdleUnlessPresenter();
 #endif
+      endPresentTail(reservedSlots);
       if (!flushSlots_ || flushQueueDepth_ <= reservedSlots)
         return true;
 
@@ -4900,6 +5184,7 @@ namespace gea::platform::esp32::display
 #if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT
       waitPresentIdleUnlessPresenter();
 #endif
+      endPresentTail(reservedSlots);
       if (!flushSlots_ || flushQueueDepth_ <= reservedSlots)
         return true;
       const int64_t start = esp_timer_get_time();
@@ -6247,7 +6532,7 @@ namespace gea::platform::esp32::display
 
     bool presentRegion(const present::Rect &dirtyRegion, const present::Frame &frame)
     {
-#if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT && GEA_EMBEDDED_DISPLAY_LAYER_CACHE
+#if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT
       auto &stats = &frame == &previousPresentFrame_ ? streamStats_ : flushStats_;
 #else
       auto &stats = flushStats_;
@@ -6294,8 +6579,12 @@ namespace gea::platform::esp32::display
       // NOTE: the autonomous stream (beginColorStreamAsync, co5300_async_stream.inc)
       // is WIP — esp_lcd rejects a no-acquire queue_trans (INVALID_ARG), so we
       // stay on the working acquired-bus CS-held stream here for now.
-      if (!drainPresentChunk && totalRows > flushChunkRows_)
+      // The window opens once the first strip is ready, so painting that strip
+      // hides the end of the region before it.
+      bool opensStream = !drainPresentChunk && totalRows > flushChunkRows_;
+      auto openPresentCsStream = [&]()
       {
+        opensStream = false;
         setFlushStage(FlushStage::PresentSetWindow, 0);
         const int64_t setWindowStartUs = esp_timer_get_time();
         csHeldStream = panel().setWindow(region.x0, region.y0, region.x1, region.y1) == ESP_OK &&
@@ -6307,7 +6596,9 @@ namespace gea::platform::esp32::display
 #endif
         if (!csHeldStream)
           ESP_LOGW(kTag, "CO5300 present CS-held stream setup failed, falling back to draw_bitmap");
-      }
+      };
+      if (kGea3dTryFullFramePsram && opensStream)
+        openPresentCsStream();
 #else
       // The macro is off, so the CS-held present stream never runs. csHeldStream is
       // still referenced unconditionally by the gea3d full-frame PSRAM path below
@@ -6471,19 +6762,19 @@ namespace gea::platform::esp32::display
         }
       }
       else
-      for (int row = region.y0, chunkRows = 0; row <= region.y1; row += chunkRows)
+      for (int sent = 0, chunkRows = 0; sent < totalRows; sent += chunkRows)
       {
         chunkRows = flushChunkRows_;
 #if GEA_EMBEDDED_DISPLAY_CO5300_PRESENT_CS_HELD_STREAM
         // Prime DMA with a short band. Rasterising the first full band
         // delays every transfer, since there is no previous DMA to overlap.
-        if (csHeldStream && row == region.y0 && totalRows > 2 * flushChunkRows_ && chunkRows > 16)
+        if ((opensStream || csHeldStream) && sent == 0 && totalRows > 2 * flushChunkRows_ && chunkRows > 16)
           chunkRows = 16;
 #endif
-        if (row + chunkRows > region.y1 + 1)
-          chunkRows = region.y1 - row + 1;
+        chunkRows = std::min(chunkRows, totalRows - sent);
         if (chunkRows <= 0)
           break;
+        const int row = uploadRow(region.y0, region.y1, sent, chunkRows);
 
         const int pixelCount = width * chunkRows;
         setFlushDetail(region.x0, row, region.x1, row + chunkRows - 1, chunkRows, pixelCount);
@@ -6546,6 +6837,17 @@ namespace gea::platform::esp32::display
         stats.byteSwapUs += esp_timer_get_time() - byteSwapStartUs;
 #endif
 
+#if GEA_EMBEDDED_DISPLAY_CO5300_PRESENT_CS_HELD_STREAM
+        // The region before this one may still be sending. This strip has a slot.
+        if (!endPresentTail(1))
+        {
+          xSemaphoreGive(flushSlots_);
+          setFlushStage(FlushStage::Idle, 0);
+          return false;
+        }
+        if (opensStream)
+          openPresentCsStream();
+#endif
         const int64_t txStartUs = esp_timer_get_time();
         setFlushStage(FlushStage::PresentTx, row);
 #if GEA_EMBEDDED_DISPLAY_CO5300_PRESENT_CS_HELD_STREAM
@@ -6669,13 +6971,31 @@ namespace gea::platform::esp32::display
         }
       }
 
+#if GEA_EMBEDDED_DISPLAY_CO5300_PRESENT_CS_HELD_STREAM && !GEA_EMBEDDED_DISPLAY_PRESENT_SPLIT_LOG
+      // Everything is painted: the app, or the next region, can go on while the
+      // last strips are sent. The presenting task has nothing else to do.
+      if (csHeldStream && !onPresentTask())
+      {
+        presentTail_.store(true, std::memory_order_release);
+        stats.pixelCount += width * totalRows;
+        setFlushStage(FlushStage::Idle, 0);
+        return true;
+      }
+#endif
       setFlushStage(FlushStage::PresentWaitComplete, region.y0);
       const int64_t waitStartUs = esp_timer_get_time();
       // Region tail: spin for the last queued chunks' DMA (same cross-core
       // rationale as the per-chunk drain above). For a full-width pipelined
       // present the spin busy-polls until the real tail DMA completes (within
       // the 4ms budget); for narrow regions it returns almost immediately.
-      if (!waitForFlushCompleteSpin(4000))
+#if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT && !GEA_EMBEDDED_DISPLAY_LAYER_CACHE
+      // A presenter can sleep through the DMA tail while the producer draws.
+      const bool drained = xTaskGetCurrentTaskHandle() == presentTask_
+                               ? waitForFlushComplete() : waitForFlushCompleteSpin(4000);
+#else
+      const bool drained = waitForFlushCompleteSpin(4000);
+#endif
+      if (!drained)
       {
         closePresentCsStream();
         setFlushStage(FlushStage::Idle, 0);
@@ -6786,6 +7106,15 @@ namespace gea::platform::esp32::display
       return absoluteRow;
     }
 
+    bool sourceRowsScrolled() const
+    {
+#if GEA_EMBEDDED_DISPLAY_SOFTWARE_SCROLL_REGISTER
+      return regionH_ > 0 && scrollOffsetY_ != 0;
+#else
+      return false;
+#endif
+    }
+
     int sourceFramebufferRow(const std::uint16_t *source, int absoluteRow) const
     {
 #if GEA_EMBEDDED_DISPLAY_DIRECT_PSRAM_STATIC_TX_PROBE
@@ -6859,6 +7188,63 @@ namespace gea::platform::esp32::display
           directPsramStaticTxProbe_[y * kFramebufferStridePx + x] = pixel::fromRgb565(rgb565);
         }
       }
+    }
+#endif
+
+#if GEA_EMBEDDED_DISPLAY_UPLOAD_BOTTOM_UP
+    // Whole rows straight from the PSRAM framebuffer, in bands from the last to
+    // the first. Every band starts on a cache line, so the region grows by the
+    // few rows that takes; the framebuffer holds their current pixels.
+    DirectFlushResult flushFramebufferRowsDirectBottomUp(const std::uint16_t *source, int y0, int y1)
+    {
+      constexpr int kRowBytes = platform_display::kWidth * static_cast<int>(sizeof(std::uint16_t));
+      constexpr int kLineRows = static_cast<int>(kDirectPsramAlignmentBytes) / std::gcd(static_cast<int>(kDirectPsramAlignmentBytes), kRowBytes);
+      constexpr int kBandRows = kDirectPsramMaxTransferBytes / kRowBytes / kLineRows * kLineRows;
+      static_assert(kBandRows > 0 && platform_display::kHeight % kLineRows == 0, "bands cannot start on cache lines");
+      if (sourceRowsScrolled())
+        return DirectFlushResult::Fallback;
+
+      const int first = y0 - y0 % kLineRows;
+      const int end = (y1 / kLineRows + 1) * kLineRows;
+      bool sentAny = false;
+      for (int below = end; below > first;)
+      {
+        const int rows = std::min(kBandRows, below - first);
+        const int row = below - rows;
+        setFlushDetail(0, row, platform_display::kWidth - 1, below - 1, rows, platform_display::kWidth * rows);
+        setFlushStage(FlushStage::WaitSlot, row);
+        const int64_t slotWaitStartUs = esp_timer_get_time();
+        if (xSemaphoreTake(flushSlots_, pdMS_TO_TICKS(1000)) != pdTRUE)
+        {
+          ESP_LOGE(kTag, "LCD direct PSRAM upload timed out waiting for slot");
+          setFlushStage(FlushStage::Idle, 0);
+          return DirectFlushResult::Failed;
+        }
+        const int64_t txStartUs = esp_timer_get_time();
+        flushStats_.slotWaitUs += txStartUs - slotWaitStartUs;
+        setFlushStage(FlushStage::Tx, row);
+        const esp_err_t err = panel().drawBitmap(0, row, platform_display::kWidth, below, &source[row * kFramebufferStridePx]);
+        flushStats_.txUs += esp_timer_get_time() - txStartUs;
+        flushStats_.chunkCount++;
+        if (err != ESP_OK)
+        {
+          ESP_LOGW(kTag, "LCD direct PSRAM upload rejected: %s; falling back to staging buffer", esp_err_to_name(err));
+          xSemaphoreGive(flushSlots_);
+          directPsramFlushDisabled_ = true;
+          setFlushStage(FlushStage::Idle, 0);
+          return sentAny ? DirectFlushResult::Failed : DirectFlushResult::Fallback;
+        }
+        sentAny = true;
+        below = row;
+      }
+
+      setFlushStage(FlushStage::WaitComplete, y0);
+      const int64_t waitStartUs = esp_timer_get_time();
+      const bool drained = waitForFlushComplete();
+      flushStats_.completeWaitUs += esp_timer_get_time() - waitStartUs;
+      flushStats_.pixelCount += platform_display::kWidth * (end - first);
+      setFlushStage(FlushStage::Idle, 0);
+      return drained ? DirectFlushResult::Done : DirectFlushResult::Failed;
     }
 #endif
 
@@ -7794,7 +8180,7 @@ namespace gea::platform::esp32::display
     }
 
     platform_display::DisplayFlushPerfStats flushStats_{};
-#if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT && GEA_EMBEDDED_DISPLAY_LAYER_CACHE
+#if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT
     platform_display::DisplayFlushPerfStats streamStats_{};
 #endif
     std::atomic<std::uint32_t> flushOdometerCalls_{0};
@@ -7831,6 +8217,7 @@ namespace gea::platform::esp32::display
     // The buffer the present task streams (or last streamed); frameBuffer_ is
     // the one being drawn. Swapped by flush().
     std::uint16_t *presentBuffer_ = nullptr;
+    bool lastUploadSwapped_ = false;
     TaskHandle_t presentTask_ = nullptr;
     SemaphoreHandle_t presentIdle_ = nullptr;
     std::atomic<bool> presentBusy_{false};
@@ -7876,6 +8263,8 @@ namespace gea::platform::esp32::display
     // The 1 MB-aligned buffer init allocated (async present swaps frameBuffer_).
     std::uint16_t *primaryFrameBuffer_ = nullptr;
     std::uint16_t *flushBuffers_[kFlushQueueDepthLimit] = {};
+    // A present has returned with its last strips still being sent.
+    std::atomic<bool> presentTail_{false};
     bool flushBuffersFromPool_ = false;
     int flushBufferCapacity_ = 0;
     // gea3d full-frame continuous-DMA path: a 1MB-aligned PACKED (stride==width)
@@ -7889,6 +8278,12 @@ namespace gea::platform::esp32::display
     // the vectors' capacity persists across frames instead of reallocating.
     std::vector<int> presentCmdRowY0_;
     std::vector<int> presentCmdRowY1_;
+    // See lendInternal: the blocks out on loan, and what they leave for staging.
+    static constexpr int kMaxLent = 4;
+    void *lent_[kMaxLent] = {};
+    std::size_t lentFlushBudget_ = 0;
+    gea::platform::esp32::services::FrameTaskLoans<kMaxLent> loans_;
+    std::atomic<TaskHandle_t> frameTask_{nullptr};
     int requestedFlushChunkRows_ = kFlushChunkDefault;
     int requestedFlushQueueDepth_ = kFlushQueueDepthDefault;
     int configuredRequestFlushChunkRows_ = 0;
@@ -8033,6 +8428,13 @@ void platform_display::Display::flushOdometerRead(uint32_t &calls, uint64_t &pix
   DisplayBackend::instance().flushOdometerRead(calls, pixels);
 }
 
+// The frame scheduler calls this before it rests: nothing may hold the panel's
+// bus while no frame is on its way.
+extern "C" void gea_display_frame_idle()
+{
+  gea::platform::esp32::display::DisplayBackend::instance().endPresentTail();
+}
+
 #if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT
 // The canvas asks this when a frame starts with an opaque full-panel image.
 extern "C" bool gea_display_backdrop(int imageId, const std::uint16_t *pixels, int width, int height, int dx, int dy)
@@ -8117,7 +8519,11 @@ void platform_display::Display::vsyncWaitForFrame() { DisplayBackend::instance()
 void platform_display::Display::setFlushConfig(int chunkRows, int queueDepth) { DisplayBackend::instance().setFlushConfig(chunkRows, queueDepth); }
 void platform_display::Display::setPresentScale(int scale) { DisplayBackend::instance().setPresentScale(scale); }
 void platform_display::Display::reserveInternal(std::size_t bytes) { DisplayBackend::instance().reserveInternal(bytes); }
-void platform_display::Display::applyPendingInternalReserve() { DisplayBackend::instance().applyReservation(); }
+void platform_display::Display::applyPendingInternalReserve()
+{
+  DisplayBackend::instance().serveLoans();
+  DisplayBackend::instance().applyReservation();
+}
 int platform_display::Display::flushChunkRows() { return DisplayBackend::instance().flushChunkRows(); }
 int platform_display::Display::flushQueueDepth() { return DisplayBackend::instance().flushQueueDepth(); }
 int platform_display::Display::flushBufferBytes() { return DisplayBackend::instance().flushBufferBytes(); }
@@ -8157,7 +8563,13 @@ extern "C" bool gea_display_set_column_source(const std::uint16_t *image, presen
 {
   return DisplayBackend::instance().setColumnSource(image, paint, width, height);
 }
-bool platform_display::Display::present(const platform_display::DisplayPresentCommand *commands, int commandCount) { return DisplayBackend::instance().present(commands, commandCount); }
+bool platform_display::Display::present(const platform_display::DisplayPresentCommand *commands, int commandCount)
+{
+  DisplayBackend::instance().noteFrameTask();
+  return DisplayBackend::instance().present(commands, commandCount);
+}
+extern "C" void *gea_fast_memory_take(std::size_t bytes) { return DisplayBackend::instance().lendInternal(bytes); }
+extern "C" void gea_fast_memory_give(void *block) { DisplayBackend::instance().takeBackInternal(block); }
 void platform_display::Display::clear() { DisplayBackend::instance().clear(); }
 void platform_display::Display::clearNoFlush() { DisplayBackend::instance().clearNoFlush(); }
 void platform_display::Display::print(const char *text) { DisplayBackend::instance().print(text); }

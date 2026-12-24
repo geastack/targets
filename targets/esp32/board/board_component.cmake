@@ -567,6 +567,14 @@ if(GEA_EMBEDDED_CAPABILITY_AUDIO)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE GEA_EMBEDDED_APP_USES_AUDIO=1)
 endif()
 
+# Match the S3 base target's flash I/O worker reservation. Only the boot
+# translation unit consumes this capability.
+if("${_GEA_EMBEDDED_HOST_BINDINGS}" MATCHES "(^|;)(storage|image|wifi|http|fetch|websocket|rtc)($|;)"
+        OR "${_GEA_EMBEDDED_HOST_FEATURES}" MATCHES "(^|;)(https|audio-capture)($|;)")
+    set_property(SOURCE "${CMAKE_CURRENT_LIST_DIR}/app_main.cpp" APPEND PROPERTY
+        COMPILE_DEFINITIONS GEA_EMBEDDED_APP_USES_FLASH_IO=1)
+endif()
+
 # Production lockdown: gated by CONFIG_GEA_EMBEDDED_PRODUCTION_LOCKDOWN (sdkconfig.defaults).
 # When enabled, adds defines that compile out perf/heap logs and disable diagnostics server.
 if(CONFIG_GEA_EMBEDDED_PRODUCTION_LOCKDOWN)
