@@ -68,7 +68,8 @@ namespace gea::targets::esp32::wifi {
 
 namespace {
 
-constexpr const char *kTag = "wifi";
+// Not "wifi", which is the driver's own tag and only logs warnings here.
+constexpr const char *kTag = "gea_wifi";
 constexpr int kScanMax = 20;
 constexpr EventBits_t kConnectedBit = BIT0;
 constexpr EventBits_t kFailBit = BIT1;
@@ -1128,6 +1129,8 @@ private:
       coprocessorUp = true;
     }
 #endif
+    // At info level the driver logs the network's name whenever it connects.
+    esp_log_level_set("wifi", ESP_LOG_WARN);
     const esp_err_t err = esp_wifi_init(&cfg);
     if (err != ESP_OK) {
       debugLastError_.store(static_cast<int>(err), std::memory_order_relaxed);
