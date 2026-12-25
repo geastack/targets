@@ -211,4 +211,39 @@ void StorageService::saveKv(const std::string &blob) {
     ESP_LOGW(kTag, "saveKv failed: %s", esp_err_to_name(err));
 }
 
+bool StorageService::factoryReset(bool formatStorage) {
+  bool ok = true;
+  // This also deinitializes NVS.
+  esp_err_t err = nvs_flash_erase();
+  if (err != ESP_OK) {
+    ESP_LOGE(kTag, "factory reset: NVS erase failed: %s", esp_err_to_name(err));
+    ok = false;
+  }
+#if defined(GEA_STORAGE_SPIFFS)
+  if (g_storage_ok) {
+    std::remove(kKvPath);
+    if (formatStorage) {
+      const esp_partition_t *partition = esp_partition_find_first(
+          ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, kStoragePartition);
+      err = ESP_ERR_NOT_FOUND;
+#if defined(GEA_STORAGE_HAS_LITTLEFS)
+      if (partition && partition->subtype == ESP_PARTITION_SUBTYPE_DATA_LITTLEFS)
+        err = esp_littlefs_format(kStoragePartition);
+      else
+#endif
+          if (partition)
+        err = esp_spiffs_format(kStoragePartition);
+      if (err != ESP_OK) {
+        ESP_LOGE(kTag, "factory reset: storage format failed: %s",
+                 esp_err_to_name(err));
+        ok = false;
+      }
+    }
+  }
+#else
+  (void)formatStorage;
+#endif
+  return ok;
+}
+
 } // namespace gea::framework::services
