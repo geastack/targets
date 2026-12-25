@@ -32,6 +32,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 
 #include "esp_event.h"
@@ -70,6 +71,10 @@ constexpr const char *kTag = "wifi";
 constexpr int kScanMax = 20;
 constexpr EventBits_t kConnectedBit = BIT0;
 constexpr EventBits_t kFailBit = BIT1;
+
+// How long disconnectStation() waits for its disconnect event. The driver
+// normally posts it at once.
+constexpr std::int64_t kOwnDisconnectUs = 5 * 1000 * 1000;
 
 } // namespace
 
@@ -160,7 +165,7 @@ public:
         ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_scan_stop());
         scanning_ = false;
       }
-      ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_disconnect());
+      disconnectStation();
       ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_stop());
       // Full deinit to RECLAIM WiFi's DMA-capable internal RAM — esp_wifi_stop
       // alone leaves the ~50-60 KB of buffers allocated. Tear down in reverse
@@ -450,7 +455,7 @@ public:
     setCredentials(&wifiConfig, ssid.c_str(), password.c_str());
     if (!started_ && esp_wifi_start() == ESP_OK)
       started_ = true;
-    ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_disconnect());
+    disconnectStation();
     ESP_ERROR_CHECK_WITHOUT_ABORT(
         esp_wifi_set_config(WIFI_IF_STA, &wifiConfig));
     ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_connect());
@@ -500,6 +505,39 @@ public:
   }
 
 private:
+  // Disconnects for a caller that then sets the station up itself. The event
+  // this causes must not reconnect (see takeOwnDisconnect()).
+  void disconnectStation() {
+    {
+      std::lock_guard<std::mutex> lock(ownDisconnectMutex_);
+      ownDisconnects_++;
+      ownDisconnectAtUs_ = esp_timer_get_time();
+    }
+    if (esp_wifi_disconnect() != ESP_OK) {
+      // The station isn't started, so no event comes.
+      std::lock_guard<std::mutex> lock(ownDisconnectMutex_);
+      if (ownDisconnects_ > 0)
+        ownDisconnects_--;
+    }
+  }
+
+  // Whether a disconnect event comes from disconnectStation(). Reconnecting on
+  // it would race the caller: the station would start connecting to the old
+  // network, and the caller's esp_wifi_set_config would fail. An access point
+  // that drops the station can cause the same reason, ASSOC_LEAVE, and then the
+  // station does have to reconnect. Disconnecting an idle station may cause no
+  // event at all, so a disconnect is only remembered for kOwnDisconnectUs.
+  bool takeOwnDisconnect() {
+    std::lock_guard<std::mutex> lock(ownDisconnectMutex_);
+    if (ownDisconnects_ > 0 &&
+        esp_timer_get_time() - ownDisconnectAtUs_ > kOwnDisconnectUs)
+      ownDisconnects_ = 0;
+    if (ownDisconnects_ == 0)
+      return false;
+    ownDisconnects_--;
+    return true;
+  }
+
   static void copyWifiString(std::uint8_t *destination,
                              std::size_t destinationSize, const char *source) {
     std::memset(destination, 0, destinationSize);
@@ -545,9 +583,20 @@ private:
         esp_wifi_connect();
     } else if (eventBase == WIFI_EVENT &&
                eventId == WIFI_EVENT_STA_DISCONNECTED) {
-      if (enabled_)
-        ESP_LOGW(kTag, "WiFi disconnected, retrying...");
+      const auto *event =
+          static_cast<const wifi_event_sta_disconnected_t *>(eventData);
+      const std::uint8_t reason = event ? event->reason : 0;
       resetConnection();
+      // The callers of disconnectStation() connect themselves or stay off. Its
+      // disconnect has the reason ASSOC_LEAVE if the station was associated, and
+      // STA_LEAVING if it was still connecting.
+      if ((reason == WIFI_REASON_ASSOC_LEAVE ||
+           reason == WIFI_REASON_STA_LEAVING) &&
+          takeOwnDisconnect())
+        return;
+      if (enabled_)
+        ESP_LOGW(kTag, "WiFi disconnected (reason %u), retrying...",
+                 static_cast<unsigned>(reason));
       if (enabled_ && ssid_[0] != '\0')
         esp_wifi_connect();
     } else if (eventBase == IP_EVENT && eventId == IP_EVENT_STA_GOT_IP) {
@@ -869,6 +918,11 @@ private:
   std::atomic<std::uint32_t> debugDmaLargest_{0};
   bool started_ = false;
   esp_netif_t *netif_ = nullptr;
+  // Own disconnects whose event has not come yet, and the time of the last one
+  // (takeOwnDisconnect()).
+  std::mutex ownDisconnectMutex_;
+  int ownDisconnects_ = 0;
+  std::int64_t ownDisconnectAtUs_ = 0;
   // DNS uses one lwIP UDP PCB on the existing tcpip thread: no socket slot,
   // worker task, permanent packet buffer, or extra task stack.
   udp_pcb *dnsPcb_ = nullptr;
