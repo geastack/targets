@@ -37,6 +37,10 @@ bool mountSdCard()
 	// RX DMA and drop recorded samples; halving the write time removes that
 	// headroom pressure.
 	host.max_freq_khz = SDMMC_FREQ_HIGHSPEED;
+	// The S3's SD_MMC DMA can't reach PSRAM, so a transfer with a PSRAM buffer goes through internal
+	// RAM. This flag allocates one 512-byte buffer for that when the card is mounted. Without it the
+	// driver allocates one for each transfer, and the transfer fails when internal DMA RAM is short.
+	host.flags |= SDMMC_HOST_FLAG_ALLOC_ALIGNED_BUF;
 
 	sdmmc_slot_config_t slot = SDMMC_SLOT_CONFIG_DEFAULT();
 	slot.width = 1;
