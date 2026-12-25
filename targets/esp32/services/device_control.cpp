@@ -178,6 +178,13 @@ std::atomic<int> gAddedCommandCount{0};
 #ifndef GEA_EMBEDDED_DEVICE_CONTROL
 #define GEA_EMBEDDED_DEVICE_CONTROL 1
 #endif
+// The release profile (gea.targets.esp32.deviceConsole "release"), for firmware
+// that goes to users: the console answers only PING, APP and the commands added
+// with addCommand. No built-in command can then read or write files, capture
+// the screen or audio, install firmware or change the network.
+#ifndef GEA_EMBEDDED_DEVICE_CONSOLE_RELEASE
+#define GEA_EMBEDDED_DEVICE_CONSOLE_RELEASE 0
+#endif
 
 constexpr const char *kTag = "gea_device_ctl";
 // 16 KB: a screenshot of a retained or fused-flush frame re-rasterizes the
@@ -2819,6 +2826,12 @@ void handleCommand(char *line, CommandSource source)
 		else added.handler(cursor);
 		return;
 	}
+#if GEA_EMBEDDED_DEVICE_CONSOLE_RELEASE
+	if (!tokenEquals(command, "PING") && !tokenEquals(command, "APP")) {
+		std::printf("GEADEV:ERR unknown-command command=%s\n", command);
+		return;
+	}
+#endif
 
 	#if defined(GEA_NATIVE_DEBUGGER) && GEA_NATIVE_DEBUGGER
 	if (tokenEquals(command, "DEBUG")) {
