@@ -71,6 +71,9 @@ constexpr int kScanMax = 20;
 constexpr EventBits_t kConnectedBit = BIT0;
 constexpr EventBits_t kFailBit = BIT1;
 
+// How long to wait for the bootstrap task to end, in 50 ms retry ticks.
+constexpr int kBootstrapWaitTicks = 100;
+
 } // namespace
 
 class WifiStation final : public gea::framework::network::WifiDriver {
@@ -152,6 +155,13 @@ public:
     if (!enabled_) {
       scanPending_ = false;
       connectAfterScan_ = false;
+      if (bringUpDeferred_) {
+        bringUpDeferred_ = false;
+        if (bringUpRetryTimer_ && esp_timer_is_active(bringUpRetryTimer_)) {
+          esp_timer_stop(bringUpRetryTimer_);
+        }
+        gea::platform::display::Display::reserveInternal(0);
+      }
       if (apNetif_ || apOwnsRadio_)
         stopAccessPoint();
       if (!initialized_)
@@ -702,6 +712,18 @@ private:
     return true;
   }
 
+  // Targets with a dedicated runtime task boot the runtime on ESP-IDF's "main"
+  // task, which ends when app_main() returns. Until then its stack, often
+  // 32 KiB, takes internal RAM that esp_wifi_init() needs.
+  static bool bootstrapStackActive() {
+#if defined(GEA_EMBEDDED_RUNTIME_TASK_STACK_BYTES) &&                          \
+    GEA_EMBEDDED_RUNTIME_TASK_STACK_BYTES
+    return xTaskGetHandle("main") != nullptr;
+#else
+    return false;
+#endif
+  }
+
   void ensureBringUp() {
 #ifdef GEA_EMBEDDED_WIFI_DISABLED
     return;
@@ -717,15 +739,21 @@ private:
     // worker.
     gea::platform::display::Display::reserveInternal(56 * 1024);
     gea::platform::display::Display::applyPendingInternalReserve();
-    if (startBringUpWorker()) {
-      // The generated app task has the top FreeRTOS priority. Yield once to the
-      // equally prioritized worker so Wi-Fi claims the released DMA RAM before
-      // mount() resumes and native UI allocations reuse it.
-      taskYIELD();
-      return;
+    if (!bootstrapStackActive()) {
+      if (startBringUpWorker()) {
+        // The generated app task has the top FreeRTOS priority. Yield once to
+        // the equally prioritized worker so Wi-Fi claims the released DMA RAM
+        // before mount() resumes and native UI allocations reuse it.
+        taskYIELD();
+        return;
+      }
+    } else {
+      ESP_LOGI(kTag,
+               "deferring WiFi bring-up until bootstrap stack is released");
     }
     bringUpDeferred_ = true;
     bringUpDeferFrames_ = 0;
+    bringUpBootstrapTicks_ = 0;
     debugState_.store(3, std::memory_order_relaxed);
     scheduleDeferredBringUp();
   }
@@ -785,15 +813,25 @@ private:
     static_cast<WifiStation *>(arg)->retryDeferredBringUp();
   }
 
-  // After a failed worker create armed the staging shrink, give the frame task
-  // a few frames to apply it, then retry independently of application polling.
-  // Gives up after roughly three seconds and releases the reservation.
+  // Runs deferred bring-up independently of application polling: waits for the
+  // bootstrap task to end, gives the frame task a few frames to apply the
+  // staging shrink, then starts the worker. Gives up after roughly three seconds
+  // of retries and releases the reservation.
   void retryDeferredBringUp() {
-    if (!bringUpDeferred_ || initialized_ || bringingUp_) {
+    if (!enabled_ || !bringUpDeferred_ || initialized_ || bringingUp_) {
       if (bringUpRetryTimer_ && esp_timer_is_active(bringUpRetryTimer_)) {
         esp_timer_stop(bringUpRetryTimer_);
       }
       return;
+    }
+    if (bootstrapStackActive() &&
+        bringUpBootstrapTicks_ < kBootstrapWaitTicks) {
+      bringUpBootstrapTicks_++;
+      return;
+    }
+    if (bringUpDeferFrames_ == 0) {
+      // Boot may have released the reservation made in ensureBringUp().
+      gea::platform::display::Display::reserveInternal(56 * 1024);
     }
     bringUpDeferFrames_++;
     if (bringUpDeferFrames_ >= 3 && startBringUpWorker()) {
@@ -857,11 +895,12 @@ private:
 #endif
   bool initialized_ = false;
   bool bringingUp_ = false;
-  // Deferred bring-up state: set when a worker create fails for lack of
-  // internal RAM and we've armed a staging shrink to retry once the RAM frees
-  // up.
+  // Deferred bring-up state: set while the bootstrap task still runs, or when a
+  // worker create fails for lack of internal RAM and we've armed a staging
+  // shrink to retry once the RAM frees up.
   bool bringUpDeferred_ = false;
   int bringUpDeferFrames_ = 0;
+  int bringUpBootstrapTicks_ = 0;
   esp_timer_handle_t bringUpRetryTimer_ = nullptr;
   std::atomic<int> debugState_{0};
   std::atomic<int> debugLastError_{0};

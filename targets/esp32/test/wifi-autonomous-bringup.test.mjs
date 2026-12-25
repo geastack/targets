@@ -42,3 +42,37 @@ assert.match(
   /NetworkServices::startDeferredServers\(\)/,
   'a late DHCP result must start deferred OTA services without application polling'
 )
+
+const bootstrapActive = wifi.match(/static bool bootstrapStackActive\(\)[\s\S]*?\n(?:\t|  )\}/)?.[0] ?? ''
+assert.match(
+  bootstrapActive,
+  /GEA_EMBEDDED_RUNTIME_TASK_STACK_BYTES[\s\S]*xTaskGetHandle\("main"\) != nullptr/,
+  'targets with a dedicated runtime task must detect whether the bootstrap task still runs'
+)
+assert.match(
+  ensureBringUp,
+  /if \(!bootstrapStackActive\(\)\)\s*\{\s*if \(startBringUpWorker\(\)\)/,
+  'bring-up must be deferred while the bootstrap task still holds its internal stack'
+)
+const retryDeferred = wifi.match(/void retryDeferredBringUp\(\)[\s\S]*?\n(?:\t|  )\}/)?.[0] ?? ''
+assert.match(
+  retryDeferred,
+  /if \(!enabled_ \|\| !bringUpDeferred_/,
+  'disabling Wi-Fi must stop any deferred bring-up'
+)
+assert.match(
+  retryDeferred,
+  /if \(bootstrapStackActive\(\) &&[\s\S]*bringUpBootstrapTicks_ < kBootstrapWaitTicks\)[\s\S]*return;/,
+  'deferred bring-up must wait, for a limited time, until the bootstrap task has ended'
+)
+assert.match(
+  retryDeferred,
+  /if \(bringUpDeferFrames_ == 0\)[\s\S]*reserveInternal\(56 \* 1024\)/,
+  'deferred bring-up must reserve internal RAM from the display again once the bootstrap task has ended'
+)
+const setEnabled = wifi.match(/void setEnabled\(bool enabled\) override[\s\S]*?\n(?:\t|  )\}/)?.[0] ?? ''
+assert.match(
+  setEnabled,
+  /if \(!enabled_\)[\s\S]*if \(bringUpDeferred_\)[\s\S]*bringUpDeferred_ = false;[\s\S]*esp_timer_stop\(bringUpRetryTimer_\)[\s\S]*reserveInternal\(0\)/,
+  'disabling Wi-Fi while bring-up is deferred must cancel the timer and release the display reservation'
+)
