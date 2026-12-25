@@ -125,6 +125,16 @@ CONFIG_LWIP_TCP_SACK_OUT=y
 # DRAM. 23040 stays under 65535, so no window scaling is required.
 CONFIG_LWIP_TCP_WND_DEFAULT=23040
 CONFIG_LWIP_TCP_RECVMBOX_SIZE=16
+# Copy each received frame into an lwIP buffer and free the Wi-Fi driver's RX
+# buffer at once. Otherwise unread data on one socket (the 16-slot mailbox
+# above) can hold all 16 of the driver's dynamic RX buffers. The driver then
+# drops every incoming frame, including the ACKs a sender waits for.
+CONFIG_LWIP_L2_TO_L3_COPY=y
+# The send buffer is as large as the receive window. With the 5760-byte default,
+# one 4 KB TLS record leaves the socket non-writable, so every record waits a
+# full round trip. Like the copies above, it comes from PSRAM first
+# (CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP).
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=23040
 
 # Firmware uses STA mode for OTA/log/mirror; trim unused Wi-Fi/LwIP features.
 # CONFIG_ESP_WIFI_SOFTAP_SUPPORT is not set
