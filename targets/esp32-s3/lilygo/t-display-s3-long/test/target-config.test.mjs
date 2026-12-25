@@ -141,6 +141,7 @@ test('built-in target metadata exposes the LILYGO target', async () => {
     flashSize: '16MB',
     flashMode: 'qio',
     appPlatform: 'esp32',
+    clockProfile: 's3',
     idfTarget: 'esp32s3',
     esptoolChip: 'esp32s3'
   })

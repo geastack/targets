@@ -72,7 +72,13 @@ for (const sanitizer of ['address,undefined', 'thread']) {
     `-fsanitize=${sanitizer}`, '-Wall', '-Wextra', '-Werror', '-I', resolve(here, '../services'), '-x', 'c++', '-', '-o', binary],
   { encoding: 'utf8', input: main })
   assert.equal(compiled.status, 0, compiled.stderr)
-  const run = spawnSync(binary, [], { encoding: 'utf8' })
+  // GCC's ThreadSanitizer refuses to start when the kernel maps the program
+  // where it keeps its shadow memory, which recent Linux kernels do most of the
+  // time. Without address randomisation the layout is the one it expects.
+  const fixedLayout = sanitizer === 'thread' && process.platform === 'linux'
+  const run = fixedLayout
+    ? spawnSync('setarch', ['-R', binary], { encoding: 'utf8' })
+    : spawnSync(binary, [], { encoding: 'utf8' })
   assert.equal(run.status, 0, `exit ${run.status}: ${run.stderr}`)
   process.stdout.write(run.stdout)
 }

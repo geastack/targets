@@ -22,6 +22,7 @@ assert.deepEqual(
   adapter,
   {
     adapter: 'rp2350-pico',
+    clockProfile: 'rp2350',
     targetPath: 'targets/rp2350/waveshare/touch-amoled-2.41',
     flashSize: '16MB',
     appPlatform: 'rp2350'
