@@ -167,3 +167,7 @@ Smaller queues reduce internal DMA memory and latency, but require a producer
 that keeps up continuously. The defaults retain buffering for media playback
 and microphone recording. A 48 kHz live monitor can use 3 descriptors of 128
 frames after verifying scheduling and underruns on the device.
+
+The microphone's capture task runs at the highest task priority. An app's Worker
+has priority 8 on the same core, so a long Worker callback can't make the RX
+queue overflow and lose recorded audio.

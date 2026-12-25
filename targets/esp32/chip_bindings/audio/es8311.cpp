@@ -1058,8 +1058,12 @@ public:
 #else
       // Capture does not touch flash. Keep its stack out of the DMA heap used
       // by display and codec buffers, just as the AEC capture path above does.
+      // The highest priority costs little, because the task mostly waits for
+      // the next 20 ms of samples. Below an app's Worker (priority 8, on this
+      // core too) it would lose samples whenever the Worker runs for longer
+      // than the I2S ring holds, which is 90 ms at 16 kHz by default.
       const auto created = xTaskCreatePinnedToCoreWithCaps(
-          captureTaskTrampoline, "gea_mic", 8192, this, 5, &captureTask_, 1,
+          captureTaskTrampoline, "gea_mic", 8192, this, configMAX_PRIORITIES - 1, &captureTask_, 1,
 #if CONFIG_SPIRAM
           MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 #else
