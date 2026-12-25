@@ -1693,6 +1693,8 @@ namespace gea::platform::esp32::display
       if (!g_flushBudgetDirty)
         return;
       g_flushBudgetDirty = false;
+      if (g_flushBudgetBytes < kFlushBufferMaxBytes)
+        gea::framework::graphics::Canvas::releaseHotTextStage();
       configuredRequestFlushChunkRows_ = 0;
       configuredRequestFlushQueueDepth_ = 0;
       configureFlushPipeline(requestedFlushChunkRows_, requestedFlushQueueDepth_);
