@@ -885,7 +885,7 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE
 # When enabled, adds defines that compile out perf/heap logs and disable diagnostics server.
 if(CONFIG_GEA_EMBEDDED_PRODUCTION_LOCKDOWN)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE
-        GEA_EMBEDDED_FRAME_SCHEDULER_PERF_LOG=1
+        GEA_EMBEDDED_FRAME_SCHEDULER_PERF_LOG=0
         GEA_EMBEDDED_HEAP_DIAGNOSTICS_LOG=0
         GEA_FRAME_PERF_LOG=0
         GEA_EMBEDDED_DIAGNOSTICS_DISABLED=1
