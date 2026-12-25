@@ -7,12 +7,14 @@
 #include "esp_rom_crc.h"
 #include "nvs.h"
 #include "nvs_flash.h"
+#include "sdkconfig.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <vector>
 
 #if defined(GEA_STORAGE_SPIFFS)
 #include "esp_spiffs.h"
@@ -33,6 +35,9 @@ constexpr const char *kNamespace = "gea";
 // str) so values may be arbitrary length and contain NUL. Distinct key from any
 // device-setting string (e.g. "default_app"), so they coexist in one namespace.
 constexpr const char *kLocalStorageKey = "ls_kv";
+// The app's secure byte store (gea::host::SecureStore) has a namespace of its
+// own, so clear() can drop it without touching device settings.
+constexpr const char *kSecureNamespace = "gea_secure";
 bool g_nvs_up = false;
 
 // Counts the entries NVS holds in flash from the raw pages. Each 4096-byte page
@@ -79,6 +84,15 @@ bool mountIsComplete(const esp_partition_t &partition) {
       return true;
   }
   return false;
+}
+
+// NVS stops using a page once it fails to read or write it, and doesn't report
+// that. The values on the page are then "not found", and a new value is written
+// beside the old one, which can lose both at the next mount. nvs_get_stats()
+// fails while there is such a page.
+bool everyPageIsUsable() {
+  nvs_stats_t stats;
+  return g_nvs_up && nvs_get_stats(nullptr, &stats) == ESP_OK;
 }
 
 // False leaves NVS unmounted, so nothing writes over values the mount missed.
@@ -278,6 +292,87 @@ void StorageService::saveKv(const std::string &blob) {
   nvs_close(handle);
   if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND)
     ESP_LOGW(kTag, "saveKv failed: %s", esp_err_to_name(err));
+}
+
+StorageService::SecureRead StorageService::secureGet(const char *key,
+                                                     std::vector<std::uint8_t> &out) {
+  out.clear();
+  bool found = false;
+  nvs_handle_t handle;
+  esp_err_t err = nvs_open(kSecureNamespace, NVS_READONLY, &handle);
+  if (err == ESP_OK) {
+    std::size_t length = 0;
+    err = nvs_get_blob(handle, key, nullptr, &length);
+    found = err == ESP_OK;
+    if (found && length > 0) {
+      out.resize(length);
+      err = nvs_get_blob(handle, key, out.data(), &length);
+    }
+    nvs_close(handle);
+  }
+  if (err == ESP_OK)
+    return SecureRead::Found;
+  out.clear();
+  // Before the first value is set, the namespace isn't there either.
+  if (err == ESP_ERR_NVS_NOT_FOUND && !found && everyPageIsUsable())
+    return SecureRead::Absent;
+  ESP_LOGE(kTag, "secure store read failed: %s", esp_err_to_name(err));
+  return SecureRead::Failed;
+}
+
+bool StorageService::secureSet(const char *key, const std::uint8_t *data,
+                               std::size_t size) {
+  if (!everyPageIsUsable()) {
+    ESP_LOGW(kTag, "secure store unavailable: NVS failed to read or write a page");
+    return false;
+  }
+  nvs_handle_t handle;
+  esp_err_t err = nvs_open(kSecureNamespace, NVS_READWRITE, &handle);
+  if (err != ESP_OK) {
+    ESP_LOGW(kTag, "secure store unavailable: %s", esp_err_to_name(err));
+    return false;
+  }
+  err = nvs_set_blob(handle, key, data, size);
+  if (err == ESP_OK)
+    err = nvs_commit(handle);
+  nvs_close(handle);
+  if (err == ESP_OK && !everyPageIsUsable())
+    err = ESP_ERR_INVALID_STATE;
+  if (err != ESP_OK)
+    ESP_LOGW(kTag, "secure store write failed: %s", esp_err_to_name(err));
+  return err == ESP_OK;
+}
+
+bool StorageService::secureRemove(const char *key) {
+  nvs_handle_t handle;
+  esp_err_t err = nvs_open(kSecureNamespace, NVS_READWRITE, &handle);
+  if (err != ESP_OK)
+    return false;
+  err = nvs_erase_key(handle, key);
+  if (err == ESP_OK)
+    err = nvs_commit(handle);
+  nvs_close(handle);
+  return err == ESP_OK || (err == ESP_ERR_NVS_NOT_FOUND && everyPageIsUsable());
+}
+
+bool StorageService::secureClear() {
+  nvs_handle_t handle;
+  esp_err_t err = nvs_open(kSecureNamespace, NVS_READWRITE, &handle);
+  if (err != ESP_OK)
+    return false;
+  err = nvs_erase_all(handle);
+  if (err == ESP_OK)
+    err = nvs_commit(handle);
+  nvs_close(handle);
+  return err == ESP_OK && everyPageIsUsable();
+}
+
+bool StorageService::secureEncrypted() {
+#if CONFIG_NVS_ENCRYPTION
+  return g_nvs_up;
+#else
+  return false;
+#endif
 }
 
 } // namespace gea::framework::services
