@@ -57,7 +57,12 @@ idf_component_register(
         ${GEA_FW_CXX_SOURCES}
         ${GEA_FW_C_SOURCES}
         "../../i2c_transaction.c"
-    PRIV_REQUIRES esp_pm esp_ringbuf ${GEA_EMBEDDED_FRAMEWORK_CODE_REQUIRES}
+    PRIV_REQUIRES
+        esp_pm
+        esp_ringbuf
+        ${GEA_EMBEDDED_FRAMEWORK_CODE_REQUIRES}
+        efuse  # services/nvs_virtual_hmac.cpp
+        mbedtls  # services/nvs_virtual_hmac.cpp
     INCLUDE_DIRS
         ${GEA_FW_INCLUDE_DIRS}
     LDFRAGMENTS

@@ -6,6 +6,7 @@
 #include "esp_err.h"
 #include "esp_partition.h"
 #include "esp_rom_crc.h"
+#include "nvs.h"
 #include "nvs_flash.h"
 #include "spi_flash_mmap.h"
 
@@ -14,6 +15,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -32,18 +34,26 @@ struct Flash {
   long reads = 0, writes = 0, erasedSectors = 0;
   long failRead = -1;   // the read with this number fails
   long failWrite = -1;  // the write or sector erase with this number fails
+  long powerCut = -1;   // from this write or sector erase on, none happens
   bool failAllReads = false;
 
   void heal() {
     reads = writes = erasedSectors = 0;
-    failRead = failWrite = -1;
+    failRead = failWrite = powerCut = -1;
     failAllReads = false;
   }
-  bool refusesWrite() { return writes++ == failWrite; }
+  bool refusesWrite() {
+    const long number = writes++;
+    return number == failWrite || (powerCut >= 0 && number >= powerCut);
+  }
 } flash;
 
 const esp_partition_t kNvsPartition = {
     ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_NVS, 0x9000, kPartitionSize, kSector, "nvs", false, false};
+
+// The device's NVS keys: made once, then the same at every start.
+bool keysExist = false;
+std::uint8_t keys[sizeof(nvs_sec_cfg_t)];
 
 }  // namespace
 
@@ -109,6 +119,34 @@ void _esp_error_check_failed(esp_err_t err, const char *, int, const char *, con
 
 namespace {
 
+#if CONFIG_NVS_ENCRYPTION
+constexpr esp_err_t kNoKeys = ESP_ERR_NVS_BASE + 0x40;
+
+esp_err_t readKeys(const void *, nvs_sec_cfg_t *out) {
+  if (!keysExist) return kNoKeys;
+  std::memcpy(out, keys, sizeof(keys));
+  return ESP_OK;
+}
+
+esp_err_t makeKeys(const void *, nvs_sec_cfg_t *out) {
+  static std::uint8_t salt = 0;
+  ++salt;
+  for (std::size_t i = 0; i < sizeof(keys); ++i)
+    keys[i] = static_cast<std::uint8_t>(i * 7 + salt);
+  keysExist = true;
+  return readKeys(nullptr, out);
+}
+
+void registerKeys() {
+  nvs_sec_scheme_t scheme{};
+  scheme.nvs_flash_key_gen = makeKeys;
+  scheme.nvs_flash_read_cfg = readKeys;
+  assert(nvs_flash_register_security_scheme(&scheme) == ESP_OK);
+}
+#else
+void registerKeys() {}
+#endif
+
 bool start() {
   nvs_flash_deinit();
   try {
@@ -120,15 +158,18 @@ bool start() {
 
 // Everything one device keeps between two starts.
 struct Device {
-  Bytes flash;
+  Bytes flash, keys;
+  bool keysExist;
 };
-Device save() { return {flash.bytes}; }
+Device save() { return {flash.bytes, Bytes(keys, keys + sizeof(keys)), keysExist}; }
 void load(const Device &device) {
   nvs_flash_deinit();
   flash.heal();
   flash.bytes = device.flash;
+  std::memcpy(keys, device.keys.data(), sizeof(keys));
+  keysExist = device.keysExist;
 }
-const Device kNewDevice = {Bytes(kPartitionSize, 0xff)};
+const Device kNewDevice = {Bytes(kPartitionSize, 0xff), Bytes(sizeof(keys), 0), false};
 
 bool set(const char *key, const Bytes &value) { return StorageService::secureSet(key, value.data(), value.size()); }
 Read get(const char *key) {
@@ -306,6 +347,75 @@ void removedMeansGone(const Device &device) {
   }
 }
 
+#if CONFIG_NVS_ENCRYPTION
+constexpr char kPlainText[] = "written in plain text";
+
+bool plainTextLeft() {
+  return std::string(flash.bytes.begin(), flash.bytes.end()).find(kPlainText) != std::string::npos;
+}
+
+// Written by a build without encryption, with replaced values that NVS leaves
+// in flash.
+Device plainTextDevice(bool withKeys) {
+  load(kNewDevice);
+  assert(nvs_flash_init_partition("nvs") == ESP_OK);
+  nvs_handle_t handle;
+  assert(nvs_open("app", NVS_READWRITE, &handle) == ESP_OK);
+  for (int i = 0; i < 40; ++i)
+    assert(nvs_set_str(handle, i % 2 ? "a" : "b", (kPlainText + std::to_string(i)).c_str()) == ESP_OK);
+  nvs_close(handle);
+  nvs_flash_deinit();
+  assert(plainTextLeft());
+  if (withKeys) {
+    nvs_sec_cfg_t made;
+    makeKeys(nullptr, &made);
+  }
+  return save();
+}
+
+void plainTextIsErasedOnce(const Device &device) {
+  load(device);
+  assert(start() && !plainTextLeft());
+  assert(flash.erasedSectors == kSectors);
+  assert(set("token", kToken));
+  flash.heal();
+  assert(start() && holds("token", kToken));
+  assert(flash.erasedSectors == 0);
+
+  // Whatever fails in that first start, and wherever its power is cut, the next
+  // one ends it.
+  const long reads = count(device, &Flash::reads, [] { start(); });
+  const long writes = count(device, &Flash::writes, [] { start(); });
+  const struct {
+    long Flash::*fault;
+    long count;
+  } faults[] = {{&Flash::failRead, reads}, {&Flash::failWrite, writes}, {&Flash::powerCut, writes}};
+  for (const auto &[fault, operations] : faults)
+    for (long number = 0; number < operations; ++number) {
+      load(device);
+      flash.*fault = number;
+      if (start()) assert(fault == &Flash::powerCut || set("token", kToken));
+      flash.heal();
+      assert(start() && !plainTextLeft());
+      assert(set("token", kToken) && start() && holds("token", kToken));
+    }
+}
+
+void dataUnderTheKeysIsKept() {
+  // Written by firmware that knows nothing of this service.
+  load(kNewDevice);
+  assert(nvs_flash_init() == ESP_OK);
+  nvs_handle_t handle;
+  std::uint8_t value = 0;
+  assert(nvs_open("other", NVS_READWRITE, &handle) == ESP_OK && nvs_set_u8(handle, "value", 7) == ESP_OK);
+  nvs_close(handle);
+  assert(start());
+  assert(nvs_open("other", NVS_READONLY, &handle) == ESP_OK && nvs_get_u8(handle, "value", &value) == ESP_OK);
+  nvs_close(handle);
+  assert(value == 7 && flash.erasedSectors == 0);
+}
+#endif
+
 void anEmptyStoreIsNotErased() {
   load(kNewDevice);
   assert(start() && start());
@@ -315,6 +425,7 @@ void anEmptyStoreIsNotErased() {
 }  // namespace
 
 int main() {
+  registerKeys();
   const Device oneFreshPage = usedDevice(0), severalPages = usedDevice(120);
   for (const Device *device : {&oneFreshPage, &severalPages}) {
     aStartKeepsWhatIsStored(*device);
@@ -325,5 +436,12 @@ int main() {
   damageCostsOnlyWhatItHits(oneFreshPage);
   aValueDamagedInUseIsNotAbsent(oneFreshPage);
   anEmptyStoreIsNotErased();
-  std::puts("Storage service checks passed");
+#if CONFIG_NVS_ENCRYPTION
+  plainTextIsErasedOnce(plainTextDevice(false));
+  plainTextIsErasedOnce(plainTextDevice(true));
+  dataUnderTheKeysIsKept();
+  std::puts("Storage service checks passed (encrypted)");
+#else
+  std::puts("Storage service checks passed (not encrypted)");
+#endif
 }

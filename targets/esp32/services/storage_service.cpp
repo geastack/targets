@@ -1,5 +1,6 @@
 #include "services/storage_service.h"
 #include "platform/file_cache.h"
+#include "nvs_virtual_hmac.h"
 
 #include "esp_err.h"
 #include "esp_log.h"
@@ -73,12 +74,11 @@ bool countStoredEntries(const esp_partition_t &partition, std::size_t &count) {
 // NVS can drop a page it failed to read and still report a successful mount.
 // The values on that page then look as if they were never stored, and new data
 // may be written over them. So a mount is complete only when NVS counts as many
-// entries as the flash holds.
-bool mountIsComplete(const esp_partition_t &partition) {
+// entries as the flash holds; `entries` is that number.
+bool mountIsComplete(const esp_partition_t &partition, std::size_t &entries) {
   // A task started by the app's boot hook may write between the two counts.
   for (int attempt = 0; attempt < 3; ++attempt) {
     nvs_stats_t stats;
-    std::size_t entries = 0;
     if (nvs_get_stats(nullptr, &stats) == ESP_OK && countStoredEntries(partition, entries) &&
         entries == stats.used_entries)
       return true;
@@ -95,6 +95,21 @@ bool everyPageIsUsable() {
   return g_nvs_up && nvs_get_stats(nullptr, &stats) == ESP_OK;
 }
 
+#if CONFIG_NVS_ENCRYPTION
+// Whether every byte of the partition reads as erased flash.
+bool isBlank(const esp_partition_t &partition) {
+  std::uint8_t bytes[256];
+  for (std::size_t at = 0; at < partition.size; at += sizeof(bytes)) {
+    if (esp_partition_read_raw(&partition, at, bytes, sizeof(bytes)) != ESP_OK)
+      return false;
+    for (std::uint8_t byte : bytes)
+      if (byte != 0xff)
+        return false;
+  }
+  return true;
+}
+#endif
+
 // False leaves NVS unmounted, so nothing writes over values the mount missed.
 bool mountNvs() {
   esp_err_t err = nvs_flash_init();
@@ -109,11 +124,27 @@ bool mountNvs() {
   }
   const esp_partition_t *partition = esp_partition_find_first(
       ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_NVS, NVS_DEFAULT_PART_NAME);
-  if (!partition || !mountIsComplete(*partition)) {
+  std::size_t entries = 0;
+  if (!partition || !mountIsComplete(*partition, entries)) {
     ESP_LOGE(kTag, "NVS did not read every entry it holds");
     nvs_flash_deinit();
     return false;
   }
+#if CONFIG_NVS_ENCRYPTION
+  // The mount drops entries that do not decrypt with the keys. If none are left
+  // and the partition is not blank, it was written before encryption was turned
+  // on, or with other keys. Erase it, so that no plain text stays in flash.
+  if (entries == 0 && !isBlank(*partition)) {
+    ESP_LOGW(kTag, "NVS: nothing here reads under the encryption keys, erasing the partition");
+    ESP_ERROR_CHECK(nvs_flash_erase()); // unmounts it first
+    err = nvs_flash_init();
+    if (err != ESP_OK) {
+      ESP_LOGE(kTag, "NVS init failed after the encryption erase: %s",
+               esp_err_to_name(err));
+      return false;
+    }
+  }
+#endif
   return true;
 }
 
@@ -134,6 +165,11 @@ bool flashStorageMounted() { return g_storage_ok; }
 } // namespace
 
 bool StorageService::init() {
+#if CONFIG_NVS_ENCRYPTION && CONFIG_NVS_SEC_KEY_PROTECT_USING_HMAC && CONFIG_EFUSE_VIRTUAL
+  // ESP-IDF can't derive the NVS keys from a virtual eFuse block.
+  if (!gea_nvs_register_virtual_hmac_scheme())
+    ESP_LOGE(kTag, "NVS: the virtual-eFuse key scheme did not register");
+#endif
   // One failed flash read should not cost the app its storage until the next
   // restart.
   g_nvs_up = false;
