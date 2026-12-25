@@ -244,22 +244,26 @@ public:
 	bool listen(int port) override
 	{
 		if (serverFd_ >= 0) return true;
-		serverFd_ = socket(AF_INET, SOCK_STREAM, 0);
-		if (serverFd_ < 0) return false;
+		// Stored in serverFd_ only once it listens, so that two callers can't
+		// bind() the same socket. lwIP doesn't check for that: the second bind()
+		// links the PCB into its bound-port list twice, and listen() then frees
+		// the PCB while the list still points at it.
+		const int fd = socket(AF_INET, SOCK_STREAM, 0);
+		if (fd < 0) return false;
 
 		int opt = 1;
-		setsockopt(serverFd_, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+		setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 
 		struct sockaddr_in addr = {};
 		addr.sin_family = AF_INET;
 		addr.sin_port = htons(port);
 		addr.sin_addr.s_addr = INADDR_ANY;
-		if (bind(serverFd_, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) < 0 ||
-		    ::listen(serverFd_, 2) < 0) {
-			::close(serverFd_);
-			serverFd_ = -1;
+		if (bind(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) < 0 ||
+		    ::listen(fd, 2) < 0) {
+			::close(fd);
 			return false;
 		}
+		serverFd_ = fd;
 		return true;
 	}
 
