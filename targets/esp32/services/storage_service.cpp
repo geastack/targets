@@ -3,15 +3,18 @@
 
 #include "esp_err.h"
 #include "esp_log.h"
+#include "esp_partition.h"
+#include "esp_rom_crc.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <string>
 
 #if defined(GEA_STORAGE_SPIFFS)
-#include "esp_partition.h"
 #include "esp_spiffs.h"
 // A board whose `storage` partition is LittleFS links joltwallet/littlefs.
 #if __has_include("esp_littlefs.h")
@@ -30,6 +33,75 @@ constexpr const char *kNamespace = "gea";
 // str) so values may be arbitrary length and contain NUL. Distinct key from any
 // device-setting string (e.g. "default_app"), so they coexist in one namespace.
 constexpr const char *kLocalStorageKey = "ls_kv";
+bool g_nvs_up = false;
+
+// Counts the entries NVS holds in flash from the raw pages. Each 4096-byte page
+// starts with a 32-byte header (state, sequence number, version, CRC-32 in its
+// last word) and a 32-byte table of two bits per entry. Neither is encrypted,
+// even with NVS encryption. ESP-IDF's NVS documentation describes them under
+// "Structure of a Page".
+constexpr std::size_t kNvsPageSize = 4096;
+constexpr std::size_t kNvsEntriesPerPage = 126;
+
+bool countStoredEntries(const esp_partition_t &partition, std::size_t &count) {
+  constexpr std::uint32_t kActive = 0xfffffffe, kFull = 0xfffffffc, kFreeing = 0xfffffff8;
+  constexpr unsigned kWritten = 0b10;
+  count = 0;
+  for (std::size_t page = 0; page + kNvsPageSize <= partition.size; page += kNvsPageSize) {
+    std::uint8_t head[64];
+    if (esp_partition_read_raw(&partition, page, head, sizeof(head)) != ESP_OK)
+      return false;
+    std::uint32_t state = 0, crc = 0;
+    std::memcpy(&state, head, sizeof(state));
+    std::memcpy(&crc, head + 28, sizeof(crc));
+    if (state != kActive && state != kFull && state != kFreeing)
+      continue;
+    if (crc != esp_rom_crc32_le(0xffffffff, head + 4, 24))
+      continue;
+    for (std::size_t entry = 0; entry < kNvsEntriesPerPage; ++entry)
+      if (((head[32 + entry / 4] >> (entry % 4 * 2)) & 0b11) == kWritten)
+        ++count;
+  }
+  return true;
+}
+
+// NVS can drop a page it failed to read and still report a successful mount.
+// The values on that page then look as if they were never stored, and new data
+// may be written over them. So a mount is complete only when NVS counts as many
+// entries as the flash holds.
+bool mountIsComplete(const esp_partition_t &partition) {
+  // A task started by the app's boot hook may write between the two counts.
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    nvs_stats_t stats;
+    std::size_t entries = 0;
+    if (nvs_get_stats(nullptr, &stats) == ESP_OK && countStoredEntries(partition, entries) &&
+        entries == stats.used_entries)
+      return true;
+  }
+  return false;
+}
+
+// False leaves NVS unmounted, so nothing writes over values the mount missed.
+bool mountNvs() {
+  esp_err_t err = nvs_flash_init();
+  if (err == ESP_ERR_NVS_NO_FREE_PAGES ||
+      err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+    ESP_ERROR_CHECK(nvs_flash_erase());
+    err = nvs_flash_init();
+  }
+  if (err != ESP_OK) {
+    ESP_LOGE(kTag, "NVS init failed: %s", esp_err_to_name(err));
+    return false;
+  }
+  const esp_partition_t *partition = esp_partition_find_first(
+      ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_NVS, NVS_DEFAULT_PART_NAME);
+  if (!partition || !mountIsComplete(*partition)) {
+    ESP_LOGE(kTag, "NVS did not read every entry it holds");
+    nvs_flash_deinit();
+    return false;
+  }
+  return true;
+}
 
 #if defined(GEA_STORAGE_SPIFFS)
 // Persist the whole localStorage blob to a file on a dedicated `storage`
@@ -48,16 +120,13 @@ bool flashStorageMounted() { return g_storage_ok; }
 } // namespace
 
 bool StorageService::init() {
-  esp_err_t ret = nvs_flash_init();
-  if (ret == ESP_ERR_NVS_NO_FREE_PAGES ||
-      ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-    ESP_ERROR_CHECK(nvs_flash_erase());
-    ret = nvs_flash_init();
-  }
-  if (ret != ESP_OK) {
-    ESP_LOGE(kTag, "NVS init failed: %s", esp_err_to_name(ret));
+  // One failed flash read should not cost the app its storage until the next
+  // restart.
+  g_nvs_up = false;
+  for (int attempt = 0; !g_nvs_up && attempt < 3; ++attempt)
+    g_nvs_up = mountNvs();
+  if (!g_nvs_up)
     return false;
-  }
 #if defined(GEA_STORAGE_SPIFFS)
   // A base shared by several boards compiles this in for all of them; only a
   // partition table that carries `storage` gets the mount. Its subtype picks
