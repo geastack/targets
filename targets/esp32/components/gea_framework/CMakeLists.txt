@@ -129,3 +129,6 @@ gea_apply_app_native_build()
 
 include("${GEA_EMBEDDED_ROOT}/targets/esp32/streaming_dependency_patches.cmake")
 cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL gea_patch_streaming_dependencies)
+
+include("${GEA_EMBEDDED_ROOT}/targets/esp32/fatfs_options.cmake")
+cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL gea_apply_fatfs_options)
