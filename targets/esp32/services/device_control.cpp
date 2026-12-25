@@ -130,6 +130,7 @@ extern "C" bool gea_frame_capture_boundary_ready() __attribute__((weak));
 #include "host/notify.h"  // gea::host::postNotification() for GEADEV NOTIFY
 #include "host/backends.h"  // WifiBackend for GEADEV WIFI
 #include "host/storage.h"  // gea::host::Storage for GEADEV STORAGE SET
+#include "host/device_console.h"  // the app's own commands (DeviceConsole)
 #include "services/vp8_benchmark.h"
 #include "services/opus_benchmark.h"
 #include "services/srtp_benchmark.h"
@@ -158,11 +159,14 @@ const char *runningAppId()
 	return esp_app_get_description()->version;
 }
 
-// Commands other parts of the firmware add (addCommand). Registered at boot,
-// before the console reads anything, and never removed.
+// Commands other parts of the firmware add (addCommand), and the app's own
+// (gea_device_console_add). Never removed. An entry is written before the count
+// is raised, so the console task can read the table while a command is added.
+using NamedCommandHandler = void (*)(const char *name, char *args);
 struct AddedCommand {
 	const char *name;
 	CommandHandler handler;
+	NamedCommandHandler named;  // set instead of handler; also gets the command's name
 	bool stdioOnly;
 };
 constexpr int kMaxAddedCommands = 16;
@@ -2816,6 +2820,7 @@ void handleCommand(char *line, CommandSource source)
 		const AddedCommand &added = gAddedCommands[i];
 		if (!tokenEquals(command, added.name)) continue;
 		if (added.stdioOnly && source != CommandSource::Stdio) std::printf("GEADEV:%s ERR unsupported-on-usb-direct\n", added.name);
+		else if (added.named) added.named(added.name, cursor);
 		else added.handler(cursor);
 		return;
 	}
@@ -3941,14 +3946,27 @@ void startDeviceControlTask()
 #endif  // GEA_EMBEDDED_DEVICE_CONTROL
 }
 
+namespace {
+std::atomic_flag gAddingCommand = ATOMIC_FLAG_INIT;
+
+bool addEntry(const AddedCommand &entry)
+{
+	while (gAddingCommand.test_and_set(std::memory_order_acquire)) taskYIELD();
+	const int index = gAddedCommandCount.load(std::memory_order_relaxed);
+	const bool added = index < kMaxAddedCommands;
+	if (added) {
+		gAddedCommands[index] = entry;
+		gAddedCommandCount.store(index + 1, std::memory_order_release);
+	}
+	gAddingCommand.clear(std::memory_order_release);
+	return added;
+}
+}  // namespace
+
 bool addCommand(const char *name, CommandHandler handler, bool stdioOnly)
 {
 	if (!name || !handler) return false;
-	const int index = gAddedCommandCount.load(std::memory_order_relaxed);
-	if (index >= kMaxAddedCommands) return false;
-	gAddedCommands[index] = AddedCommand{name, handler, stdioOnly};
-	gAddedCommandCount.store(index + 1, std::memory_order_release);
-	return true;
+	return addEntry(AddedCommand{name, handler, nullptr, stdioOnly});
 }
 
 char *nextCommandToken(char *&cursor) { return nextToken(cursor); }
@@ -3966,6 +3984,44 @@ extern "C" void gea_touch_trace_consumed(int phase, bool touching, int x, int y,
 	}
 	gea::platform::comparison::input::consumed(esp_timer_get_time(), phase, touching, x, y, pointerId, handlerX,
 											   handlerY);
+}
+#endif
+
+#if GEA_EMBEDDED_DEVICE_CONTROL
+// The app's console commands (host/device_console.h). deliver() queues the
+// request for the app thread and returns at once. Only a refusal, such as
+// `busy`, is printed here on the console task.
+namespace {
+void deliverAppCommand(const char *verb, char *args)
+{
+	std::string refusal;
+	if (gea::host::device_console::deliver(verb, args, refusal)) return;
+	refusal.push_back('\n');
+	std::fwrite(refusal.data(), 1, refusal.size(), stdout);
+}
+}  // namespace
+
+extern "C" bool gea_device_console_add(const char *verb)
+{
+	using namespace gea::platform::esp32::services;
+	if (!verb || !*verb) return false;
+	// An app's reply is one line, which every console source can take.
+	return addEntry(AddedCommand{verb, nullptr, &deliverAppCommand, false});
+}
+
+// Prints an app's reply from the app thread. The command mutex keeps it out of
+// a built-in command's multi-line reply. A command that holds the mutex longer
+// than two seconds, such as an OTA, doesn't block the app: the line is printed
+// anyway, and still whole, because it is a single write.
+extern "C" bool gea_device_console_write(const char *line, std::size_t length)
+{
+	using namespace gea::platform::esp32::services;
+	if (!line) return false;
+	const bool locked = gCommandMutex && xSemaphoreTake(gCommandMutex, pdMS_TO_TICKS(2000)) == pdTRUE;
+	const bool written = std::fwrite(line, 1, length, stdout) == length;
+	std::fflush(stdout);
+	if (locked) xSemaphoreGive(gCommandMutex);
+	return written;
 }
 #endif
 
