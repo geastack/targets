@@ -14,8 +14,9 @@ void startDeviceControlTask();
 // without regard to case); the handler gets the rest of the line, which it may
 // tokenize in place with nextCommandToken, and prints its own GEADEV: replies.
 // Added commands are tried before the built-in ones. `stdioOnly`: refused on
-// the USB-direct console, for commands that print more than one line. Call at
-// boot; false when the table is full.
+// the USB-direct console, for commands that print more than one line. May be
+// called while the console is running. False when the table is full: it has 16
+// entries, which the app's own commands (host/device_console.h) share.
 using CommandHandler = void (*)(char *args);
 bool addCommand(const char *name, CommandHandler handler, bool stdioOnly = true);
 char *nextCommandToken(char *&cursor);
