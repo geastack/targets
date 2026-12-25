@@ -253,6 +253,11 @@ if(GEA_EMBEDDED_CAPABILITY_NETWORK AND GEA_EMBEDDED_CAPABILITY_RTC)
     set(GEA_EMBEDDED_FRAMEWORK_RTC_REQUIRES gea_webrtc)
 endif()
 
+set(GEA_EMBEDDED_FRAMEWORK_SPEAKER_EMBEDDING_REQUIRES "")
+if(GEA_EMBEDDED_CAPABILITY_SPEAKER_EMBEDDING)
+    set(GEA_EMBEDDED_FRAMEWORK_SPEAKER_EMBEDDING_REQUIRES gea_speaker_embedding)
+endif()
+
 # The plugin's node analysis proved the app creates no <video> element: the
 # frame loop skips video presentation, so link neither the video host nor the
 # MJPEG reader only it uses. Older or opaque analyses keep both.

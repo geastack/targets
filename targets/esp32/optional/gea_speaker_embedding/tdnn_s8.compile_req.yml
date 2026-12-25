@@ -1,0 +1,34 @@
+# The operators and kernels a per-tensor int8 TDNN speaker-embedding model needs. esp-dl compiles
+# only these. A model that uses another operator needs it added here.
+kernel_abi: 1
+ops:
+  - Add
+  - Concat
+  - Conv
+  - DequantizeLinear
+  - Div
+  - Gemm
+  - Mul
+  - QuantizeLinear
+  - ReduceMean
+  - Relu
+  - RequantizeLinear
+  - Sqrt
+  - Sub
+kernels:
+  - dl_tie728_s8_conv2d_11cn
+  - dl_tie728_s8_conv2d_11cn_relu
+  - dl_tie728_s8_conv2d_33cn
+  - dl_tie728_s8_conv2d_33cn_relu
+  - dl_tie728_s8_conv2d_hwcn
+  - dl_tie728_s8_conv2d_hwcn_relu
+  - dl_tie728_s8_unaligned_conv2d_11cn
+  - dl_tie728_s8_unaligned_conv2d_33cn
+  - dl_tie728_s8_unaligned_conv2d_hwcn
+  - dl_c_s8_conv2d_11cn
+  - dl_c_s8_conv2d_33cn
+  - dl_c_s8_conv2d_hwcn
+  - dl_c_s8_tail_linear
+  - dl_c_s8_tail_relu
+  - dl_c_s8_tail_bias_linear
+  - dl_c_s8_tail_bias_relu

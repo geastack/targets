@@ -24,9 +24,13 @@ foreach(_GEA_APP_COMPONENT_DIR IN LISTS GEA_EMBEDDED_APP_COMPONENT_DIRS)
 endforeach()
 
 # IDF solves every discovered manifest before evaluating component REQUIRES.
-# Keep WebRTC outside components/ until the CLI sees a peer connection.
+# Keep the components under optional/ out until the CLI sees that the app needs
+# them.
 if(GEA_EMBEDDED_CAPABILITY_NETWORK AND GEA_EMBEDDED_CAPABILITY_RTC)
     list(APPEND EXTRA_COMPONENT_DIRS "${CMAKE_CURRENT_LIST_DIR}/optional/gea_webrtc")
+endif()
+if(GEA_EMBEDDED_CAPABILITY_SPEAKER_EMBEDDING)
+    list(APPEND EXTRA_COMPONENT_DIRS "${CMAKE_CURRENT_LIST_DIR}/optional/gea_speaker_embedding")
 endif()
 
 if(GEA_APP_CAPABILITY_DEPENDENCY_DIR)

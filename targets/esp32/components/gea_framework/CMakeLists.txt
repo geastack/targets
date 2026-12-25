@@ -69,6 +69,7 @@ idf_component_register(
         freertos
         ${GEA_EMBEDDED_FRAMEWORK_NETWORK_REQUIRES}
         ${GEA_EMBEDDED_FRAMEWORK_RTC_REQUIRES}
+        ${GEA_EMBEDDED_FRAMEWORK_SPEAKER_EMBEDDING_REQUIRES}
         esp_partition
         esp_app_format
         nvs_flash
@@ -123,6 +124,10 @@ endif()
 # components dropped from REQUIRES above. PUBLIC so `main` sees it too.
 if(NOT GEA_EMBEDDED_FRAMEWORK_RTC_REQUIRES)
     target_compile_definitions(${COMPONENT_LIB} PUBLIC GEA_EMBEDDED_RTC_UNUSED=1)
+endif()
+
+if(GEA_EMBEDDED_FRAMEWORK_SPEAKER_EMBEDDING_REQUIRES)
+    target_compile_definitions(${COMPONENT_LIB} PUBLIC GEA_EMBEDDED_SPEAKER_EMBEDDING=1)
 endif()
 
 gea_apply_app_native_build()
