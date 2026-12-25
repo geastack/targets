@@ -253,6 +253,11 @@ if(GEA_EMBEDDED_CAPABILITY_NETWORK AND GEA_EMBEDDED_CAPABILITY_RTC)
     set(GEA_EMBEDDED_FRAMEWORK_RTC_REQUIRES gea_webrtc)
 endif()
 
+# Cryptography's random source, AES-GCM and P-256 through mbedTLS.
+# host/crypto.cpp has no ESP-IDF versions of its own. They are linked only for
+# an app that uses Cryptography.
+list(APPEND GEA_FW_CXX_SOURCES "${GEA_HOST}/host/crypto_esp.cpp")
+
 # The plugin's node analysis proved the app creates no <video> element: the
 # frame loop skips video presentation, so link neither the video host nor the
 # MJPEG reader only it uses. Older or opaque analyses keep both.
