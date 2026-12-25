@@ -27,6 +27,7 @@
 #include "driver/i2s_tdm.h"
 #include "esp_codec_dev.h"
 #include "esp_codec_dev_defaults.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -51,7 +52,6 @@ static_assert(GEA_AUDIO_FULL_DUPLEX, "Echo cancellation requires full duplex");
 static_assert(gea::platform::audio::deviceSampleRate == 16000,
               "Echo cancellation requires a 16000 Hz device clock");
 #include "echo_cancellation.h"
-#include "esp_heap_caps.h"
 #endif
 
 // Applications with a continuous low-latency source can use smaller DMA queues.
@@ -484,29 +484,56 @@ private:
   }
 #endif
 
-  // Both I2S rings at their largest slot layout (four 16-bit TDM slots),
-  // plus descriptors and alignment.
+  // Internal DMA RAM for both I2S rings with their descriptors and alignment:
+  // with stereo 16-bit slots, and with four 16-bit TDM slots.
+  static constexpr std::size_t kI2sStdDuplexDmaReserveBytes =
+      2u * GEA_AUDIO_DMA_DESCRIPTORS * GEA_AUDIO_DMA_FRAMES * 4u + 2048u;
   static constexpr std::size_t kI2sDmaReserveBytes =
       2u * GEA_AUDIO_DMA_DESCRIPTORS * GEA_AUDIO_DMA_FRAMES * 8u + 2048u;
+  static constexpr std::size_t kI2sDmaHeadroomBytes = 4096u;
 
   // The I2S rings must be internal DMA RAM, which the display's flush
-  // pipeline sizes itself into at boot. Under a Home that leaves too little
-  // for them (ESP_ERR_NO_MEM in i2s_alloc_dma_desc). The pipeline is the
-  // elastic consumer: ask it to give the rings' size back, as Wi-Fi bring-up
-  // does, wait for the frame task to apply it, and allocate again. Releasing
-  // the reservation afterwards lets the pipeline grow into what remains.
+  // pipeline sizes itself into at boot. If too little is free, ask the display
+  // to shrink first, because a failed attempt logs an error. Fragmentation can
+  // still make the allocation fail, so then ask as well and try once more.
+  // Releasing the reservation lets the pipeline grow into what remains.
   esp_err_t initI2s(int sampleRate) {
-    esp_err_t err = initI2sOnce(sampleRate);
-    if (err != ESP_ERR_NO_MEM) return err;
+    if (txChannel_ && i2sDataIf_) {
+      if (i2sSampleRate_ == sampleRate) return ESP_OK;
+      return reconfigureI2sClock(sampleRate);
+    }
+
     using ::gea::platform::display::Display;
-    const int before = Display::flushBufferBytes();
-    Display::reserveInternal(kI2sDmaReserveBytes);
-    for (int waited = 0; before > 0 && waited < 50 && Display::flushBufferBytes() == before; ++waited)
-      vTaskDelay(pdMS_TO_TICKS(10));
-    err = initI2sOnce(sampleRate);
-    Display::reserveInternal(0);
-    if (err == ESP_OK)
-      ESP_LOGI(kTag, "I2S DMA allocated after the display released internal RAM (staging %d -> %d bytes)", before, Display::flushBufferBytes());
+    const std::size_t reserveBytes =
+        kHardwareAecReference ? kI2sDmaReserveBytes : kI2sStdDuplexDmaReserveBytes;
+    const std::size_t dmaFree = heap_caps_get_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+
+    bool reserved = false;
+    int before = 0;
+    const auto reserveDisplayRam = [&](std::size_t bytes) {
+      before = Display::flushBufferBytes();
+      if (before <= 0) return false;
+      Display::reserveInternal(bytes);
+      for (int waited = 0; waited < 50 && Display::flushBufferBytes() == before; ++waited)
+        vTaskDelay(pdMS_TO_TICKS(10));
+      return true;
+    };
+
+    if (dmaFree < reserveBytes + kI2sDmaHeadroomBytes) {
+      reserved = reserveDisplayRam(reserveBytes);
+    }
+
+    esp_err_t err = initI2sOnce(sampleRate);
+    if (err == ESP_ERR_NO_MEM && !reserved) {
+      reserved = reserveDisplayRam(kI2sDmaReserveBytes);
+      if (reserved) err = initI2sOnce(sampleRate);
+    }
+    if (reserved) {
+      const int after = Display::flushBufferBytes();
+      Display::reserveInternal(0);
+      if (err == ESP_OK && after < before)
+        ESP_LOGI(kTag, "I2S DMA allocated after the display released internal RAM (staging %d -> %d bytes)", before, after);
+    }
     return err;
   }
 
