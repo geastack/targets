@@ -484,8 +484,11 @@ private:
   }
 #endif
 
-  // Internal DMA RAM for both I2S rings with their descriptors and alignment:
-  // with stereo 16-bit slots, and with four 16-bit TDM slots.
+  // Internal DMA RAM for the I2S rings with their descriptors and alignment:
+  // playback only, both directions with stereo 16-bit slots, and both
+  // directions with four 16-bit TDM slots.
+  static constexpr std::size_t kI2sTxDmaReserveBytes =
+      GEA_AUDIO_DMA_DESCRIPTORS * GEA_AUDIO_DMA_FRAMES * 4u + 1024u;
   static constexpr std::size_t kI2sStdDuplexDmaReserveBytes =
       2u * GEA_AUDIO_DMA_DESCRIPTORS * GEA_AUDIO_DMA_FRAMES * 4u + 2048u;
   static constexpr std::size_t kI2sDmaReserveBytes =
@@ -497,15 +500,16 @@ private:
   // to shrink first, because a failed attempt logs an error. Fragmentation can
   // still make the allocation fail, so then ask as well and try once more.
   // Releasing the reservation lets the pipeline grow into what remains.
-  esp_err_t initI2s(int sampleRate) {
-    if (txChannel_ && i2sDataIf_) {
+  esp_err_t initI2s(int sampleRate, bool needRx) {
+    if (txChannel_ && i2sDataIf_ && (!needRx || rxChannel_)) {
       if (i2sSampleRate_ == sampleRate) return ESP_OK;
       return reconfigureI2sClock(sampleRate);
     }
 
     using ::gea::platform::display::Display;
-    const std::size_t reserveBytes =
-        kHardwareAecReference ? kI2sDmaReserveBytes : kI2sStdDuplexDmaReserveBytes;
+    const std::size_t reserveBytes = needRx
+        ? (kHardwareAecReference ? kI2sDmaReserveBytes : kI2sStdDuplexDmaReserveBytes)
+        : kI2sTxDmaReserveBytes;
     const std::size_t dmaFree = heap_caps_get_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
 
     bool reserved = false;
@@ -523,10 +527,10 @@ private:
       reserved = reserveDisplayRam(reserveBytes);
     }
 
-    esp_err_t err = initI2sOnce(sampleRate);
+    esp_err_t err = initI2sOnce(sampleRate, needRx);
     if (err == ESP_ERR_NO_MEM && !reserved) {
-      reserved = reserveDisplayRam(kI2sDmaReserveBytes);
-      if (reserved) err = initI2sOnce(sampleRate);
+      reserved = reserveDisplayRam(needRx ? kI2sDmaReserveBytes : kI2sTxDmaReserveBytes);
+      if (reserved) err = initI2sOnce(sampleRate, needRx);
     }
     if (reserved) {
       const int after = Display::flushBufferBytes();
@@ -537,14 +541,16 @@ private:
     return err;
   }
 
-  esp_err_t initI2sOnce(int sampleRate) {
-    if (txChannel_ && i2sDataIf_) {
+  esp_err_t initI2sOnce(int sampleRate, bool needRx) {
+    if (txChannel_ && i2sDataIf_ && (!needRx || rxChannel_)) {
       if (i2sSampleRate_ == sampleRate) return ESP_OK;
       return reconfigureI2sClock(sampleRate);
     }
 
-    if (txChannel_ || rxChannel_) {
-      releaseI2s();
+    // Channels opened for playback only can't add RX later, so they are opened
+    // again. The codec devices go too, because they keep the data interface.
+    if (txChannel_ || rxChannel_ || i2sDataIf_) {
+      releaseAudioLocked();
       if (txChannel_ || rxChannel_) return ESP_ERR_INVALID_STATE;
     }
 
@@ -558,7 +564,8 @@ private:
     // the headroom that makes pala_note's record/playback smooth on this codec.
     channelConfig.dma_desc_num = GEA_AUDIO_DMA_DESCRIPTORS;
     channelConfig.dma_frame_num = GEA_AUDIO_DMA_FRAMES;
-    esp_err_t err = i2s_new_channel(&channelConfig, &txChannel_, &rxChannel_);
+    // Without RX the driver takes half the internal DMA RAM.
+    esp_err_t err = i2s_new_channel(&channelConfig, &txChannel_, needRx ? &rxChannel_ : nullptr);
     if (err != ESP_OK) {
       ESP_LOGE(kTag, "I2S channel creation failed: %s", esp_err_to_name(err));
       return err;
@@ -578,7 +585,7 @@ private:
     stdConfig.gpio_cfg.bclk = kBclkPin;
     stdConfig.gpio_cfg.ws = kWsPin;
     stdConfig.gpio_cfg.dout = kDoutPin;
-    stdConfig.gpio_cfg.din = kDinPin;
+    stdConfig.gpio_cfg.din = needRx ? kDinPin : I2S_GPIO_UNUSED;
     stdConfig.gpio_cfg.invert_flags.mclk_inv = false;
     stdConfig.gpio_cfg.invert_flags.bclk_inv = false;
     stdConfig.gpio_cfg.invert_flags.ws_inv = false;
@@ -603,42 +610,44 @@ private:
       return err;
     }
 
-    if constexpr (kHardwareAecReference) {
-      i2s_tdm_config_t rxConfig{};
-      rxConfig.clk_cfg = I2S_TDM_CLK_DEFAULT_CONFIG(static_cast<uint32_t>(sampleRate));
-      rxConfig.slot_cfg = I2S_TDM_PHILIPS_SLOT_DEFAULT_CONFIG(
-          I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO,
-          static_cast<i2s_tdm_slot_mask_t>(I2S_TDM_SLOT0 | I2S_TDM_SLOT1 |
-              (kAecMicrophoneCount == 2 ? I2S_TDM_SLOT2 : 0)));
-      // ES7210 TDM order is MIC1, MIC3, MIC2, MIC4. Keep both physical
-      // microphones and the speaker reference paired in the same DMA frame.
-      rxConfig.slot_cfg.total_slot = 4;
-      rxConfig.slot_cfg.ws_width = 32;
-      rxConfig.gpio_cfg.mclk = kI2sMclkPin;
-      rxConfig.gpio_cfg.bclk = kBclkPin;
-      rxConfig.gpio_cfg.ws = kWsPin;
-      rxConfig.gpio_cfg.dout = I2S_GPIO_UNUSED;
-      rxConfig.gpio_cfg.din = kDinPin;
-      err = i2s_channel_init_tdm_mode(rxChannel_, &rxConfig);
-    } else {
-      err = i2s_channel_init_std_mode(rxChannel_, &stdConfig);
-    }
-    if (err != ESP_OK) {
-      ESP_LOGE(kTag, "I2S RX std init failed: %s", esp_err_to_name(err));
-      releaseI2s();
-      return err;
-    }
+    if (needRx) {
+      if constexpr (kHardwareAecReference) {
+        i2s_tdm_config_t rxConfig{};
+        rxConfig.clk_cfg = I2S_TDM_CLK_DEFAULT_CONFIG(static_cast<uint32_t>(sampleRate));
+        rxConfig.slot_cfg = I2S_TDM_PHILIPS_SLOT_DEFAULT_CONFIG(
+            I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO,
+            static_cast<i2s_tdm_slot_mask_t>(I2S_TDM_SLOT0 | I2S_TDM_SLOT1 |
+                (kAecMicrophoneCount == 2 ? I2S_TDM_SLOT2 : 0)));
+        // ES7210 TDM order is MIC1, MIC3, MIC2, MIC4. Keep both physical
+        // microphones and the speaker reference paired in the same DMA frame.
+        rxConfig.slot_cfg.total_slot = 4;
+        rxConfig.slot_cfg.ws_width = 32;
+        rxConfig.gpio_cfg.mclk = kI2sMclkPin;
+        rxConfig.gpio_cfg.bclk = kBclkPin;
+        rxConfig.gpio_cfg.ws = kWsPin;
+        rxConfig.gpio_cfg.dout = I2S_GPIO_UNUSED;
+        rxConfig.gpio_cfg.din = kDinPin;
+        err = i2s_channel_init_tdm_mode(rxChannel_, &rxConfig);
+      } else {
+        err = i2s_channel_init_std_mode(rxChannel_, &stdConfig);
+      }
+      if (err != ESP_OK) {
+        ESP_LOGE(kTag, "I2S RX std init failed: %s", esp_err_to_name(err));
+        releaseI2s();
+        return err;
+      }
 #if GEA_AUDIO_ECHO_CANCELLATION
-    i2s_event_callbacks_t rxCallbacks{};
-    rxCallbacks.on_recv = rxReceived;
-    err = i2s_channel_register_event_callback(rxChannel_, &rxCallbacks, this);
-    if (err != ESP_OK) { releaseI2s(); return err; }
+      i2s_event_callbacks_t rxCallbacks{};
+      rxCallbacks.on_recv = rxReceived;
+      err = i2s_channel_register_event_callback(rxChannel_, &rxCallbacks, this);
+      if (err != ESP_OK) { releaseI2s(); return err; }
 #endif
-    err = i2s_channel_enable(rxChannel_);
-    if (err != ESP_OK) {
-      ESP_LOGE(kTag, "I2S RX enable failed: %s", esp_err_to_name(err));
-      releaseI2s();
-      return err;
+      err = i2s_channel_enable(rxChannel_);
+      if (err != ESP_OK) {
+        ESP_LOGE(kTag, "I2S RX enable failed: %s", esp_err_to_name(err));
+        releaseI2s();
+        return err;
+      }
     }
 
     audio_codec_i2s_cfg_t i2sConfig = {};
@@ -657,12 +666,14 @@ private:
   }
 
   esp_err_t reconfigureI2sClock(int sampleRate) {
-    if (!txChannel_ || !rxChannel_) return ESP_ERR_INVALID_STATE;
+    if (!txChannel_) return ESP_ERR_INVALID_STATE;
 
     esp_err_t err = disableI2sChannel(txChannel_, "TX");
     if (err != ESP_OK) return err;
-    err = disableI2sChannel(rxChannel_, "RX");
-    if (err != ESP_OK) return err;
+    if (rxChannel_) {
+      err = disableI2sChannel(rxChannel_, "RX");
+      if (err != ESP_OK) return err;
+    }
 
     i2s_std_clk_config_t clockConfig = I2S_STD_CLK_DEFAULT_CONFIG(static_cast<std::uint32_t>(sampleRate));
     err = i2s_channel_reconfig_std_clock(txChannel_, &clockConfig);
@@ -670,15 +681,17 @@ private:
       ESP_LOGE(kTag, "I2S TX clock reconfig failed: %s", esp_err_to_name(err));
       return err;
     }
-    if constexpr (kHardwareAecReference) {
-      i2s_tdm_clk_config_t rxClock = I2S_TDM_CLK_DEFAULT_CONFIG(static_cast<uint32_t>(sampleRate));
-      err = i2s_channel_reconfig_tdm_clock(rxChannel_, &rxClock);
-    } else {
-      err = i2s_channel_reconfig_std_clock(rxChannel_, &clockConfig);
-    }
-    if (err != ESP_OK) {
-      ESP_LOGE(kTag, "I2S RX clock reconfig failed: %s", esp_err_to_name(err));
-      return err;
+    if (rxChannel_) {
+      if constexpr (kHardwareAecReference) {
+        i2s_tdm_clk_config_t rxClock = I2S_TDM_CLK_DEFAULT_CONFIG(static_cast<uint32_t>(sampleRate));
+        err = i2s_channel_reconfig_tdm_clock(rxChannel_, &rxClock);
+      } else {
+        err = i2s_channel_reconfig_std_clock(rxChannel_, &clockConfig);
+      }
+      if (err != ESP_OK) {
+        ESP_LOGE(kTag, "I2S RX clock reconfig failed: %s", esp_err_to_name(err));
+        return err;
+      }
     }
 
     err = i2s_channel_enable(txChannel_);
@@ -686,10 +699,12 @@ private:
       ESP_LOGE(kTag, "I2S TX re-enable failed: %s", esp_err_to_name(err));
       return err;
     }
-    err = i2s_channel_enable(rxChannel_);
-    if (err != ESP_OK) {
-      ESP_LOGE(kTag, "I2S RX re-enable failed: %s", esp_err_to_name(err));
-      return err;
+    if (rxChannel_) {
+      err = i2s_channel_enable(rxChannel_);
+      if (err != ESP_OK) {
+        ESP_LOGE(kTag, "I2S RX re-enable failed: %s", esp_err_to_name(err));
+        return err;
+      }
     }
     i2sSampleRate_ = sampleRate;
     return ESP_OK;
@@ -781,7 +796,8 @@ private:
   }
 
   esp_err_t initCodecDevice(int sampleRate, esp_codec_dev_type_t deviceType, esp_codec_dev_handle_t &device) {
-    esp_err_t err = initI2s(sampleRate);
+    const bool needRx = (GEA_AUDIO_FULL_DUPLEX != 0) || (deviceType == ESP_CODEC_DEV_TYPE_IN);
+    esp_err_t err = initI2s(sampleRate, needRx);
     if (err != ESP_OK) return err;
     if (device) return ESP_OK;
 
