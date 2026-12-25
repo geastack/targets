@@ -58,6 +58,9 @@ struct WifiStation {
   static void eventHandler() {}
   bool initializeRadio() { return initialized_ = acquire() != nullptr; }
   void resetConnection() {}
+  int failedJoins=0;
+  void failJoin(const char*) { assert(owned==0); ++failedJoins; }
+  bool loadStoredNetwork() { return false; }
   ${method('bool init() override').replace(' override', '')}
   ${method('bool startupFailed(')}
   ${method('void clearStation()')}
@@ -68,6 +71,7 @@ int main() {
     step=0; failAt=i;
     assert(!station.init());
     assert(!station.enabled_ && !station.initialized_ && !station.started_ && owned==0);
+    assert(station.failedJoins==1);
     step=0; failAt=0; station.enabled_=true;
     assert(station.init() && station.started_ && step==12);
     esp_wifi_deinit();
