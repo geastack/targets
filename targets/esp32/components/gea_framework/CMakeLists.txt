@@ -125,6 +125,13 @@ if(NOT GEA_EMBEDDED_FRAMEWORK_RTC_REQUIRES)
     target_compile_definitions(${COMPONENT_LIB} PUBLIC GEA_EMBEDDED_RTC_UNUSED=1)
 endif()
 
+# The app's package.json version, for System.firmwareVersion(). Defined only for
+# the file that reads it, so a new version doesn't recompile everything.
+if(GEA_EMBEDDED_APP_VERSION)
+    set_source_files_properties("${GEA_EMBEDDED_ROOT}/targets/esp32/system_control.cpp"
+        PROPERTIES COMPILE_DEFINITIONS "GEA_EMBEDDED_APP_VERSION=\"${GEA_EMBEDDED_APP_VERSION}\"")
+endif()
+
 gea_apply_app_native_build()
 
 include("${GEA_EMBEDDED_ROOT}/targets/esp32/streaming_dependency_patches.cmake")

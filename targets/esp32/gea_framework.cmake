@@ -29,7 +29,7 @@ endif()
 # each one, empty included, and an empty one clears the cache: an app that
 # drops its last compiler plugin or define must not keep building with it
 # (a removed plugin's path then failed every configure below).
-foreach(_GEA_APP_VAR GEA_EMBEDDED_APP_DEFINES GEA_EMBEDDED_APP_LDFRAGMENTS GEA_EMBEDDED_APP_LINK_OPTIONS
+foreach(_GEA_APP_VAR GEA_EMBEDDED_APP_DEFINES GEA_EMBEDDED_APP_LDFRAGMENTS GEA_EMBEDDED_APP_LINK_OPTIONS GEA_EMBEDDED_APP_VERSION
                      GEA_EMBEDDED_APP_EMBED_FILES GEA_EMBEDDED_APP_PARTITION_DATA
                      GEA_EMBEDDED_APP_COMPONENT_REQUIRES GEA_EMBEDDED_APP_GEATSC_PLUGINS)
     if(DEFINED ENV{${_GEA_APP_VAR}})
@@ -294,6 +294,7 @@ list(APPEND GEA_FW_CXX_SOURCES
     "${GEA_HOST}/host/gpio.cpp"
     "${GEA_EMBEDDED_ROOT}/targets/esp32/gpio.cpp"
     "${GEA_EMBEDDED_ROOT}/targets/esp32/uart.cpp"
+    "${GEA_EMBEDDED_ROOT}/targets/esp32/system_control.cpp"
     "${GEA_EMBEDDED_ROOT}/targets/esp32/esp_now.cpp"
 )
 
