@@ -4,10 +4,10 @@ import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
 const board = new URL('../../esp32-s31/espressif/mosaico/', import.meta.url)
-const cmake = readFileSync(new URL('main/CMakeLists.txt', board), 'utf8')
-const manifest = readFileSync(new URL('main/idf_component.yml', board), 'utf8')
-const composition = readFileSync(new URL('main/include/board.h', board), 'utf8')
-assert.match(manifest, /espressif\/bmm150:\s*'1\.1\.0'/)
+const cmake = readFileSync(new URL('board.cmake', board), 'utf8')
+const dependencies = JSON.parse(readFileSync(new URL('gea-dependencies.json', board), 'utf8'))
+const composition = readFileSync(new URL('include/board_extension.h', board), 'utf8')
+assert.deepEqual(dependencies['espressif/bmm150'], { when: ['always'], dependency: { version: '1.1.0' } })
 assert.match(cmake, /chip_bindings\/magnetometer\/bmm150\.cpp/)
 assert.match(cmake, /target_compile_options\(\$\{_mosaico_bmm150_lib\} PUBLIC -UBMM150_USE_FLOATING_POINT\)/)
 assert.match(cmake, /-Wl,-u,gea_magnetometer_open/)

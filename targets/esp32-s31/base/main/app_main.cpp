@@ -28,10 +28,14 @@ void registerCameraSurface();
 }
 
 // Wires the microSD card as the persistent file-cache backend (sdcard_mount.cpp).
-// Forward-declared for the same reason as the registrations above.
+// Forward-declared for the same reason as the registrations above. A board with
+// file storage of its own (GEA_BOARD_OWNS_FILE_STORAGE, set by its extension)
+// installs that instead and leaves sdcard_mount.cpp out.
+#if !GEA_BOARD_OWNS_FILE_STORAGE
 namespace gea::platform::storage {
 void installSdCardFileCache();
 }
+#endif
 #include "memory_config.h"
 #include "runtime.h"
 #include "services/buttons.h"
@@ -43,6 +47,9 @@ void installSdCardFileCache();
 #endif
 #include "esp_log.h"
 #include "sdkconfig.h"
+
+#include <string>
+#include <vector>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -90,9 +97,23 @@ void logCurrentTaskStack(const char *stage, int stackBytes)
 
 void runRuntime()
 {
+	using OrientationState = gea::framework::display::detail::DisplayOrientationState;
 	gea::framework::RuntimeOptions options{};
-	options.width = gea::framework::display::detail::DisplayOrientationState::width();
-	options.height = gea::framework::display::detail::DisplayOrientationState::height();
+	// A board whose canvas the app may turn in software (its extension sets
+	// these when the app asks for a landscape canvas).
+#if GEA_EMBEDDED_DISPLAY_RUNTIME_SOFTWARE_ORIENTATION
+	OrientationState::setSupportedOrientations(
+		std::vector<std::string>{"portrait-primary", "landscape-primary"});
+#if GEA_EMBEDDED_DISPLAY_DEFAULT_PORTRAIT_PRIMARY
+	OrientationState::setOrientation("portrait-primary");
+#else
+	OrientationState::setOrientation("landscape-primary");
+#endif
+#elif GEA_EMBEDDED_DISPLAY_SOFTWARE_LANDSCAPE_PRIMARY
+	OrientationState::setSupportedOrientations("landscape-primary");
+#endif
+	options.width = OrientationState::width();
+	options.height = OrientationState::height();
 	gea::framework::Runtime::run(options);
 }
 
@@ -102,8 +123,17 @@ void runRuntime()
 // canvas-only build emits none.
 void gea_plugin_cpp_register_prelude() __attribute__((weak));
 
+// A board's own first step, before anything else runs (its extension names the
+// function: GEA_BOARD_EARLY_INIT=<name>).
+#ifdef GEA_BOARD_EARLY_INIT
+extern void GEA_BOARD_EARLY_INIT();
+#endif
+
 extern "C" void app_main(void)
 {
+#ifdef GEA_BOARD_EARLY_INIT
+	GEA_BOARD_EARLY_INIT();
+#endif
 	if (gea_plugin_cpp_register_prelude) gea_plugin_cpp_register_prelude();
 	// A static-archive trap: a TU whose only effect is a static initializer is
 	// dropped by the linker unless something references it. Three different
@@ -132,7 +162,9 @@ extern "C" void app_main(void)
 	// Wire the microSD card as the persistent file-cache backend (used by the
 	// runtime image host's loadFile/writeFile — e.g. the maps OSM tile cache).
 	// This call also forces sdcard_mount.cpp into the link.
+#if !GEA_BOARD_OWNS_FILE_STORAGE
 	gea::platform::storage::installSdCardFileCache();
+#endif
 
 	// Wire the platform camera backend to the runtime preview seam so a
 	// <camera> element / the Camera facade can stream. No hardware is touched

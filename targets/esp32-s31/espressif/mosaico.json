@@ -1,0 +1,93 @@
+{
+  "id": "esp32-s31-espressif-mosaico",
+  "extends": "esp32-s31",
+  "adapter": "esp32-idf",
+  "mcu": "esp32s31",
+  "_comment": "Espressif ESP-Mosaico, hardware V1.2 (V1.1 shares the mapping): an ESP32-S31 with 16 MB in-package octal PSRAM and 16 MB quad NOR flash behind a 480x480 CO5300 AMOLED. Pins from the board's own BSP (esp-mosaico-bsp, bsp/esp_mosaico.h) and the esp-dev-kits V1.2 user guide. V1.0 is not interchangeable: it swaps the LCD clock and reset (GPIO44/42) and puts the onboard I2C on GPIO0/1.",
+  "_extension": "What only this board has, built with it by the base: the VCC_3V3 rail and the USB console (board_power.cpp), the SPI NAND as file storage, the BQ27220 fuel gauge, two BMM150 magnetometers, the left-slot camera and the peer UART.",
+  "extension": "mosaico",
+  "flashSize": "16MB",
+  "flashMode": "qio",
+  "flashFreq": 80,
+  "_usb": "The USB-C port is the S31's high-speed OTG controller, with no reset line to the ROM loader: apps install through the running firmware, and the ROM loader needs BOOT held through a power cycle.",
+  "manualBoot": true,
+  "usbAppUpdate": "geadev-ota",
+  "_console": "UART0 carries the early boot output; board_power.cpp moves stdio to a TinyUSB CDC interface on the USB-C port once the scheduler runs.",
+  "console": {
+    "transport": "uart",
+    "uart": 0,
+    "baud": 115200
+  },
+  "_buses": "The onboard bus: touch (0x5A), ES8311 (0x19), BMI270 (0x69), BMM150 (0x11, 0x12) and BQ27220 (0x55). The expansion slots have their own bus on GPIO0/GPIO1.",
+  "buses": {
+    "i2c": {
+      "sda": 56,
+      "scl": 3
+    }
+  },
+  "chips": {
+    "display": {
+      "driver": "co5300",
+      "interface": "qspi",
+      "width": 480,
+      "height": 480,
+      "_corners": "What draws near the edges keeps clear of a 77px radius.",
+      "corners": 77,
+      "devicePixelRatio": 1.5,
+      "_pclkHz": "The board's own BSP drives the panel at 40 MHz. It latches at 80 MHz, as on the 1.75 and 2.06 CO5300 boards: bouncing-balls went from 36.5 to 61.6 fps.",
+      "pclkHz": 80000000,
+      "spiHost": "spi2",
+      "panel": {
+        "xGap": 0,
+        "yGap": 0
+      },
+      "_te": "The panel drives TE on GPIO43; an app that calls Display.setVSync(true) frames off it.",
+      "pins": {
+        "cs": 50,
+        "pclk": 42,
+        "data0": 36,
+        "data1": 51,
+        "data2": 35,
+        "data3": 9,
+        "reset": 44,
+        "te": 43
+      }
+    },
+    "touch": {
+      "driver": "cst9217",
+      "_variant": "The controller is a CST9220 (Espressif's board definition). It may run the HYN212 protocol, which the CST9217 driver does not speak.",
+      "variant": "cst9220",
+      "interface": "i2c",
+      "_pins": "Touch reset is not wired; the controller comes out of power-on reset with the VCC_3V3 rail.",
+      "pins": {
+        "interrupt": 6
+      }
+    },
+    "imu": {
+      "driver": "bmi270",
+      "interface": "i2c",
+      "address": 105
+    },
+    "audio": {
+      "driver": "es8311",
+      "interface": "i2s",
+      "address": 25,
+      "_pins": "The codec's I2S pins double as right-slot expansion pins; a module there and audio cannot be used at the same time.",
+      "pins": {
+        "mclk": 54,
+        "bclk": 37,
+        "ws": 49,
+        "dout": 52,
+        "din": 40,
+        "powerAmplifier": 45
+      }
+    }
+  },
+  "_launcherButton": "The \"AI\" button on the side. BOOT (GPIO61) stays the ROM's download strap.",
+  "controls": {
+    "launcherButton": {
+      "pin": 7,
+      "activeLevel": 0
+    }
+  }
+}

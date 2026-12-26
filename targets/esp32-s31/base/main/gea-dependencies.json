@@ -54,5 +54,29 @@
     "dependency": {
       "version": "==2.3.0"
     }
+  },
+  "espressif/esp_lcd_co5300": {
+    "when": [
+      "chip:co5300"
+    ],
+    "dependency": {
+      "version": "==2.2.0"
+    }
+  },
+  "waveshare/esp_lcd_touch_cst9217": {
+    "when": [
+      "chip:cst9217"
+    ],
+    "dependency": {
+      "version": "==1.0.4"
+    }
+  },
+  "espressif/esp_lcd_touch_cst9220": {
+    "when": [
+      "chip:cst9220"
+    ],
+    "dependency": {
+      "version": "==0.1.1"
+    }
   }
 }

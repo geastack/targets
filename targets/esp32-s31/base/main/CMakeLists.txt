@@ -64,7 +64,12 @@ if(GEA_CUSTOM_TARGET_VIEWPORT_WIDTH AND GEA_CUSTOM_TARGET_VIEWPORT_HEIGHT)
         --font-viewport-width ${GEA_CUSTOM_TARGET_VIEWPORT_WIDTH}
         --font-viewport-height ${GEA_CUSTOM_TARGET_VIEWPORT_HEIGHT})
 endif()
-set(GEA_EMBEDDED_CSS_DEVICE_PIXEL_RATIO "1.0" CACHE STRING "Logical CSS px to physical pixel scale for this board")
+# The board's own ratio (chips.display.devicePixelRatio), unless the app names one.
+set(_GEA_S31_CSS_DEVICE_PIXEL_RATIO "1.0")
+if(GEA_CUSTOM_TARGET_CSS_DEVICE_PIXEL_RATIO)
+    set(_GEA_S31_CSS_DEVICE_PIXEL_RATIO "${GEA_CUSTOM_TARGET_CSS_DEVICE_PIXEL_RATIO}")
+endif()
+set(GEA_EMBEDDED_CSS_DEVICE_PIXEL_RATIO "${_GEA_S31_CSS_DEVICE_PIXEL_RATIO}" CACHE STRING "Logical CSS px to physical pixel scale for this board")
 
 # Write a file only when its content would change. Preserves mtime when content matches,
 # so downstream make/ninja rules don't see spurious changes on every reconfigure.
@@ -238,6 +243,13 @@ endif()
 set(GEA_EMBEDDED_HTTPS_REQUIRES "")
 set(GEA_EMBEDDED_HTTPS_COMPILE_DEFINITIONS "")
 set(GEA_EMBEDDED_BLE_COMPILE_DEFINITIONS "")
+# One name for "this build compiles the BLE OTA path", so the source lists below
+# gate on the same condition that defines the macro ble_hid.cpp compiles under.
+set(GEA_EMBEDDED_BLE_OTA_ENABLED 0)
+if(DEFINED ENV{GEA_EMBEDDED_BLE_OTA} AND "$ENV{GEA_EMBEDDED_BLE_OTA}" STREQUAL "1")
+    set(GEA_EMBEDDED_BLE_OTA_ENABLED 1)
+    list(APPEND GEA_EMBEDDED_BLE_COMPILE_DEFINITIONS GEA_EMBEDDED_BLE_OTA=1)
+endif()
 if("${_GEA_EMBEDDED_HOST_BINDINGS}" MATCHES "(^|;)ble($|;)")
     list(APPEND GEA_EMBEDDED_BLE_COMPILE_DEFINITIONS GEA_EMBEDDED_APP_USES_BLE=1)
 endif()
@@ -380,13 +392,19 @@ else()
     set(GEA_S31_NETWORK_REQUIRES "")
     list(APPEND GEA_S31_BOARD_DEFINITIONS
         GEA_EMBEDDED_WIFI_DISABLED=1
-        GEA_EMBEDDED_NETWORK_SERVICES_DISABLED=1
-        GEA_EMBEDDED_OTA_DISABLED=1)
+        GEA_EMBEDDED_NETWORK_SERVICES_DISABLED=1)
+    if(GEA_EMBEDDED_BLE_OTA_ENABLED)
+        # Staging an image follows OTA, not the network: BLE OTA streams the
+        # bytes over GATT into the same writer.
+        set(GEA_S31_OTA_SOURCES "${GEA_EMBEDDED_ROOT}/targets/esp32/services/ota_image.cpp")
+    else()
+        list(APPEND GEA_S31_BOARD_DEFINITIONS GEA_EMBEDDED_OTA_DISABLED=1)
+    endif()
 endif()
 # Bluetooth follows the app's analysed capability, as the network does: ESP-IDF
 # has no `bt` component (nor its headers) while CONFIG_BT_ENABLED is off, and the
 # CLI turns that on from the same capability.
-if(GEA_EMBEDDED_CAPABILITY_BLE)
+if(GEA_EMBEDDED_CAPABILITY_BLE OR GEA_EMBEDDED_BLE_OTA_ENABLED)
     list(APPEND GEA_S31_CONNECTIVITY_SOURCES "${GEA_EMBEDDED_ROOT}/targets/esp32/connectivity/ble_hid.cpp")
     list(APPEND GEA_S31_NETWORK_REQUIRES bt)
 else()
@@ -407,16 +425,71 @@ if(GEA_EMBEDDED_CAPABILITY_USB_DRIVE)
     list(APPEND GEA_S31_BOARD_REQUIRES esp_tinyusb)
 endif()
 # No camera on a composed S31 board: host/camera.cpp links against the absent backend.
-list(APPEND GEA_S31_BOARD_SOURCES "camera_absent.cpp")
+set(GEA_S31_CAMERA_SOURCES "camera_absent.cpp")
 
 # The BOOT button reports to a system shell when one is installed (host/system.h).
 set(GEA_BOARD_LAUNCHER_BUTTON_SOURCES "launcher_button.cpp")
+# The entry point, and the memory card as the file cache it installs.
+set(GEA_S31_APP_MAIN_SOURCES "app_main.cpp")
+set(GEA_S31_STORAGE_SOURCES "sdcard_mount.cpp")
+set(GEA_S31_BOARD_INCLUDE_DIRS "")
+
+# How the base runs a frame. A list, like the sources above, for the reason below.
+set(GEA_S31_BASE_DEFINITIONS
+    # WiFi re-enabled for network apps (e.g. maps OSM tiles). Was =1 to isolate
+    # whether WiFi PSRAM/cache-bus contention starves the direct-PSRAM SPI flush
+    # FIFO; the WPA2-auth stack overflow is already mitigated by the osi_funcs
+    # task-stack bump in wifi.cpp. Re-add `GEA_EMBEDDED_WIFI_DISABLED=1` here if
+    # WiFi DMA/ISR traffic regresses the display flush. (#ifdef/#ifndef key on
+    # defined-ness, so this must be ABSENT — not =0 — to enable WiFi.)
+    GEA_EMBEDDED_AUDIO_DISABLED=0
+    GEA_EMBEDDED_DEFAULT_FRAME_INTERVAL_US=16000
+    GEA_EMBEDDED_FRAME_SCHEDULER_USE_ESP_TIMER=1
+    GEA_EMBEDDED_FRAME_SCHEDULER_IDLE_YIELD_TICKS=0
+    GEA_EMBEDDED_FRAME_SCHEDULER_MAX_CATCHUP_FRAMES_BEFORE_YIELD=60
+    GEA_EMBEDDED_DIRTY_REGION_MAX_RECTS=64
+    GEA_EMBEDDED_FLUSH_ANCHOR_LEFT_PARTIAL_RECTS=0
+    GEA_EMBEDDED_RENDER_PARALLEL_MIN_ROWS=48
+    GEA_EMBEDDED_RENDER_PARALLEL_MIN_PIXELS=24576
+    # Fallback FreeRTOS frame ticker affinity when the esp_timer scheduler is disabled.
+    GEA_EMBEDDED_APP_FRAME_TASK_CORE=0
+    # Was =1 from an old display-pacing experiment (f06ad9724) that disabled the
+    # then-broken queueFrameEvent catch-up. =0 re-enables catch-up, now driven by
+    # the work-based, event-loop graceful-overrun path (frame_scheduler/runtime).
+    GEA_EMBEDDED_FRAME_SCHEDULER_DROP_CATCHUP_FRAMES=0
+    GEA_EMBEDDED_APP_FRAME_TASK_PRIORITY=23
+)
+
+# A board with code of its own names a folder beside its definition
+# (`extension`). Everything the main component is built from is in a list by
+# now, so the board's board.cmake adds to the lists, takes entries out or
+# replaces them: its power rail, its storage, its camera, its own entry point.
+# IDF's requirement-extraction pass (cmake -P) reads it too, so target_*
+# commands belong in gea_board_extension_finish(<component library>), which it
+# may define and which runs once the component is registered.
+#   GEA_S31_APP_MAIN_SOURCES, GEA_BOARD_LAUNCHER_BUTTON_SOURCES,
+#   GEA_S31_STORAGE_SOURCES, GEA_S31_CAMERA_SOURCES, GEA_S31_BOARD_SOURCES,
+#   GEA_S31_CONNECTIVITY_SOURCES, GEA_S31_OTA_SOURCES   sources
+#   GEA_S31_BOARD_REQUIRES, GEA_S31_NETWORK_REQUIRES     components
+#   GEA_S31_BOARD_DEFINITIONS, GEA_S31_BASE_DEFINITIONS  compile definitions
+#   GEA_S31_BOARD_INCLUDE_DIRS                           include directories
+#   GEATSC_COMPILE_OPTIONS                               the generated code's
+if(GEA_CUSTOM_TARGET_EXTENSION_DIR)
+    if(IS_DIRECTORY "${GEA_CUSTOM_TARGET_EXTENSION_DIR}/include")
+        list(APPEND GEA_S31_BOARD_INCLUDE_DIRS "${GEA_CUSTOM_TARGET_EXTENSION_DIR}/include")
+    endif()
+    if(EXISTS "${GEA_CUSTOM_TARGET_EXTENSION_DIR}/board.cmake")
+        include("${GEA_CUSTOM_TARGET_EXTENSION_DIR}/board.cmake")
+    endif()
+endif()
+
 idf_component_register(
     SRCS
-        "app_main.cpp"
+        ${GEA_S31_APP_MAIN_SOURCES}
         "${GEA_EMBEDDED_ROOT}/targets/esp32/board/i2c.cpp"
         ${GEA_BOARD_LAUNCHER_BUTTON_SOURCES}
-        "sdcard_mount.cpp"
+        ${GEA_S31_STORAGE_SOURCES}
+        ${GEA_S31_CAMERA_SOURCES}
         ${GEA_S31_BOARD_SOURCES}
         ${GEA_S31_CONNECTIVITY_SOURCES}
         # @geastack framework C/C++ sources — single source of truth: @geastack/core/gea_sources.sh
@@ -435,8 +508,9 @@ idf_component_register(
         "${GEA_EMBEDDED_ROOT}/targets/esp32/services/heap.cpp"
         ${APP_GENERATED_SOURCES}
     INCLUDE_DIRS
-        # The composed board's generated board.h.
+        # The composed board's generated board.h, and its own headers.
         ${GEA_CUSTOM_TARGET_INCLUDE_DIR}
+        ${GEA_S31_BOARD_INCLUDE_DIRS}
         "include"
         "${GEA_EMBEDDED_ROOT}/targets/esp32"
         ${GEA_FW_INCLUDE_DIRS}
@@ -490,28 +564,7 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE
     GEA_EMBEDDED_HEAP_DIAGNOSTICS_LOG=${GEA_EMBEDDED_HEAP_DIAGNOSTICS_LOG_VALUE}
     GEA_EMBEDDED_CSS_DEVICE_PIXEL_RATIO=${GEA_EMBEDDED_CSS_DEVICE_PIXEL_RATIO}
     GEA_EMBEDDED_HAS_GENERATED_FONTS=1
-    # WiFi re-enabled for network apps (e.g. maps OSM tiles). Was =1 to isolate
-    # whether WiFi PSRAM/cache-bus contention starves the direct-PSRAM SPI flush
-    # FIFO; the WPA2-auth stack overflow is already mitigated by the osi_funcs
-    # task-stack bump in wifi.cpp. Re-add `GEA_EMBEDDED_WIFI_DISABLED=1` here if
-    # WiFi DMA/ISR traffic regresses the display flush. (#ifdef/#ifndef key on
-    # defined-ness, so this must be ABSENT — not =0 — to enable WiFi.)
-    GEA_EMBEDDED_AUDIO_DISABLED=0
-    GEA_EMBEDDED_DEFAULT_FRAME_INTERVAL_US=16000
-    GEA_EMBEDDED_FRAME_SCHEDULER_USE_ESP_TIMER=1
-    GEA_EMBEDDED_FRAME_SCHEDULER_IDLE_YIELD_TICKS=0
-    GEA_EMBEDDED_FRAME_SCHEDULER_MAX_CATCHUP_FRAMES_BEFORE_YIELD=60
-    GEA_EMBEDDED_DIRTY_REGION_MAX_RECTS=64
-    GEA_EMBEDDED_FLUSH_ANCHOR_LEFT_PARTIAL_RECTS=0
-    GEA_EMBEDDED_RENDER_PARALLEL_MIN_ROWS=48
-    GEA_EMBEDDED_RENDER_PARALLEL_MIN_PIXELS=24576
-    # Fallback FreeRTOS frame ticker affinity when the esp_timer scheduler is disabled.
-    GEA_EMBEDDED_APP_FRAME_TASK_CORE=0
-    # Was =1 from an old display-pacing experiment (f06ad9724) that disabled the
-    # then-broken queueFrameEvent catch-up. =0 re-enables catch-up, now driven by
-    # the work-based, event-loop graceful-overrun path (frame_scheduler/runtime).
-    GEA_EMBEDDED_FRAME_SCHEDULER_DROP_CATCHUP_FRAMES=0
-    GEA_EMBEDDED_APP_FRAME_TASK_PRIORITY=23
+    ${GEA_S31_BASE_DEFINITIONS}
     ${GEA_EMBEDDED_BLE_COMPILE_DEFINITIONS}
     ${GEA_EMBEDDED_HTTPS_COMPILE_DEFINITIONS}
 )
@@ -636,3 +689,7 @@ gea_geatsc_add_generated_archive(
 add_dependencies(geatsc_active_archive geatsc_build)
 
 gea_framework_inherit_build_settings()
+
+if(COMMAND gea_board_extension_finish)
+    gea_board_extension_finish(${COMPONENT_LIB})
+endif()

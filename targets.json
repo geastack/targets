@@ -1155,7 +1155,8 @@
   "esp32-s31-espressif-mosaico": {
     "adapter": "esp32-idf",
     "clockProfile": "s31",
-    "targetPath": "targets/esp32-s31/espressif/mosaico",
+    "targetPath": "targets/esp32-s31/base",
+    "definition": "targets/esp32-s31/espressif/mosaico.json",
     "flashSize": "16MB",
     "appPlatform": "esp32",
     "idfTarget": "esp32s31",

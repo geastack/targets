@@ -10,9 +10,17 @@ an ES8311 codec with NS4150B amplifier, a BMI270 IMU, two BMM150
 magnetometers, a BQ27220 fuel gauge and 128 MB SPI NAND. V1.0 swaps the LCD
 clock and reset lines and moves the onboard I2C bus, so it is not supported.
 
+The board is composed on the shared ESP32-S31 base (`../../base`): `../mosaico.json`
+names its chips and pins, and this folder is the definition's `extension`, the
+code only this board has. `board.cmake` adds the VCC_3V3 rail and USB console
+(`board_power.cpp`), the SPI NAND (`nand_mount.cpp`), the fuel gauge
+(`battery.cpp`), the magnetometers, the camera (`camera.cpp`) and the peer
+UART to the base's build; `sdkconfig.defaults` and `gea-dependencies.json` are
+read after the base's.
+
 Pins come from Espressif's board support package
 ([esp-mosaico-bsp](https://github.com/esp-mosaico/esp-mosaico-bsp)) and the
-V1.2 user guide; see `main/include/board.h`.
+V1.2 user guide; see `../mosaico.json` and `include/board_extension.h`.
 
 ## Toolchain
 
@@ -54,7 +62,7 @@ UART0 keeps early boot output.
 ## Board bring-up
 
 Everything on the panel side is behind VCC_3V3, a high-side switch enabled by
-GPIO60 (active low). `main/board_power.cpp` soft-starts it through an LEDC
+GPIO60 (active low). `board_power.cpp` soft-starts it through an LEDC
 fade, as the BSP does, and releases the PWR_SW power-off request on GPIO57
 before display init touches the panel.
 
@@ -62,7 +70,7 @@ The panel's TE line is wired on GPIO43, so apps that ask for vsync
 (`Display.setVSync(true)`) render locked to the panel's ~60 Hz refresh.
 
 The 128 MB SPI NAND provides file storage at `/nand`, using FAT with Dhara
-wear levelling. `main/nand_mount.cpp` installs the storage provider; file
+wear levelling. `nand_mount.cpp` installs the storage provider; file
 operations mount it as needed, and a blank chip is formatted on first mount.
 Assets can be uploaded with `gea devctl push <file> /nand/...`.
 
@@ -77,7 +85,7 @@ never owns or removes the shared bus. Call it from a sensor task, not audio I/O.
 
 The BQ27220 fuel gauge (0x55) reports charge and external power through
 Espressif's `bq27220` driver, loaded with the BSP's profile for the board's cell
-(`main/battery.cpp`).
+(`battery.cpp`).
 
 ## Camera module
 
