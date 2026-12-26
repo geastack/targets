@@ -420,6 +420,7 @@ test('cooperative workers respect frame deadlines, lock ownership and fair turns
   const code = `
 #include <cassert>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <vector>
 ${between(threads, 'struct Thread {', 'std::uint32_t readStackLimit()')}
