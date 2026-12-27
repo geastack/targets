@@ -9,6 +9,8 @@
 #include "esp_log.h"
 #include "esp_system.h"
 
+#include <exception>
+
 namespace gea::host::system_control {
 
 namespace {
@@ -23,17 +25,26 @@ bool restart() {
 }
 
 bool factoryReset(bool formatStorage) {
-  // Stop Wi-Fi first: its driver keeps NVS handles open.
-  gea::framework::network::wifi().setEnabled(false);
   bool ok = false;
-  gea::platform::onInternalStack([&] {
-    ok = gea::framework::services::StorageService::factoryReset(formatStorage);
-  });
-  if (!ok)
-    ESP_LOGE(kTag, "factory reset incomplete; restarting anyway");
+  try {
+    // Stop Wi-Fi first: its driver keeps NVS handles open.
+    gea::framework::network::wifi().setEnabled(false);
+    gea::platform::onInternalStack([&] {
+      ok = gea::framework::services::StorageService::factoryReset(formatStorage);
+    });
+  } catch (const std::exception &error) {
+    // No internal RAM for the flash worker. localStorage stays as it is:
+    // saving a change needs the same worker.
+    ESP_LOGE(kTag, "factory reset: %s", error.what());
+    return false;
+  }
   // Restart without flushing: localStorage's copy in RAM still has the old
-  // values, and the next frame would write them back.
-  esp_restart();
+  // values.
+  if (ok)
+    esp_restart();
+  // The app runs on. Its next localStorage write would save the old values
+  // with the new one.
+  gea::host::Storage.clear();
   return false;
 }
 
