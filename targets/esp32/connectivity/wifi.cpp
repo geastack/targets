@@ -71,6 +71,8 @@ constexpr const char *kTag = "wifi";
 constexpr int kScanMax = 20;
 constexpr EventBits_t kConnectedBit = BIT0;
 constexpr EventBits_t kFailBit = BIT1;
+constexpr EventBits_t kStoppedBit = BIT2;
+constexpr EventBits_t kDisconnectedBit = BIT3;
 
 } // namespace
 
@@ -179,18 +181,7 @@ public:
         ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_scan_stop());
         scanning_ = false;
       }
-      ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_disconnect());
-      ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_stop());
-      // Full deinit to RECLAIM WiFi's DMA-capable internal RAM — esp_wifi_stop
-      // alone leaves the ~50-60 KB of buffers allocated. Tear down in reverse
-      // of init() (deinit -> unregister handlers -> destroy netif -> delete
-      // event group) so a later re-enable (ensureBringUp -> init()) re-creates
-      // everything cleanly with no double-register/double-create.
-      ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_deinit());
-      clearStation();
-      // Release the staging-budget reservation so the display grows its
-      // staging buffers back now that WiFi's internal RAM is freed.
-      gea::platform::display::Display::reserveInternal(0);
+      stopStation();
       return;
     }
 
@@ -529,7 +520,10 @@ private:
 
   void handleEvent(esp_event_base_t eventBase, std::int32_t eventId,
                    void *eventData) {
-    if (eventBase == WIFI_EVENT && eventId == WIFI_EVENT_STA_START) {
+    if (eventBase == WIFI_EVENT && eventId == WIFI_EVENT_STA_STOP) {
+      resetConnection();
+      xEventGroupSetBits(eventGroup_, kStoppedBit);
+    } else if (eventBase == WIFI_EVENT && eventId == WIFI_EVENT_STA_START) {
       // A scan requested before the radio was up runs first; the connect
       // follows from SCAN_DONE so the two do not contend for the radio.
       if (scanPending_) {
@@ -547,14 +541,15 @@ private:
       if (enabled_)
         ESP_LOGW(kTag, "WiFi disconnected, retrying...");
       resetConnection();
+      xEventGroupSetBits(eventGroup_, kDisconnectedBit);
       if (enabled_ && ssid_[0] != '\0')
         esp_wifi_connect();
     } else if (eventBase == IP_EVENT && eventId == IP_EVENT_STA_GOT_IP) {
       auto *event = static_cast<ip_event_got_ip_t *>(eventData);
       ESP_LOGI(kTag, "Connected! IP: " IPSTR, IP2STR(&event->ip_info.ip));
-      connected_ = true;
       debugState_.store(6, std::memory_order_relaxed);
       std::snprintf(ip_, sizeof(ip_), IPSTR, IP2STR(&event->ip_info.ip));
+      connected_ = true;
       xEventGroupSetBits(eventGroup_, kConnectedBit);
       // Association can finish after init()'s bounded wait has returned. Start
       // the deferred OTA/diagnostics services on the actual address event too;
@@ -582,6 +577,48 @@ private:
       ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_deinit());
     clearStation();
     return false;
+  }
+
+  void stopStation() {
+    xEventGroupClearBits(eventGroup_, kStoppedBit | kDisconnectedBit);
+    const bool hadAddress = connected_;
+    const esp_err_t disconnected = esp_wifi_disconnect();
+    if (hadAddress && disconnected == ESP_OK) {
+      // DHCP removes the address on the TCP/IP task. Let that finish
+      // while the station is still running. A lost link may already
+      // have delivered this event, so the stop fence remains mandatory.
+      xEventGroupWaitBits(eventGroup_, kDisconnectedBit, pdFALSE, pdFALSE,
+                          pdMS_TO_TICKS(1000));
+    }
+    const esp_err_t stopped = esp_wifi_stop();
+    if (stopped != ESP_OK && stopped != ESP_ERR_WIFI_NOT_STARTED) {
+      ESP_ERROR_CHECK_WITHOUT_ABORT(stopped);
+      return;
+    }
+    started_ = false;
+    // The default STA handlers run before ours on the event loop. Their
+    // synchronous lwIP calls must finish before the driver is destroyed.
+    // esp_wifi_stop() alone does not wait for those handlers.
+    if (stopped == ESP_OK &&
+        !(xEventGroupWaitBits(eventGroup_, kStoppedBit, pdFALSE, pdFALSE,
+                              pdMS_TO_TICKS(2000)) & kStoppedBit)) {
+      ESP_LOGE(kTag, "Station stop event pending; keeping driver allocated");
+      return;
+    }
+    // Full deinit to RECLAIM WiFi's DMA-capable internal RAM — esp_wifi_stop
+    // alone leaves the ~50-60 KB of buffers allocated. Tear down in reverse
+    // of init() (deinit -> unregister handlers -> destroy netif -> delete
+    // event group) so a later re-enable (ensureBringUp -> init()) re-creates
+    // everything cleanly with no double-register/double-create.
+    const esp_err_t deinit = esp_wifi_deinit();
+    if (deinit != ESP_OK) {
+      ESP_ERROR_CHECK_WITHOUT_ABORT(deinit);
+      return;
+    }
+    clearStation();
+    // Release the staging-budget reservation so the display grows its
+    // staging buffers back now that WiFi's internal RAM is freed.
+    gea::platform::display::Display::reserveInternal(0);
   }
 
   void clearStation() {
@@ -895,11 +932,11 @@ public:
 
 private:
   EventGroupHandle_t eventGroup_ = nullptr;
-  bool connected_ = false;
+  std::atomic<bool> connected_{false};
 #ifdef GEA_EMBEDDED_WIFI_DISABLED
-  bool enabled_ = false;
+  std::atomic<bool> enabled_{false};
 #else
-  bool enabled_ = true;
+  std::atomic<bool> enabled_{true};
 #endif
   bool initialized_ = false;
   bool bringingUp_ = false;
