@@ -5305,6 +5305,24 @@ namespace gea::platform::esp32::display
       if (flushSlots_ && configuredRequestFlushChunkRows_ == targetRows &&
           configuredRequestFlushQueueDepth_ == targetDepth && flushBuffers_[0])
         return ESP_OK;
+
+      // Releasing the radio reservation requests growth while the Wi-Fi
+      // worker may still own its stack. At the one-slot floor, even the
+      // smallest upgrade needs another slot beyond the DMA reserve. Keep
+      // the live slot and semaphore instead of freeing them and then
+      // rejecting the same slot on the reserve check during rollback.
+      if (flushSlots_ && flushBuffers_[0] && !flushBuffersFromPool_ &&
+          flushChunkRows_ == kFlushChunkMin && flushQueueDepth_ == 1 &&
+          (g_flushBudgetBytes < 2 * kFlushBufferMinBytes ||
+           heap_caps_get_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL) < kFlushDmaReserveBytes + kFlushBufferMinBytes))
+      {
+        configuredRequestFlushChunkRows_ = targetRows;
+        configuredRequestFlushQueueDepth_ = targetDepth;
+        return ESP_OK;
+      }
+
+      // waitForFlushIdle takes every permit for teardown. No unchanged
+      // pipeline may return successfully after this point.
       if (!waitForFlushIdle())
         return ESP_ERR_TIMEOUT;
 
