@@ -638,6 +638,12 @@ if(DEFINED ENV{GEA_EMBEDDED_HEAP_DIAGNOSTICS_LOG})
     set(GEA_EMBEDDED_HEAP_DIAGNOSTICS_LOG_VALUE "$ENV{GEA_EMBEDDED_HEAP_DIAGNOSTICS_LOG}")
 endif()
 
+# The host shares internal memory with installed renderers. These gradient
+# scratch rows are private to the engine, never read by the LCD DMA engine.
+if(GEA_EMBEDDED_GEAPP_HOST_BUILD AND NOT ";${GEA_EMBEDDED_APP_DEFINES};" MATCHES ";GEA_EMBEDDED_GRADIENT_ROWS_EXTERNAL=")
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE GEA_EMBEDDED_GRADIENT_ROWS_EXTERNAL=1)
+endif()
+
 # The QSPI panel stores byte-swapped RGB565 (panel endian).
 set(GEA_EMBEDDED_PIXEL_PANEL_ENDIAN_DEFINE GEA_EMBEDDED_PIXEL_PANEL_ENDIAN=1)
 

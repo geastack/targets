@@ -7,6 +7,8 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const source = readFileSync(new URL('../display.cpp', import.meta.url), 'utf8')
+const scheduler = readFileSync(new URL('../services/frame_scheduler.cpp', import.meta.url), 'utf8')
+assert.match(scheduler, /if \(gea_display_begin_frame\) gea_display_begin_frame\(\);\s*gea::platform::display::Display::applyPendingInternalReserve\(\);/)
 function method(signature) {
   const start = source.indexOf(signature)
   assert(start >= 0, signature)
@@ -49,9 +51,12 @@ struct DisplayBackend {
   ${method('void applyReservation()')}
 };
 ${method('void platform_display::Display::applyPendingInternalReserve()').replace('platform_display::Display::','')}
+${method('void gea_display_begin_frame()')}
 int main(){
   auto &d=DisplayBackend::instance();
+  current=4; // Display::start runs during boot on the IDF main task.
   d.noteFrameTask();
+  current=1; // Runtime::run is dispatched on a fresh task.
   std::thread usb([&]{
     current=2;
     d.reserveInternal(56*1024);
@@ -59,6 +64,8 @@ int main(){
     assert(!d.onFrameTask());
   });
   usb.join();
+  assert(!d.onFrameTask());
+  gea_display_begin_frame();
   assert(d.resizes==0 && d.onFrameTask());
   applyPendingInternalReserve();
   assert(d.resizes==1 && g_flushBudgetBytes==1640);

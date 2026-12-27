@@ -38,7 +38,11 @@ const program = `
 namespace gea::embedded::ui { bool gSnapshotRasterActive = false; }
 int currentCore = 0;
 int xPortGetCoreID() { return currentCore; }
-namespace platform_display { constexpr int kWidth = 4, kHeight = 2; }
+#define GEA_UPLOAD_UNDERLAY 1
+namespace platform_display {
+constexpr int kWidth = 4, kHeight = 2;
+struct DisplayFlushRect { int x0,y0,x1,y1; };
+}
 constexpr int kFramebufferStridePx = 4;
 namespace gea::framework::graphics {
 struct Canvas {
@@ -63,6 +67,10 @@ struct DisplayBackend {
   gea::framework::graphics::Canvas canvas_, workerCanvas_;
   std::uint16_t *frameBuffer_ = nullptr;
   int renderCoreId_ = -1;
+  bool underlayStale_ = false;
+  bool onFrameTask() { return currentCore == renderCoreId_; }
+  std::uint16_t *presentBuffer_ = nullptr;
+  ${method('void prepareUnderlay(')}
   ${method('bool onWorkerCore() const')}
   ${method('gea::framework::graphics::Canvas &replayCanvas()')}
   ${method('gea::framework::graphics::Canvas *canvas()')}
@@ -74,6 +82,30 @@ int main() {
   // The presenter must wake a waiting producer exactly once, including
   // when the error cleanup runs after the normal handoff.
   DisplayBackend presenter;
+  // The next opaque repaint may skip only rows it fully overwrites.
+  std::uint16_t front[8]{1,2,3,4,5,6,7,8}, back[8]{};
+  presenter.frameBuffer_ = back;
+  presenter.presentBuffer_ = front;
+  presenter.renderCoreId_ = currentCore;
+  for (int first = 0; first < 2; ++first) {
+    for (int last = first; last < 2; ++last) {
+      std::fill_n(back, 8, 0);
+      presenter.underlayStale_ = true;
+      platform_display::DisplayFlushRect r{0,first,3,last};
+      presenter.prepareUnderlay(&r, 1);
+      assert(!presenter.underlayStale_);
+      for (int i=0; i<8; ++i)
+        assert(back[i] == ((i/4 >= first && i/4 <= last) ? 0 : front[i]));
+    }
+  }
+  platform_display::DisplayFlushRect narrow{1,0,3,1};
+  presenter.underlayStale_ = true;
+  presenter.prepareUnderlay(&narrow, 1);
+  assert(std::equal(front, front+8, back));
+  std::fill_n(back, 8, 0);
+  presenter.underlayStale_ = true;
+  presenter.canvas();
+  assert(std::equal(front, front+8, back));
   int wakes = 0;
   presenter.blendRequest_ = &wakes;
   presenter.finishAssist();

@@ -37,10 +37,14 @@ using portMUX_TYPE=int;
 constexpr int MALLOC_CAP_SPIRAM=1, MALLOC_CAP_8BIT=2, MALLOC_CAP_INTERNAL=4;
 unsigned heap_caps_get_free_size(int) {return 0;}
 bool failScratch=false;
+int failAllocation=0;
 void *heap_caps_aligned_alloc(size_t alignment,size_t bytes,int) {
  return failScratch?nullptr:std::aligned_alloc(alignment,bytes);
 }
-void *heap_caps_malloc(size_t bytes,int) {return std::malloc(bytes);}
+void *heap_caps_malloc(size_t bytes,int caps) {
+ if ((caps & MALLOC_CAP_INTERNAL) && failAllocation && !--failAllocation) return nullptr;
+ return std::malloc(bytes);
+}
 void heap_caps_free(void *p) {std::free(p);}
 constexpr int AEC_MODE_FD_HIGH_PERF=6, AEC_NLP_LEVEL_AGGR=1, AEC_NLP_LEVEL_NORMAL=0;
 using aec_mode_t=int;
@@ -96,6 +100,12 @@ int64_t esp_timer_get_time() { return 1; }
 '''
         main=r'''
 int main() {
+ for(int fail : {1,2}) {
+   failAllocation=fail;
+   assert(!geaAudioAecStart(true,1,true,2,false));
+   assert(!buffers && !second && !dmaActive && !aec);
+ }
+
  const int16_t *out=nullptr;
  int16_t microphone[320], speaker[240], stereo[480], stereoSpeaker[480];
  for(int i=0;i<240;++i) {speaker[i]=40;stereo[i*2]=100;stereo[i*2+1]=300;}
@@ -114,7 +124,8 @@ assert(geaAudioAecStart(false,1,true));
    produced+=n;
  }
  assert(produced==3840 && calls==15 && nlpCalls==calls);
- geaAudioAecStop(); assert(destroys==1);
+ geaAudioAecStop();
+ assert(!buffers && !second && !dmaActive); assert(destroys==1);
  assert(geaAudioAecStart(false,1,true));
  geaAudioAecReceive(stereo,480); geaAudioAecReceive(stereo,480);
  assert(geaAudioAecRead(microphone,240));
