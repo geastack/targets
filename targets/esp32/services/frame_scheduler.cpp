@@ -36,6 +36,7 @@ namespace {
 using AppEvent = gea::framework::events::Event;
 using EventKind = gea::framework::events::EventType;
 QueueHandle_t appQueue = nullptr;
+std::atomic<unsigned> completedFrames{0};
 std::atomic<unsigned> wakeQueued{0};
 std::atomic<unsigned> wakeOverflow{0};
 }
@@ -66,6 +67,12 @@ extern "C" void IRAM_ATTR gea_wake_application_isr()
 	if (yield) portYIELD_FROM_ISR();
 }
 
+extern "C" unsigned gea_completed_frames()
+{
+	return completedFrames.load(std::memory_order_relaxed);
+}
+
+extern "C" void gea_display_begin_frame() __attribute__((weak));
 // A display whose panel link is slower than drawing can collect every flush
 // the app frame makes and send them once, merged, at the trailing flush.
 extern "C" void gea_display_frame_collect(bool collect) __attribute__((weak));
@@ -475,6 +482,9 @@ public:
 		// every frame so the shrink lands even on a fully static screen that never
 		// enters a content flush — otherwise esp_wifi_init can NO_MEM waiting for
 		// internal DMA RAM the staging buffers are still holding.
+		// The boot task can start the display before the event-loop task
+		// exists. Only the scheduler can identify the live frame owner.
+		if (gea_display_begin_frame) gea_display_begin_frame();
 		gea::platform::display::Display::applyPendingInternalReserve();
 #if GEA_EMBEDDED_FRAME_SCHEDULER_PERF_LOG
 		// These per-frame stat accumulators are only WRITTEN when perf is on (raf
@@ -735,6 +745,7 @@ public:
 		frameInProgress_.store(false, std::memory_order_release);
 		setFrameStage(FrameStage::Idle);
 		const int64_t frameDoneUs = esp_timer_get_time();
+		completedFrames.fetch_add(1, std::memory_order_relaxed);
 #if (GEA_EMBEDDED_DISPLAY_CO5300_PRESENT_CS_HELD_STREAM && !GEA_NATIVE_DEBUGGER) || GEA_EMBEDDED_DISPLAY_COHERENT_BANDS
 		// An edge during the synchronous DMA drain is still usable within
 		// the extra scanline lead. Only admit an edge newer than this frame.

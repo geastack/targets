@@ -73,6 +73,12 @@
 #include "ui/dirty_regions.h"
 #include "ui/tree_internal.h"
 #include "ui/tree_state.h"
+#if GEA_EMBEDDED_GEAPP_HOST && !GEA_EMBEDDED_DISPLAY_BANDED_UI && GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT && GEA_EMBEDDED_DISPLAY_CO5300_FRAMEBUFFER_CS_HELD_STREAM
+#include "display_underlay.h"
+#define GEA_UPLOAD_UNDERLAY 1
+#else
+#define GEA_UPLOAD_UNDERLAY 0
+#endif
 
 #if GEA_BOARD_PREPARE_DISPLAY_PANEL
 namespace gea::platform::board
@@ -825,21 +831,28 @@ namespace gea::platform::esp32::display
 
     void flushStatsRead(int64_t *totalUs, int *callCount, int *pixelCount) const
     {
+      const auto stats = flushPerfStatsRead();
       if (totalUs)
-        *totalUs = flushStats_.totalUs;
+        *totalUs = stats.totalUs;
       if (callCount)
-        *callCount = flushStats_.callCount;
+        *callCount = stats.callCount;
       if (pixelCount)
-        *pixelCount = flushStats_.pixelCount;
+        *pixelCount = stats.pixelCount;
     }
 
     platform_display::DisplayFlushPerfStats flushPerfStatsRead() const
     {
+#if GEA_UPLOAD_UNDERLAY
+      if (uploadingUnderlay_.load(std::memory_order_acquire)) return {};
+#endif
       return flushStats_;
     }
 
     void flushStatsReset()
     {
+#if GEA_UPLOAD_UNDERLAY
+      if (uploadingUnderlay_.load(std::memory_order_acquire)) return;
+#endif
       flushStats_ = {};
     }
 
@@ -901,11 +914,11 @@ namespace gea::platform::esp32::display
       };
     }
 
-    void resetClip() { replayCanvas().resetClip(); }
+    void resetClip() { (onWorkerCore() ? workerCanvas_ : canvas_).resetClip(); }
     void pushClip(int x, int y, int w, int h) { replayCanvas().pushClip(x, y, w, h); }
     void popClip() { replayCanvas().popClip(); }
     void clip(int *x0, int *y0, int *x1, int *y1) { replayCanvas().currentClip(x0, y0, x1, y1); }
-    void setAlpha(std::uint8_t alpha) { replayCanvas().setGlobalAlpha(alpha); }
+    void setAlpha(std::uint8_t alpha) { (onWorkerCore() ? workerCanvas_ : canvas_).setGlobalAlpha(alpha); }
     std::uint8_t alpha() const { return onWorkerCore() ? workerCanvas_.globalAlpha() : canvas_.globalAlpha(); }
 
     // Coarse parallel replay: the renderer offloads the bottom row-band to a worker
@@ -923,7 +936,39 @@ namespace gea::platform::esp32::display
       return !gea::embedded::ui::gSnapshotRasterActive &&
              renderCoreId_ >= 0 && xPortGetCoreID() != renderCoreId_;
     }
-    gea::framework::graphics::Canvas &replayCanvas() { return onWorkerCore() ? workerCanvas_ : canvas_; }
+#if GEA_UPLOAD_UNDERLAY
+    gea::framework::graphics::Canvas *stateCanvas() { return &canvas_; }
+
+    // A synchronous update between swaps can leave any row stale. Restore
+    // everything except rows the engine promises to repaint in full. The
+    // panel and this repair both read the immutable front buffer.
+    void prepareUnderlay(const platform_display::DisplayFlushRect *rects, int count)
+    {
+      if (!underlayStale_) return;
+      const auto restore = [&](int first, int end) {
+        if (first >= end) return;
+        const auto offset = first * kFramebufferStridePx;
+        std::memcpy(frameBuffer_ + offset, presentBuffer_ + offset,
+                    (end - first) * kFramebufferStridePx * sizeof(std::uint16_t));
+      };
+      constexpr int height = platform_display::kHeight;
+      if (count == 1 && rects[0].x0 == 0 && rects[0].x1 == platform_display::kWidth - 1 &&
+          rects[0].y0 >= 0 && rects[0].y0 <= rects[0].y1 && rects[0].y1 < height) {
+        restore(0, rects[0].y0);
+        restore(rects[0].y1 + 1, height);
+      } else {
+        restore(0, height);
+      }
+      underlayStale_ = false;
+    }
+#endif
+    gea::framework::graphics::Canvas &replayCanvas()
+    {
+#if GEA_UPLOAD_UNDERLAY
+      if (underlayStale_ && onFrameTask()) prepareUnderlay(nullptr, 0);
+#endif
+      return onWorkerCore() ? workerCanvas_ : canvas_;
+    }
     void setRenderCore(int core) { renderCoreId_ = core; }
     // After a parallel band-replay joins, fold the worker canvas's dirty rects into
     // the primary so the flush (which reads canvas_) transmits both bands. These are
@@ -2731,6 +2776,28 @@ namespace gea::platform::esp32::display
       }
 #endif
       bool ok = true;
+#if GEA_UPLOAD_UNDERLAY
+      // Only a composited, opaque 3D surface can defer this transfer.
+      // The next repaint repairs retained rows outside its damage.
+      if (n == 1 && !raster && !underlayStale_ && onFrameTask() && !softwareLandscapeActive() &&
+          win[0].x0 == 0 && win[0].x1 == platform_display::kWidth - 1 &&
+          win[0].y1 - win[0].y0 >= platform_display::kHeight / 2 &&
+          gea::framework::display::Underlay::covers(0, 0, platform_display::kWidth - 1, platform_display::kHeight - 1) &&
+          presentAsyncReady(false, true))
+      {
+        const auto r = win[0];
+        canvas_.resetDirty();
+        addPresentDamageRect(r.x0, r.y0, r.x1, r.y1);
+        std::swap(frameBuffer_, presentBuffer_);
+        rebindCanvasToFramebuffer();
+        underlayStale_ = true;
+        presentJob_ = r;
+        presentBusy_.store(true, std::memory_order_release);
+        uploadingUnderlay_.store(true, std::memory_order_release);
+        xTaskNotifyGive(presentTask_);
+        return;
+      }
+#endif
       const bool streamGate = !retained && raster && streamVsync_ && !vsyncEnabled_ && n > 0;
       if (streamGate)
         streamVsyncGate();
@@ -3972,6 +4039,11 @@ namespace gea::platform::esp32::display
 #if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT
       // Only while presenting asynchronously: a synchronous flush sends
       // frameBuffer_, and presentBuffer_ keeps the last async frame.
+#if GEA_UPLOAD_UNDERLAY
+      if (presented && underlayStale_)
+        source = presentBuffer_;
+      else
+#endif
       if (presented && presentTask_ && lastUploadSwapped_ && presentAsyncOn_.load(std::memory_order_acquire))
       {
         waitPresentIdleUnlessPresenter();
@@ -4026,6 +4098,11 @@ namespace gea::platform::esp32::display
 #if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT
       // Only while presenting asynchronously: a synchronous flush sends
       // frameBuffer_, and presentBuffer_ keeps the last async frame.
+#if GEA_UPLOAD_UNDERLAY
+      if (presented && underlayStale_)
+        source = presentBuffer_;
+      else
+#endif
       if (presented && presentTask_ && lastUploadSwapped_ && presentAsyncOn_.load(std::memory_order_acquire))
       {
         waitPresentIdleUnlessPresenter();
@@ -4478,6 +4555,18 @@ namespace gea::platform::esp32::display
       for (;;)
       {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+#if GEA_UPLOAD_UNDERLAY
+        if (self->uploadingUnderlay_.load(std::memory_order_acquire)) {
+          const auto r = self->presentJob_;
+          if (!self->flushFramebufferRectFrom(self->presentBuffer_, r.x0, r.y0, r.x1, r.y1, true, true, false))
+            ESP_LOGW(kTag, "underlay upload failed");
+          self->presentDone_.fetch_add(1, std::memory_order_release);
+          self->uploadingUnderlay_.store(false, std::memory_order_release);
+          self->presentBusy_.store(false, std::memory_order_release);
+          xSemaphoreGive(self->presentIdle_);
+          continue;
+        }
+#endif
 #if !GEA_EMBEDDED_DISPLAY_LAYER_CACHE
         if (self->circleBatch_) {
           self->circleBatch_ = false;
@@ -4796,6 +4885,9 @@ namespace gea::platform::esp32::display
     // up again.
     void releaseAsyncPresent()
     {
+#if GEA_UPLOAD_UNDERLAY
+      prepareUnderlay(nullptr, 0);
+#endif
       waitPresentIdleUnlessPresenter();
 #if GEA_EMBEDDED_DISPLAY_ASYNC_PRESENT && GEA_EMBEDDED_DISPLAY_LAYER_CACHE
       releaseLayers();
@@ -4949,7 +5041,7 @@ namespace gea::platform::esp32::display
 
     // Lazily sets up the second buffer and the present task. False (and the
     // synchronous path for good) when either cannot be had.
-    bool presentAsyncReady(bool streaming = false)
+    bool presentAsyncReady(bool streaming = false, [[maybe_unused]] bool underlay = false)
     {
       if (presentTask_)
         return true;
@@ -4976,7 +5068,13 @@ namespace gea::platform::esp32::display
       // runs during the slot wait, leaving the other core to the simulation.
       const UBaseType_t priority = std::min<UBaseType_t>(uxTaskPriorityGet(nullptr) + (streaming ? 1 : 0), configMAX_PRIORITIES - 1);
       const BaseType_t core = streaming ? xPortGetCoreID() : tskNO_AFFINITY;
-      BaseType_t created = xTaskCreatePinnedToCore(presentTaskEntry, "gea_present", stackBytes, this, priority, &task, core);
+      // A retained renderer already owns internal raster bands and a build
+      // task. Leave the remaining DMA memory available to the system.
+      BaseType_t created = pdFAIL;
+#if CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY
+      if (!underlay)
+#endif
+        created = xTaskCreatePinnedToCore(presentTaskEntry, "gea_present", stackBytes, this, priority, &task, core);
 #if CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY
       if (created != pdPASS) { externalPresenter_ = true; created = xTaskCreatePinnedToCoreWithCaps(presentTaskEntry, "gea_present", stackBytes, this, priority, &task, core, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
       }
@@ -8289,6 +8387,10 @@ namespace gea::platform::esp32::display
     bool backdropDrawHasImage_ = false;  // this frame's draw buffer holds its backdrop image
     async_memcpy_handle_t presentMcp_ = nullptr;  // GDMA for the backdrop copy
     SemaphoreHandle_t presentMcpDone_ = nullptr;
+#if GEA_UPLOAD_UNDERLAY
+    std::atomic<bool> underlayStale_{false};
+    std::atomic<bool> uploadingUnderlay_{false};
+#endif
     std::atomic<bool> presentKeep_{false};       // a capture is reading presentBuffer_
     std::atomic<bool> presentAsyncOn_{true};     // setAsyncPresent; off = synchronous flush
     std::atomic<std::uint32_t> presentDone_{0};  // presents finished
@@ -8556,6 +8658,20 @@ void platform_display::Display::vsyncWaitForFrame() { DisplayBackend::instance()
 void platform_display::Display::setFlushConfig(int chunkRows, int queueDepth) { DisplayBackend::instance().setFlushConfig(chunkRows, queueDepth); }
 void platform_display::Display::setPresentScale(int scale) { DisplayBackend::instance().setPresentScale(scale); }
 void platform_display::Display::reserveInternal(std::size_t bytes) { DisplayBackend::instance().reserveInternal(bytes); }
+#if GEA_UPLOAD_UNDERLAY
+extern "C" void gea_display_prepare_repaint(const platform_display::DisplayFlushRect *rects, int count)
+{
+  DisplayBackend::instance().prepareUnderlay(rects, count);
+}
+extern "C" gea::framework::graphics::Canvas *gea_display_state_canvas()
+{
+  return DisplayBackend::instance().stateCanvas();
+}
+#endif
+extern "C" void gea_display_begin_frame()
+{
+  DisplayBackend::instance().noteFrameTask();
+}
 void platform_display::Display::applyPendingInternalReserve()
 {
   // Wi-Fi can also be enabled from the USB command task. It must not
@@ -8616,8 +8732,7 @@ void platform_display::Display::print(const char *text) { DisplayBackend::instan
 bool platform_display::Display::init() { return DisplayBackend::instance().init() == ESP_OK; }
 bool platform_display::Display::start()
 {
-  // Runtime::boot and Runtime::run may use different tasks. The latter
-  // starts the display and owns frame dispatch from this point forward.
+  // Own synchronous initialization until the scheduler takes over.
   DisplayBackend::instance().noteFrameTask();
   return DisplayBackend::instance().start() == ESP_OK;
 }

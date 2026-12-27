@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <mutex>
 
 namespace {
@@ -47,8 +48,23 @@ aec_handle_t *createAecOutsideLpRam(aec_config_t *config) {
 }
 constexpr uint32_t kMaxFrame = 512, kDmaFrames = 240, kCaptureRing = 1024;
 portMUX_TYPE dmaMux = portMUX_INITIALIZER_UNLOCKED;
-int16_t dmaMic[kCaptureRing]{}, dmaMic2[kCaptureRing]{}, dmaRef[kCaptureRing]{};
-int16_t previousMic[kDmaFrames]{}, latestTx[kDmaFrames]{}, captureRef[320]{}, captureMic2[320]{};
+// Keep ISR buffers in internal RAM, but only while capture is active.
+// The caller holds aecMutex for setup/teardown. dmaMux protects publication
+// to the I2S callbacks, which never allocate or free storage.
+struct CaptureBuffers {
+  int16_t dmaMic[kCaptureRing], dmaRef[kCaptureRing];
+  int16_t previousMic[kDmaFrames], latestTx[kDmaFrames], captureRef[320];
+};
+struct SecondChannel {
+  int16_t dmaMic2[kCaptureRing], captureMic2[320];
+};
+CaptureBuffers *buffers = nullptr;
+SecondChannel *second = nullptr;
+template<class T>
+auto captureStorage(bool needed = true) {
+  return std::unique_ptr<T, decltype(&heap_caps_free)>(
+      needed ? static_cast<T *>(heap_caps_malloc(sizeof(T), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)) : nullptr, &heap_caps_free);
+}
 uint32_t dmaWritten = 0, dmaRead = 0, dmaDrops = 0;
 bool dmaActive = false, previousMicReady = false;
 bool hardwareReference = false;
@@ -168,6 +184,10 @@ bool geaAudioAecStart(bool useHardwareReference, float gain, bool aggressiveNlp,
   if (!std::isfinite(gain) || gain <= 0 || inputMicrophones < 1 || inputMicrophones > 2 ||
       (inputMicrophones == 2 && !useHardwareReference))
     return false;
+  auto primary = captureStorage<CaptureBuffers>();
+  auto extra = captureStorage<SecondChannel>(inputMicrophones == 2);
+  if (!primary || (inputMicrophones == 2 && !extra))
+    return false;
   scratch = static_cast<int16_t *>(heap_caps_aligned_alloc(
       16, (7 * kMaxFrame + 2 * kAgcFrame) * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
   if (!scratch) {
@@ -258,10 +278,12 @@ bool geaAudioAecStart(bool useHardwareReference, float gain, bool aggressiveNlp,
   gainFailed = false;
   fill = 0;
   portENTER_CRITICAL(&dmaMux);
+  buffers = primary.release();
+  second = extra.release();
   dmaWritten = dmaRead = dmaDrops = 0;
   previousMicReady = false;
   hardwareReference = useHardwareReference;
-  std::memset(latestTx, 0, sizeof(latestTx));
+  std::memset(buffers->latestTx, 0, sizeof(buffers->latestTx));
   dmaActive = true;
   portEXIT_CRITICAL(&dmaMux);
   rawEnergy = cleanEnergy = linearEnergy = refEnergy = totalSamples = 0;
@@ -296,6 +318,10 @@ void geaAudioAecStop() {
   portENTER_CRITICAL(&dmaMux);
   dmaActive = false;
   portEXIT_CRITICAL(&dmaMux);
+  heap_caps_free(buffers);
+  heap_caps_free(second);
+  buffers = nullptr;
+  second = nullptr;
   if (aec) {
     aec_destroy(aec);
     aec = nullptr;
@@ -320,10 +346,10 @@ void geaAudioAecStop() {
 void geaAudioAecReference(const int16_t *pcm, size_t count) {
   portENTER_CRITICAL_ISR(&dmaMux);
   if (dmaActive && count == kDmaFrames)
-    std::memcpy(latestTx, pcm, sizeof(latestTx));
+    std::memcpy(buffers->latestTx, pcm, sizeof(buffers->latestTx));
   else if (dmaActive && count == kDmaFrames * 2) {
     for (size_t i = 0; i < kDmaFrames; ++i)
-      latestTx[i] = int16_t((int32_t(pcm[i * 2]) + pcm[i * 2 + 1]) / 2);
+      buffers->latestTx[i] = int16_t((int32_t(pcm[i * 2]) + pcm[i * 2 + 1]) / 2);
   }
   portEXIT_CRITICAL_ISR(&dmaMux);
 }
@@ -340,10 +366,10 @@ void geaAudioAecReceive(const int16_t *stereo, size_t count) {
       }
       for (size_t i = 0; i < kDmaFrames; ++i) {
         // ES7210 slots are MIC1, speaker reference, MIC2.
-        dmaMic[(dmaWritten + i) % kCaptureRing] = stereo[i * stride];
-        dmaRef[(dmaWritten + i) % kCaptureRing] = stereo[i * stride + 1];
+        buffers->dmaMic[(dmaWritten + i) % kCaptureRing] = stereo[i * stride];
+        buffers->dmaRef[(dmaWritten + i) % kCaptureRing] = stereo[i * stride + 1];
         if (microphoneCount == 2)
-          dmaMic2[(dmaWritten + i) % kCaptureRing] = stereo[i * stride + 2];
+          second->dmaMic2[(dmaWritten + i) % kCaptureRing] = stereo[i * stride + 2];
       }
       dmaWritten += kDmaFrames;
       portEXIT_CRITICAL_ISR(&dmaMux);
@@ -355,13 +381,13 @@ void geaAudioAecReceive(const int16_t *stereo, size_t count) {
         ++dmaDrops;
       }
       for (size_t i = 0; i < kDmaFrames; ++i) {
-        dmaMic[(dmaWritten + i) % kCaptureRing] = previousMic[i];
-        dmaRef[(dmaWritten + i) % kCaptureRing] = latestTx[i];
+        buffers->dmaMic[(dmaWritten + i) % kCaptureRing] = buffers->previousMic[i];
+        buffers->dmaRef[(dmaWritten + i) % kCaptureRing] = buffers->latestTx[i];
       }
       dmaWritten += kDmaFrames;
     }
     for (size_t i = 0; i < kDmaFrames; ++i)
-      previousMic[i] = stereo[i * 2];
+      buffers->previousMic[i] = stereo[i * 2];
     previousMicReady = true;
   }
   portEXIT_CRITICAL_ISR(&dmaMux);
@@ -373,10 +399,10 @@ bool geaAudioAecRead(int16_t *pcm, size_t count) {
   const bool ready = dmaActive && dmaWritten - dmaRead >= count;
   if (ready) {
     for (size_t i = 0; i < count; ++i) {
-      pcm[i] = dmaMic[(dmaRead + i) % kCaptureRing];
-      captureRef[i] = dmaRef[(dmaRead + i) % kCaptureRing];
+      pcm[i] = buffers->dmaMic[(dmaRead + i) % kCaptureRing];
+      buffers->captureRef[i] = buffers->dmaRef[(dmaRead + i) % kCaptureRing];
       if (microphoneCount == 2)
-        captureMic2[i] = dmaMic2[(dmaRead + i) % kCaptureRing];
+        second->captureMic2[i] = second->dmaMic2[(dmaRead + i) % kCaptureRing];
     }
     dmaRead += count;
   }
@@ -396,8 +422,8 @@ size_t geaAudioAecProcess(const int16_t *pcm, size_t count,
     if (captureRunning && captureFrames < captureCapacity) {
       if (!captureFrames) captureStartedUs = esp_timer_get_time();
       experimentCapture[captureFrames * 3] = pcm[i];
-      experimentCapture[captureFrames * 3 + 1] = microphoneCount == 2 ? captureMic2[i] : 0;
-      experimentCapture[captureFrames * 3 + 2] = captureRef[i];
+      experimentCapture[captureFrames * 3 + 1] = microphoneCount == 2 ? second->captureMic2[i] : 0;
+      experimentCapture[captureFrames * 3 + 2] = buffers->captureRef[i];
       if (++captureFrames == captureCapacity) {
         captureRunning = false;
         portENTER_CRITICAL(&dmaMux);
@@ -410,13 +436,13 @@ size_t geaAudioAecProcess(const int16_t *pcm, size_t count,
     // before cancellation so one AEC models their combined speaker echo path.
     // Averaging avoids doubling amplitude and retains the single-channel CPU cost.
     mic[fill] = microphoneCount == 2
-        ? int16_t((int32_t(pcm[i]) + captureMic2[i]) / 2) : pcm[i];
+        ? int16_t((int32_t(pcm[i]) + second->captureMic2[i]) / 2) : pcm[i];
 #if GEA_AUDIO_EXPERIMENT
     if (microphoneCount == 2 && experimentMic == 1) mic[fill] = pcm[i];
-    if (microphoneCount == 2 && experimentMic == 2) mic[fill] = captureMic2[i];
+    if (microphoneCount == 2 && experimentMic == 2) mic[fill] = second->captureMic2[i];
 #endif
-    if (microphoneCount == 2) secondMicFrame[fill] = captureMic2[i];
-    ref[fill] = captureRef[i];
+    if (microphoneCount == 2) secondMicFrame[fill] = second->captureMic2[i];
+    ref[fill] = buffers->captureRef[i];
     if (++fill == frameSize) {
       uint64_t frameReferenceEnergy = 0;
       for (size_t j = 0; j < frameSize; ++j) {

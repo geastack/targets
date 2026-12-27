@@ -28,6 +28,7 @@
 
 extern "C" uint32_t gea_display_completed_chunks() __attribute__((weak));
 extern "C" bool gea_display_wait_for_uploads() __attribute__((weak));
+extern "C" unsigned gea_completed_frames() __attribute__((weak));
 extern "C" bool gea_frame_capture_boundary_ready() __attribute__((weak));
 #include "services/app_state.h"
 #include "memory_config.h"
@@ -3260,6 +3261,14 @@ void handleCommand(char *line, CommandSource source)
 		int detect = 0, kick = 0, strips = 0, wait = 0, interior = 0;
 		Display::landPanDebug(&detect, &kick, &strips, &wait, &interior);
 		std::printf("GEADEV:LANDPAN detectUs=%d kickUs=%d stripUs=%d waitUs=%d interiorUs=%d\n", detect, kick, strips, wait, interior);
+	} else if (tokenEquals(command, "CADENCE")) {
+		// Sample twice for scheduler FPS without polling once per frame.
+		if (gea_completed_frames)
+			std::printf("GEADEV:CADENCE us=%lld frames=%u chunks=%u\n",
+			            static_cast<long long>(esp_timer_get_time()), gea_completed_frames(),
+			            unsigned(gea_display_completed_chunks ? gea_display_completed_chunks() : 0));
+		else
+			std::puts("GEADEV:CADENCE unavailable");
 	} else if (tokenEquals(command, "FLUSHSTATS")) {
 		using gea::platform::display::Display;
 		const auto stats = Display::flushPerfStatsRead();
