@@ -571,7 +571,11 @@ namespace gea::platform::esp32::display
 #define GEA_EMBEDDED_DISPLAY_LANDSCAPE_COLUMN_WINDOWS 0
 #endif
   std::size_t g_flushBudgetBytes = kFlushBufferMaxBytes;
-  volatile bool g_flushBudgetDirty = false;
+  bool g_flushBudgetDirty = false;
+  // Only the frame task can read live staging state. Radio workers and
+  // USB control publish the latest request, including a zero-byte release.
+  constexpr std::size_t kNoFlushRequest = static_cast<std::size_t>(-1);
+  std::atomic<std::size_t> g_pendingFlushRequest{kNoFlushRequest};
 #if GEA_EMBEDDED_DISPLAY_FLUSH_POOL_BYTES > 0
   // Pre-reserved flush pool (see memory_config.h). A static .bss array:
   // internal DRAM is DMA-capable on this chip and a static reservation is
@@ -1551,6 +1555,14 @@ namespace gea::platform::esp32::display
     // reserveInternal(0) releases the reservation (staging grows back).
     void reserveInternal(std::size_t bytes)
     {
+      g_pendingFlushRequest.store(bytes);
+      if (onFrameTask()) consumeFlushRequest();
+    }
+
+    void consumeFlushRequest()
+    {
+      const auto bytes = g_pendingFlushRequest.exchange(kNoFlushRequest);
+      if (bytes == kNoFlushRequest) return;
       // Reserve against the RAM the staging actually holds, not the compile-time
       // cap: an app-configured pipeline (weather's 36-row/2-deep = 59 KB) sits far
       // below kFlushBufferMaxBytes, so a budget of (max - bytes) can be ABOVE the
@@ -1609,7 +1621,6 @@ namespace gea::platform::esp32::display
 
     void serveLoans()
     {
-      noteFrameTask();
       loans_.serve([this](std::size_t bytes) { return lendHere(bytes); }, [this](void *block) { takeBackHere(block); });
     }
 
@@ -1694,6 +1705,8 @@ namespace gea::platform::esp32::display
     // bring-up reserve would never free its internal RAM -> esp_wifi_init NO_MEM.
     void applyReservation()
     {
+      if (!onFrameTask()) return;
+      consumeFlushRequest();
       if (!g_flushBudgetDirty)
         return;
       g_flushBudgetDirty = false;
@@ -8545,6 +8558,9 @@ void platform_display::Display::setPresentScale(int scale) { DisplayBackend::ins
 void platform_display::Display::reserveInternal(std::size_t bytes) { DisplayBackend::instance().reserveInternal(bytes); }
 void platform_display::Display::applyPendingInternalReserve()
 {
+  // Wi-Fi can also be enabled from the USB command task. It must not
+  // claim frame ownership or retire a semaphore another task is polling.
+  if (!DisplayBackend::instance().onFrameTask()) return;
   DisplayBackend::instance().serveLoans();
   DisplayBackend::instance().applyReservation();
 }
@@ -8598,7 +8614,13 @@ void platform_display::Display::clear() { DisplayBackend::instance().clear(); }
 void platform_display::Display::clearNoFlush() { DisplayBackend::instance().clearNoFlush(); }
 void platform_display::Display::print(const char *text) { DisplayBackend::instance().print(text); }
 bool platform_display::Display::init() { return DisplayBackend::instance().init() == ESP_OK; }
-bool platform_display::Display::start() { return DisplayBackend::instance().start() == ESP_OK; }
+bool platform_display::Display::start()
+{
+  // Runtime::boot and Runtime::run may use different tasks. The latter
+  // starts the display and owns frame dispatch from this point forward.
+  DisplayBackend::instance().noteFrameTask();
+  return DisplayBackend::instance().start() == ESP_OK;
+}
 gea::framework::graphics::Canvas *platform_display::Display::canvas() { return DisplayBackend::instance().canvas(); }
 bool platform_display::Display::copySnapshotRgb565(std::uint16_t *dst, int pixelCapacity, int *width, int *height, bool presented) { return DisplayBackend::instance().copySnapshotRgb565(dst, pixelCapacity, width, height, presented); }
 int platform_display::Display::countNonBlackPixels(bool presented) { return DisplayBackend::instance().countNonBlackPixels(presented); }
