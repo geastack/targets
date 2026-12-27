@@ -41,6 +41,7 @@
 #include "esp_netif.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
+#include "esp_wifi_default.h"
 #if GEA_EMBEDDED_EXTCONN_WIRELESS
 // The board's radio is a plain ESP32 on SDIO driven by esp-extconn: the host
 // runs the whole WiFi stack (ESP_HOST_WIFI_ENABLED) and the coprocessor is
@@ -81,10 +82,10 @@ public:
   }
 
   bool init() override {
-    // init() may be re-entered after a failed esp_wifi_init (the bring-up
-    // worker retries); only create what a previous attempt didn't leave behind.
     if (!eventGroup_)
       eventGroup_ = xEventGroupCreate();
+    if (!eventGroup_)
+      return startupFailed("event group", ESP_ERR_NO_MEM);
     // Keep credentials set via configure(); fall back to the build-time
     // defaults only when none were provided before this (deferred) bring-up.
     if (ssid_[0] == '\0') {
@@ -93,32 +94,50 @@ public:
                     GEA_EMBEDDED_WIFI_PASSWORD);
     }
 
-    ESP_ERROR_CHECK(esp_netif_init());
-    // The default event loop may already exist when WiFi is brought up lazily
-    // after boot; tolerate ESP_ERR_INVALID_STATE rather than aborting.
-    {
-      const esp_err_t loopErr = esp_event_loop_create_default();
-      if (loopErr != ESP_OK && loopErr != ESP_ERR_INVALID_STATE)
-        ESP_ERROR_CHECK(loopErr);
+    esp_err_t err = esp_netif_init();
+    if (err != ESP_OK)
+      return startupFailed("network stack", err);
+    err = esp_event_loop_create_default();
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE)
+      return startupFailed("event loop", err);
+
+    // IDF's default station helper asserts on allocation failure and aborts
+    // on attachment errors. A saved Wi-Fi preference must never prevent boot.
+    if (!netif_) {
+      esp_netif_config_t config = ESP_NETIF_DEFAULT_WIFI_STA();
+      netif_ = esp_netif_new(&config);
+      if (!netif_)
+        return startupFailed("station interface", ESP_ERR_NO_MEM);
+      err = esp_netif_attach_wifi_station(netif_);
+      if (err != ESP_OK)
+        return startupFailed("station attachment", err);
+      err = esp_wifi_set_default_wifi_sta_handlers();
+      if (err != ESP_OK)
+        return startupFailed("station handlers", err);
     }
-    if (!netif_)
-      netif_ = esp_netif_create_default_wifi_sta();
 
     if (!initializeRadio())
-      return false;
+      return startupFailed("radio", static_cast<esp_err_t>(debugLastError_.load()));
 
-    ESP_ERROR_CHECK(esp_event_handler_instance_register(
+    err = esp_event_handler_instance_register(
         WIFI_EVENT, ESP_EVENT_ANY_ID, &WifiStation::eventHandler, this,
-        &evtAnyId_));
-    ESP_ERROR_CHECK(esp_event_handler_instance_register(
+        &evtAnyId_);
+    if (err != ESP_OK)
+      return startupFailed("Wi-Fi events", err);
+    err = esp_event_handler_instance_register(
         IP_EVENT, IP_EVENT_STA_GOT_IP, &WifiStation::eventHandler, this,
-        &evtGotIp_));
+        &evtGotIp_);
+    if (err != ESP_OK)
+      return startupFailed("IP events", err);
 
     wifi_config_t wifiConfig = {};
     setCredentials(&wifiConfig, ssid_, password_);
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifiConfig));
-    ESP_ERROR_CHECK(esp_wifi_start());
+    if ((err = esp_wifi_set_mode(WIFI_MODE_STA)) != ESP_OK)
+      return startupFailed("station mode", err);
+    if ((err = esp_wifi_set_config(WIFI_IF_STA, &wifiConfig)) != ESP_OK)
+      return startupFailed("station configuration", err);
+    if ((err = esp_wifi_start()) != ESP_OK)
+      return startupFailed("station start", err);
     started_ = true;
     // Disable modem power-save. The default WIFI_PS_MIN_MODEM sleeps the radio
     // between DTIM beacons; over a sustained multi-minute TLS upload the link
@@ -168,27 +187,7 @@ public:
       // event group) so a later re-enable (ensureBringUp -> init()) re-creates
       // everything cleanly with no double-register/double-create.
       ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_deinit());
-      if (evtAnyId_) {
-        esp_event_handler_instance_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID,
-                                              evtAnyId_);
-        evtAnyId_ = nullptr;
-      }
-      if (evtGotIp_) {
-        esp_event_handler_instance_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP,
-                                              evtGotIp_);
-        evtGotIp_ = nullptr;
-      }
-      if (netif_) {
-        esp_netif_destroy_default_wifi(netif_);
-        netif_ = nullptr;
-      }
-      if (eventGroup_) {
-        vEventGroupDelete(eventGroup_);
-        eventGroup_ = nullptr;
-      }
-      started_ = false;
-      initialized_ = false;
-      resetConnection();
+      clearStation();
       // Release the staging-budget reservation so the display grows its
       // staging buffers back now that WiFi's internal RAM is freed.
       gea::platform::display::Display::reserveInternal(0);
@@ -571,6 +570,44 @@ private:
     }
   }
 
+  // Safe at every failed init step. A later manual enable starts clean.
+  bool startupFailed(const char *step, esp_err_t err) {
+    ESP_LOGE(kTag, "%s failed (%s), continuing without Wi-Fi", step, esp_err_to_name(err));
+    debugLastError_.store(static_cast<int>(err), std::memory_order_relaxed);
+    debugState_.store(4, std::memory_order_relaxed);
+    enabled_ = false;
+    scanPending_ = false;
+    connectAfterScan_ = false;
+    if (initialized_)
+      ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_deinit());
+    clearStation();
+    return false;
+  }
+
+  void clearStation() {
+    if (evtAnyId_) {
+      esp_event_handler_instance_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID,
+                                            evtAnyId_);
+      evtAnyId_ = nullptr;
+    }
+    if (evtGotIp_) {
+      esp_event_handler_instance_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP,
+                                            evtGotIp_);
+      evtGotIp_ = nullptr;
+    }
+    if (netif_) {
+      esp_netif_destroy_default_wifi(netif_);
+      netif_ = nullptr;
+    }
+    if (eventGroup_) {
+      vEventGroupDelete(eventGroup_);
+      eventGroup_ = nullptr;
+    }
+    started_ = false;
+    initialized_ = false;
+    resetConnection();
+  }
+
   void resetConnection() {
     connected_ = false;
     rssi_ = 0;
@@ -768,6 +805,9 @@ private:
           .skip_unhandled_events = true,
       };
       if (esp_timer_create(&args, &bringUpRetryTimer_) != ESP_OK) {
+        bringUpDeferred_ = false;
+        enabled_ = false;
+        gea::platform::display::Display::reserveInternal(0);
         ESP_LOGE(kTag, "wifi bring-up retry timer create failed");
         return;
       }
@@ -777,7 +817,12 @@ private:
       // or reaches its bounded timeout. A one-shot timer cannot safely rely on
       // re-arming itself while its callback is still considered active: the
       // active check can suppress the re-arm after the very first tick.
-      esp_timer_start_periodic(bringUpRetryTimer_, 50 * 1000);
+      if (esp_timer_start_periodic(bringUpRetryTimer_, 50 * 1000) != ESP_OK) {
+        bringUpDeferred_ = false;
+        enabled_ = false;
+        gea::platform::display::Display::reserveInternal(0);
+        ESP_LOGE(kTag, "wifi bring-up retry timer start failed");
+      }
     }
   }
 
@@ -807,6 +852,7 @@ private:
         esp_timer_stop(bringUpRetryTimer_);
       }
       bringUpDeferred_ = false;
+      enabled_ = false;
       gea::platform::display::Display::reserveInternal(0);
       ESP_LOGE(kTag, "wifi bring-up worker create failed after staging shrink; "
                      "WiFi unavailable");

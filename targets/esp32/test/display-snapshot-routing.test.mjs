@@ -153,6 +153,16 @@ int main() {
     assert(backend.workerCanvas_.pixels == framebuffer);
     currentCore = renderCore;
     assert(backend.canvas() == &backend.canvas_);
+
+    // A fused flush can bind either core to a DMA strip. The next app's
+    // unpinned mount must see the full framebuffer on both cores.
+    for (int core = 0; core < 2; ++core) {
+      currentCore = core;
+      backend.canvas()->bindPixels(snapshot, 4, 2, 4);
+      backend.rebindCanvasToFramebuffer();
+      assert(backend.canvas_.pixels == framebuffer);
+      assert(backend.workerCanvas_.pixels == framebuffer);
+    }
   }
 }
 `

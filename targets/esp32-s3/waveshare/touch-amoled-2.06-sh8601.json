@@ -15,6 +15,7 @@
       "interface": "qspi",
       "width": 410,
       "height": 502,
+      "corners": 114,
       "spiHost": "spi2",
       "pins": {
         "cs": 12,

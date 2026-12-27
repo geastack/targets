@@ -174,6 +174,23 @@ gea::framework::RuntimeOptions runtimeOptions()
 	return options;
 }
 
+#if GEA_EMBEDDED_FULL_BOOT_SERVICES
+// Home's controls need ~24 KiB of internal stacks. They can wait for the
+// handoff to the PSRAM loop, unlike flash, the radios and the display.
+#if GEA_EMBEDDED_RUNTIME_TASK_STACK_BYTES && GEA_EMBEDDED_RUNTIME_TASK_STACK_EXTERNAL && !GEA_EMBEDDED_NO_DISPLAY && GEA_EMBEDDED_GEAPP_HOST
+constexpr bool kDeferControls = true;
+#else
+constexpr bool kDeferControls = false;
+#endif
+
+void startControls()
+{
+	gea::platform::esp32::services::startDeviceControlTask();
+	gea::platform::esp32::apps::startLauncherButtonTask();
+	gea::platform::esp32::buttons::start();
+}
+#endif
+
 void runRuntime()
 {
 	gea::framework::Runtime::run(runtimeOptions());
@@ -182,6 +199,17 @@ void runRuntime()
 #if GEA_EMBEDDED_RUNTIME_TASK_STACK_BYTES
 void runtimeTask(void *)
 {
+#if GEA_EMBEDDED_FULL_BOOT_SERVICES
+	if (kDeferControls) {
+		// This task preempts app_main on the same core. Block for a full
+		// tick so main can return and the idle task can reclaim its stack.
+		vTaskDelay(2);
+		startControls();
+#if GEA_EMBEDDED_HEAP_DIAGNOSTICS_LOG
+		logHeapProbe("runtime:after_controls");
+#endif
+	}
+#endif
 	ESP_LOGI(kTag, "Gea runtime task started stack=%d %s hwm=%u", kRuntimeTaskStackBytes,
 		GEA_EMBEDDED_RUNTIME_TASK_STACK_EXTERNAL ? "external" : "internal",
 		static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
@@ -214,6 +242,14 @@ extern "C" void app_main(void)
 	gea::platform::rtc::restoreSystemTime();
 #endif
 #if GEA_EMBEDDED_FULL_BOOT_SERVICES
+#if GEA_EMBEDDED_HEAP_DIAGNOSTICS_LOG
+	logHeapProbe("app_main:entry");
+#endif
+	// Reserve the SD host's DMA descriptors before the radios and display.
+	gea::platform::storage::installSdCardFileCache();
+#if GEA_EMBEDDED_HEAP_DIAGNOSTICS_LOG
+	logHeapProbe("app_main:after_storage");
+#endif
 	// A static-archive trap: a TU whose only effect is a static initializer is
 	// dropped by the linker unless something references it. Three different
 	// `wifi.cpp` files all archive as `wifi.cpp.obj` in `libmain.a`; symbol-
@@ -262,12 +298,6 @@ extern "C" void app_main(void)
 	gea::targets::esp32::ble::startOtaServer();
 #endif
 #endif
-
-	// Register the microSD mount provider so the persistent file cache (maps OSM
-	// tiles, recordings, GEADEV PUSH) actually works. Lazy: the card isn't touched
-	// until the first file op. Without this, ensureMounted() is always false and
-	// every tile re-downloads.
-	gea::platform::storage::installSdCardFileCache();
 #endif
 
 #if !GEA_EMBEDDED_RUNTIME_TASK_STACK_BYTES
@@ -280,9 +310,7 @@ extern "C" void app_main(void)
 	logHeapProbe("app_main:before_device_control_task");
 #endif
 #if GEA_EMBEDDED_FULL_BOOT_SERVICES
-	gea::platform::esp32::services::startDeviceControlTask();
-	gea::platform::esp32::apps::startLauncherButtonTask();
-	gea::platform::esp32::buttons::start();
+	if (!kDeferControls) startControls();
 #endif
 #if GEA_EMBEDDED_HEAP_DIAGNOSTICS_LOG
 	logHeapProbe("app_main:before_runtime");
@@ -322,6 +350,9 @@ extern "C" void app_main(void)
 	}
 #endif
 	if (!gea::framework::Runtime::boot(runtimeOptions())) {
+#if GEA_EMBEDDED_FULL_BOOT_SERVICES
+		if (kDeferControls) startControls();
+#endif
 		ESP_LOGE(kTag, "Gea bring-up failed; the UI will not start (the app's own tasks keep running)");
 		return;
 	}

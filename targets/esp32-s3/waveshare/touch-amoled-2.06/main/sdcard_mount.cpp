@@ -9,12 +9,15 @@
 // matrix, so the non-default pins are fine. (An SPI-mode mount on these pins
 // returns ESP_ERR_INVALID_RESPONSE — the card is wired for SDIO.)
 //
-// Lazy + idempotent: the card isn't touched until the first ensureMounted() (a
-// tile/file op or GEADEV PUSH). A missing/unformatted card just logs and returns
+// Home mounts early but publishes the volume on first use, after internal
+// storage is registered. A missing/unformatted card just logs and returns
 // false, so the app transparently falls back to no caching.
 #include "platform/file_cache.h"
 #include "board.h"
+#include "host/system.h"
 
+#include <dirent.h>
+#include <mutex>
 #include <sys/stat.h>
 
 #include "driver/sdmmc_host.h"
@@ -37,8 +40,6 @@ constexpr gpio_num_t kPinClk = gea::platform::board::storage.clk;
 constexpr gpio_num_t kPinCmd = gea::platform::board::storage.cmd;
 constexpr gpio_num_t kPinD0 = gea::platform::board::storage.data0;
 
-bool g_attempted = false;
-bool g_mounted = false;
 sdmmc_card_t *g_card = nullptr;
 
 #if defined(GEA_BOARD_MICROSD_SPI) && GEA_BOARD_MICROSD_SPI
@@ -82,14 +83,14 @@ bool mountSdCardSpi(const esp_vfs_fat_sdmmc_mount_config_t &mountConfig)
 }
 #endif
 
-bool mountSdCard()
+bool mountSdCard(bool allowFormat)
 {
 #if defined(GEA_BOARD_MICROSD_SPI) && GEA_BOARD_MICROSD_SPI
 	{
 		struct stat st {};
 		if (stat("/sdcard", &st) == 0) return true;
 		esp_vfs_fat_sdmmc_mount_config_t mountConfig = {};
-		mountConfig.format_if_mount_failed = false;
+		mountConfig.format_if_mount_failed = allowFormat;
 		mountConfig.max_files = 3;
 		mountConfig.allocation_unit_size = 16 * 1024;
 		return mountSdCardSpi(mountConfig);
@@ -101,12 +102,11 @@ bool mountSdCard()
 	}
 	struct stat st {};
 	if (stat("/sdcard", &st) == 0) {
-		g_mounted = true;
 		return true;
 	}
 
 	esp_vfs_fat_sdmmc_mount_config_t mountConfig = {};
-	mountConfig.format_if_mount_failed = false;
+	mountConfig.format_if_mount_failed = allowFormat;
 	mountConfig.max_files = 3;
 	mountConfig.allocation_unit_size = 16 * 1024;
 
@@ -138,24 +138,72 @@ bool mountSdCard()
 		return false;
 	}
 
-	g_mounted = true;
 	ESP_LOGI(kTag, "mounted /sdcard (SD_MMC 1-bit)");
 	return true;
 }
 
+std::mutex g_mountLock;
+bool g_attempted = false;
+bool g_mounted = false;
+
 bool ensureStorageMounted()
 {
-	if (g_attempted) return g_mounted;
-	g_attempted = true;
-	g_mounted = mountSdCard();
+	std::lock_guard<std::mutex> lock(g_mountLock);
+	if (!g_attempted) {
+		g_attempted = true;
+		g_mounted = mountSdCard(false);
+	}
 	return g_mounted;
+}
+
+bool provideStorage()
+{
+	if (!ensureStorageMounted()) return false;
+	// Home polls storage after registering flash. Publish only once, even
+	// when a file request and a volume poll arrive together.
+	static const bool announced = [] {
+		gea::host::system::announceVolume({"sdcard", "/sdcard", true, false, "SD card"});
+		return true;
+	}();
+	return announced;
 }
 
 }  // namespace
 
+// Firmware-only hook. The shell checks the caller and the volume holding
+// Settings. No path or drive number supplied by a program reaches FatFs.
+#if GEA_EMBEDDED_GEAPP_HOST
+extern "C" bool gea_board_format_sdcard()
+{
+	{
+		std::lock_guard<std::mutex> lock(g_mountLock);
+		// A card can have been inserted since the unsuccessful boot probe.
+		// IDF formats on mount only for an unrecognized filesystem, so use
+		// the explicit format API for an already readable card.
+		if (g_mounted || mountSdCard(false)) {
+			if (!g_card) return false;
+			if (esp_vfs_fat_sdcard_format("/sdcard", g_card) != ESP_OK) {
+				g_mounted = false;
+				g_card = nullptr;
+				return false;
+			}
+		} else if (!mountSdCard(true)) {
+			return false;
+		}
+		// ESP-IDF synthesizes stat("/") even for an inaccessible FAT root.
+		DIR *root = opendir("/sdcard");
+		g_mounted = root != nullptr;
+		if (!root) return false;
+		closedir(root);
+	}
+	return provideStorage();
+}
+#endif
+
 void installSdCardFileCache()
 {
-	setMountProvider(&ensureStorageMounted);
+	if (gea::host::system::installed()) (void)ensureStorageMounted();
+	setMountProvider(&provideStorage);
 }
 
 }  // namespace gea::platform::storage
