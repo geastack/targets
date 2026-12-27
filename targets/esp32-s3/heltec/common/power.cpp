@@ -18,8 +18,10 @@ namespace gea::platform::heltec {
 namespace {
 adc_oneshot_unit_handle_t adc;
 adc_cali_handle_t calibration;
+#ifdef GEA_VISION_MASTER_RADIO
 VisionRadio *availableRadio;
 int radioStatus = RADIOLIB_ERR_CHIP_NOT_FOUND;
+#endif
 // Retain the disabled rails and radio chip select until the next boot.
 constexpr gpio_num_t retainedPins[] = {
 	GPIO_NUM_8, GPIO_NUM_46, board::externalPower,
@@ -55,6 +57,7 @@ void initBattery()
 		ESP_LOGW("vision_master", "Battery ADC unavailable");
 }
 
+#ifdef GEA_VISION_MASTER_RADIO
 void initRadio()
 {
 	static EspHal hal(9, 11, 10, SPI2_HOST);
@@ -84,9 +87,12 @@ void initRadio()
 		availableRadio = &chip;
 	ESP_LOGI("vision_master", "SX1262 receive-only CAD=%d", status);
 }
+#endif
 }
 
+#ifdef GEA_VISION_MASTER_RADIO
 VisionRadio *radio() { return availableRadio; }
+#endif
 void setExternalPower(bool enabled) { output(board::externalPower, enabled); }
 
 int batteryMillivolts()
@@ -113,21 +119,33 @@ void initVisionMaster()
 	output(GPIO_NUM_46, true); // ADC_CTRL
 	gea::platform::board::initPanelPower();
 	initBattery();
+#ifdef GEA_VISION_MASTER_RADIO
 	initRadio();
 	registerLoRa();
+#else
+	output(GPIO_NUM_8, true); // Keep the unclaimed SX1262 deselected.
+#endif
 	using Orientation = gea::framework::display::detail::DisplayOrientationState;
 	Orientation::setSupportedOrientations("all");
 	Orientation::setOrientation("landscape-primary");
 	gea::platform::esp32::services::addCommand("BOARDINFO", [](char *) {
 		std::printf("GEADEV:BOARDINFO model=%s radio=%s cad=%d battery_mv=%d boot=%d user=%d orientation=%s",
-		            gea::platform::board::model, radio() ? "SX1262" : "unavailable", radioStatus, batteryMillivolts(),
+		            gea::platform::board::model,
+#ifdef GEA_VISION_MASTER_RADIO
+		            radio() ? "SX1262" : "unavailable", radioStatus,
+#else
+		            "disabled", 0,
+#endif
+		            batteryMillivolts(),
 		            !gpio_get_level(GPIO_NUM_0), !gpio_get_level(GPIO_NUM_21), Orientation::orientationString().c_str());
 #ifdef GEA_FRAMEBUFFER_PANEL
 		std::printf(" refreshes=%d panel_errors=%d busy=%d", framebuffer_panel::refreshCount(),
 		            framebuffer_panel::errorCount(), gpio_get_level(gea::platform::board::display.busy));
 		framebuffer_panel::printRefreshStats();
 #endif
+#ifdef GEA_VISION_MASTER_RADIO
 		printRadioStats();
+#endif
 		std::printf("\n");
 	}, false);
 	ESP_LOGI("vision_master", "VBAT sense %d mV", batteryMillivolts());
@@ -147,7 +165,9 @@ int Power::batteryPercent()
 
 extern "C" void gea_display_set_powered(int);
 extern "C" int gea_display_powered();
+#ifdef GEA_VISION_MASTER_RADIO
 extern "C" bool gea_board_radio_sleep() __attribute__((weak));
+#endif
 
 extern "C" bool gea_board_external_power(bool on)
 {
@@ -165,7 +185,9 @@ extern "C" bool gea_board_external_power(bool on)
 extern "C" bool gea_board_prepare_sleep()
 {
 	using namespace gea::platform::heltec;
+#ifdef GEA_VISION_MASTER_RADIO
 	if (radio() && (!gea_board_radio_sleep || !gea_board_radio_sleep())) return false;
+#endif
 	gea_display_set_powered(0);
 	if (gea_display_powered()) return false;
 	setExternalPower(false);

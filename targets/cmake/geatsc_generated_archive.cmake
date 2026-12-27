@@ -64,6 +64,12 @@ function(gea_geatsc_add_generated_archive)
     set(_flags_file_template "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/${GEA_GEATSC_NAME}.$<COMPILE_LANGUAGE>.rsp")
     set(_flags_file "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/${GEA_GEATSC_NAME}.CXX.rsp")
     set(_extra_flags "")
+    # Include the IDF configuration directly. When a system header includes
+    # it first, GCC -MMD can omit it, so switching core count reuses app
+    # objects with the wrong FreeRTOS critical-section ABI.
+    if(ESP_PLATFORM)
+        list(APPEND _extra_flags -include sdkconfig.h)
+    endif()
     foreach(_definition IN LISTS GEA_GEATSC_COMPILE_DEFINITIONS)
         list(APPEND _extra_flags "-D${_definition}")
     endforeach()

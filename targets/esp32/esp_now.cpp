@@ -2,6 +2,7 @@
 #if CONFIG_ESP_WIFI_ENABLED && !CONFIG_ESP_HOST_WIFI_ENABLED &&                \
     __has_include("esp_now.h")
 #include "connectivity/wifi_task_stack.h"
+#include "display.h"
 #include "esp_event.h"
 #include "esp_heap_caps.h"
 #include "esp_idf_version.h"
@@ -15,12 +16,16 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "platform/esp_now.h"
+#include "platform/internal_stack.h"
 #include <atomic>
 #include <cstring>
+#include <exception>
+#include <functional>
 #include <new>
 
 namespace {
 using namespace gea::platform::espnow;
+using gea::platform::display::Display;
 constexpr unsigned kQueue = 64;
 struct State {
   Datagram rx[kQueue];
@@ -32,7 +37,8 @@ struct State {
   std::atomic<unsigned> completedRate{0}, completedStatus{0};
   std::atomic<std::uint32_t> completedMacControl{0}, completedMacSequence{0};
   SemaphoreHandle_t event = nullptr;
-  bool ownsRadio = false;
+  // What close() has to undo: open() can fail at any step.
+  bool ownsRadio = false, borrowsRadio = false, started = false;
   wifi_ps_type_t previousPs = WIFI_PS_NONE;
   int rate = 54, channel = 0;
 };
@@ -99,6 +105,29 @@ void sent(const std::uint8_t *, esp_now_send_status_t status) {
 bool configure_rate(const std::uint8_t *mac) {
   return gea::targets::esp32::espnow::configureRate(mac, state->rate);
 }
+// Wi-Fi reads its calibration from flash, out of reach of a PSRAM stack.
+void onInternalStack(const std::function<void()> &action) {
+  try {
+    gea::platform::onInternalStack(action);
+  } catch (const std::exception &error) {
+    ESP_LOGE("espnow", "%s", error.what());
+  }
+}
+bool claimRadio(State &s) {
+  const auto loop = esp_event_loop_create_default();
+  if (loop != ESP_OK && loop != ESP_ERR_INVALID_STATE)
+    return false;
+  wifi_init_config_t config = WIFI_INIT_CONFIG_DEFAULT();
+  config.wifi_task_core_id = 0;
+  gea::targets::esp32::wifi::applyTaskStackOverride(&config);
+  if (esp_wifi_init(&config) != ESP_OK)
+    return false;
+  s.ownsRadio = true;
+  return esp_wifi_set_storage(WIFI_STORAGE_RAM) == ESP_OK &&
+         esp_wifi_set_mode(WIFI_MODE_STA) == ESP_OK &&
+         esp_wifi_start() == ESP_OK &&
+         esp_wifi_set_channel(s.channel, WIFI_SECOND_CHAN_NONE) == ESP_OK;
+}
 } // namespace
 extern "C" bool gea_espnow_open(int channel, int rate) {
   esp_now_rate_config_t requested{};
@@ -133,20 +162,14 @@ extern "C" bool gea_espnow_open(int channel, int rate) {
   if (!existing) {
     if (!channel)
       return false;
-    const auto loop = esp_event_loop_create_default();
-    if (loop != ESP_OK && loop != ESP_ERR_INVALID_STATE)
-      return false;
-    wifi_init_config_t config = WIFI_INIT_CONFIG_DEFAULT();
-    config.wifi_task_core_id = 0;
-    gea::targets::esp32::wifi::applyTaskStackOverride(&config);
-    if (esp_wifi_init(&config) != ESP_OK)
-      return false;
-    s->ownsRadio = true;
-    if (esp_wifi_set_storage(WIFI_STORAGE_RAM) != ESP_OK ||
-        esp_wifi_set_mode(WIFI_MODE_STA) != ESP_OK ||
-        esp_wifi_start() != ESP_OK ||
-        esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE) != ESP_OK) {
+    // As in wifi.cpp: the display lends the internal RAM the radio takes.
+    Display::reserveInternal(56 * 1024);
+    Display::applyPendingInternalReserve();
+    bool claimed = false;
+    onInternalStack([&] { claimed = claimRadio(*s); });
+    if (!claimed) {
       gea_espnow_close();
+      Display::reserveInternal(0);
       return false;
     }
   }
@@ -155,11 +178,12 @@ extern "C" bool gea_espnow_open(int channel, int rate) {
       gea_espnow_close();
     return false;
   }
-  esp_wifi_get_ps(&s->previousPs);
+  s->borrowsRadio = existing && esp_wifi_get_ps(&s->previousPs) == ESP_OK;
   if (esp_wifi_set_ps(WIFI_PS_NONE) != ESP_OK || esp_now_init() != ESP_OK) {
     gea_espnow_close();
     return false;
   }
+  s->started = true;
   std::uint32_t version = 0;
   if (esp_now_get_version(&version) != ESP_OK || version < 2 ||
       esp_now_register_recv_cb(received) != ESP_OK ||
@@ -193,17 +217,24 @@ extern "C" void gea_espnow_close() {
     return;
   s->captureTxHeader.store(false, std::memory_order_release);
   s->open.store(false, std::memory_order_release);
-  esp_now_unregister_recv_cb();
-  esp_now_unregister_send_cb();
-  esp_now_deinit();
+  if (s->started) {
+    esp_now_unregister_recv_cb();
+    esp_now_unregister_send_cb();
+    esp_now_deinit();
+    s->started = false;
+  }
   // Keep the bounded storage for subsequent opens. A callback already running
   // on another core cannot encounter freed memory.
   if (s->ownsRadio) {
-    esp_wifi_stop();
-    esp_wifi_deinit();
+    onInternalStack([] {
+      esp_wifi_stop();
+      esp_wifi_deinit();
+    });
     s->ownsRadio = false;
-  } else
+    Display::reserveInternal(0);
+  } else if (s->borrowsRadio)
     esp_wifi_set_ps(s->previousPs);
+  s->borrowsRadio = false;
   s->busy.store(false);
 }
 extern "C" bool gea_espnow_is_open() {

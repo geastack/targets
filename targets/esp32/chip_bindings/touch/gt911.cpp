@@ -51,7 +51,11 @@ bool EspI2cRegisterBus::attach(i2c_master_bus_handle_t bus, std::uint8_t address
 	i2c_device_config_t config = {};
 	config.dev_addr_length = I2C_ADDR_BIT_LEN_7;
 	config.device_address = address;
+#ifdef GEA_BOARD_TOUCH_I2C_HZ
+	config.scl_speed_hz = GEA_BOARD_TOUCH_I2C_HZ;
+#else
 	config.scl_speed_hz = gea::chips::gt911::kI2cFrequencyHz;
+#endif
 	return i2c_master_bus_add_device(bus, &config, &device_) == ESP_OK;
 }
 
@@ -196,7 +200,7 @@ esp_err_t TouchController::attachI2cDevice() {
 esp_err_t TouchController::startTask() {
 	task_ = xTaskCreateStaticPinnedToCore(taskEntry, "gt911-touch",
 	                                      static_cast<std::uint32_t>(sizeof(taskStack_) / sizeof(taskStack_[0])), this,
-	                                      kTaskPriority, taskStack_, &taskControlBlock_, 1);
+	                                      kTaskPriority, taskStack_, &taskControlBlock_, portNUM_PROCESSORS > 1 ? 1 : 0);
 	if (task_) return ESP_OK;
 	ESP_LOGE(kTag, "Failed to start touch task");
 	return ESP_ERR_NO_MEM;

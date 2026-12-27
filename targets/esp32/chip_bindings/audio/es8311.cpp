@@ -33,12 +33,11 @@
 
 #include "host/media.h"
 
+// The bus behind an explicit pin pair (board/i2c_routes.h).
+extern "C" void *gea_board_i2c_bus(int data, int clock, bool *reserved);
+
 // Full duplex is an app opt-in. Both directions share a clock, so a live
 // capture stream cannot coexist with playback at a different sample rate.
-#ifndef GEA_AUDIO_RECORD_GAIN_DB
-#define GEA_AUDIO_RECORD_GAIN_DB 45.0f
-#endif
-
 #ifndef GEA_AUDIO_FULL_DUPLEX
 #define GEA_AUDIO_FULL_DUPLEX 0
 #endif
@@ -107,6 +106,40 @@ constexpr std::uint8_t kCodecI2cAddress = static_cast<std::uint8_t>(GEA_BOARD_ES
 #else
 constexpr std::uint8_t kCodecI2cAddress = ES8311_CODEC_DEFAULT_ADDR;
 #endif
+
+// A codec on a control bus of its own names its pins as `audio.controlSda` and
+// `audio.controlScl`; everywhere else it answers on the board's primary bus.
+template <typename AudioConfig>
+i2c_master_bus_handle_t controlBusOf(const AudioConfig &audio) {
+  if constexpr (requires { audio.controlSda; audio.controlScl; }) {
+    bool reserved = false;
+    return static_cast<i2c_master_bus_handle_t>(gea_board_i2c_bus(audio.controlSda, audio.controlScl, &reserved));
+  } else {
+    return static_cast<i2c_master_bus_handle_t>(gea::platform::i2c::Bus::primary().nativeHandle());
+  }
+}
+
+// `audio.mclkUnused`: the codec derives its clock from BCLK, and the routed
+// master-clock pin is held low instead of toggling beside the audio lines.
+template <typename AudioConfig>
+constexpr bool mclkUnusedOf(const AudioConfig &audio) {
+  if constexpr (requires { audio.mclkUnused; }) return audio.mclkUnused;
+  return false;
+}
+constexpr bool kMclkUnused = mclkUnusedOf(gea::platform::board::audio);
+constexpr gpio_num_t kI2sMclkPin = kMclkUnused ? I2S_GPIO_UNUSED : kMclkPin;
+
+// Microphone gain: the app's define, else the board's `audio.micGainDb`.
+template <typename AudioConfig>
+constexpr float recordGainOf(const AudioConfig &audio) {
+#ifdef GEA_AUDIO_RECORD_GAIN_DB
+  return GEA_AUDIO_RECORD_GAIN_DB;
+#else
+  if constexpr (requires { audio.micGainDb; }) return static_cast<float>(audio.micGainDb);
+  return 45.0f;
+#endif
+}
+constexpr float kRecordGainDb = recordGainOf(gea::platform::board::audio);
 
 // Boards whose microphones sit on an ES7210 ADC sharing this I2S bus (Waveshare AMOLED 2.06) name its
 // 7-bit I2C address as `audio.es7210Address`; everywhere else the ES8311's own ADC records.
@@ -514,7 +547,7 @@ private:
       stdConfig.slot_cfg.slot_bit_width = I2S_SLOT_BIT_WIDTH_32BIT;
       stdConfig.slot_cfg.ws_width = 32;
     }
-    stdConfig.gpio_cfg.mclk = kMclkPin;
+    stdConfig.gpio_cfg.mclk = kI2sMclkPin;
     stdConfig.gpio_cfg.bclk = kBclkPin;
     stdConfig.gpio_cfg.ws = kWsPin;
     stdConfig.gpio_cfg.dout = kDoutPin;
@@ -554,7 +587,7 @@ private:
       // microphones and the speaker reference paired in the same DMA frame.
       rxConfig.slot_cfg.total_slot = 4;
       rxConfig.slot_cfg.ws_width = 32;
-      rxConfig.gpio_cfg.mclk = kMclkPin;
+      rxConfig.gpio_cfg.mclk = kI2sMclkPin;
       rxConfig.gpio_cfg.bclk = kBclkPin;
       rxConfig.gpio_cfg.ws = kWsPin;
       rxConfig.gpio_cfg.dout = I2S_GPIO_UNUSED;
@@ -690,7 +723,7 @@ private:
 #if GEA_AUDIO_EXPERIMENT
     esp_codec_dev_set_in_gain(recordCodec_, experimentAdcGain_);
 #else
-    esp_codec_dev_set_in_gain(recordCodec_, GEA_AUDIO_ECHO_CANCELLATION ? kAecMicGain : GEA_AUDIO_RECORD_GAIN_DB);
+    esp_codec_dev_set_in_gain(recordCodec_, GEA_AUDIO_ECHO_CANCELLATION ? kAecMicGain : kRecordGainDb);
 #endif
     if constexpr (kHardwareAecReference) {
       // Both physical microphones use identical near-end gain. An
@@ -733,17 +766,24 @@ private:
     }
     err = setAmplifierEnabled(speakerVolume_ > 0);
     if (err != ESP_OK) return err;
+    if constexpr (kMclkUnused && kMclkPin != GPIO_NUM_NC) {
+      gpio_config_t mclkConfig = {};
+      mclkConfig.pin_bit_mask = 1ULL << kMclkPin;
+      mclkConfig.mode = GPIO_MODE_OUTPUT;
+      gpio_config(&mclkConfig);
+      gpio_set_level(kMclkPin, 0);
+    }
 
     if (!codecIf_) {
-      auto i2cBus = gea::platform::i2c::Bus::primary();
-      if (!i2cBus.available()) {
+      const i2c_master_bus_handle_t i2cBus = controlBusOf(gea::platform::board::audio);
+      if (!i2cBus) {
         ESP_LOGE(kTag, "I2C bus is not ready for ES8311");
         return ESP_ERR_INVALID_STATE;
       }
 
       audio_codec_i2c_cfg_t i2cConfig = {};
       i2cConfig.addr = kCodecI2cAddress;
-      i2cConfig.bus_handle = static_cast<i2c_master_bus_handle_t>(i2cBus.nativeHandle());
+      i2cConfig.bus_handle = i2cBus;
       i2cCtrlIf_ = audio_codec_new_i2c_ctrl(&i2cConfig);
       if (!i2cCtrlIf_) return ESP_ERR_NO_MEM;
 
@@ -762,7 +802,7 @@ private:
       es8311Config.pa_pin = kPaPin;
       es8311Config.pa_reverted = false;
       es8311Config.master_mode = false;
-      es8311Config.use_mclk = true;
+      es8311Config.use_mclk = !kMclkUnused;
       es8311Config.digital_mic = false;
       es8311Config.invert_mclk = false;
       es8311Config.invert_sclk = false;
@@ -916,14 +956,27 @@ private:
         }
       }
 #else
-      {
-        std::unique_lock<std::mutex> lock(writeMutex_);
+      const auto read = [&] {
+        if (err != ESP_OK || !recordCodec_) return;
+        err = esp_codec_dev_read(recordCodec_, stereoFrame_.data(), stereoFrame_.size() * sizeof(std::int16_t));
+      };
+      if constexpr (GEA_AUDIO_FULL_DUPLEX) {
+        // A playing speaker holds writeMutex_ nearly all the time. Waiting for it
+        // before every frame lost two thirds of the microphone's samples, so take
+        // both locks only to open the recorder.
+        std::unique_lock<std::mutex> captureLock(readMutex_);
+        if (!recordOpen_) {
+          captureLock.unlock();
+          std::lock_guard<std::mutex> configLock(writeMutex_);
+          captureLock.lock();
+          err = initRecorder(gea::platform::audio::deviceSampleRate);
+        }
+        read();
+      } else {
+        std::lock_guard<std::mutex> lock(writeMutex_);
         std::lock_guard<std::mutex> captureLock(readMutex_);
         err = initRecorder(gea::platform::audio::deviceSampleRate);
-        if (err == ESP_OK && recordCodec_) {
-          if constexpr (GEA_AUDIO_FULL_DUPLEX) lock.unlock();
-          err = esp_codec_dev_read(recordCodec_, stereoFrame_.data(), stereoFrame_.size() * sizeof(std::int16_t));
-        }
+        read();
       }
 #endif
       if (err != ESP_OK) {

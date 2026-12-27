@@ -1,0 +1,68 @@
+{
+  "espressif/button": {
+    "when": [
+      "always"
+    ],
+    "dependency": {
+      "version": "==4.2.1"
+    }
+  },
+  "espressif/bmm150": {
+    "when": [
+      "always"
+    ],
+    "dependency": {
+      "version": "1.1.0"
+    }
+  },
+  "espressif/bq27220": {
+    "when": [
+      "always"
+    ],
+    "dependency": {
+      "version": "==0.1.3"
+    }
+  },
+  "esp_lcd_panel_io_additions": {
+    "when": [
+      "always"
+    ],
+    "dependency": {
+      "version": "^1"
+    }
+  },
+  "espressif/esp_tinyusb": {
+    "when": [
+      "always"
+    ],
+    "dependency": {
+      "version": "==2.3.0"
+    }
+  },
+  "espressif/spi_nand_flash": {
+    "when": [
+      "always"
+    ],
+    "dependency": {
+      "version": "==1.4.4"
+    }
+  },
+  "espressif/spi_nand_flash_fatfs": {
+    "when": [
+      "always"
+    ],
+    "dependency": {
+      "version": "==1.1.2"
+    }
+  },
+  "mosaico_module_camera": {
+    "when": [
+      "camera"
+    ],
+    "dependency": {
+      "git": "https://github.com/esp-mosaico/esp-mosaico-bsp.git",
+      "version": "a4bfb426afcf2911c01fdd9b6d6f024019f00f8f",
+      "path": "components/mosaico_module_camera"
+    }
+  }
+}

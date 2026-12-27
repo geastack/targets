@@ -37,6 +37,9 @@
 // the ISR's core. With 0 the GDMA reads the PSRAM framebuffer directly (no CPU
 // in the scanout path); the risk is scanout underrun (visible drift) when CPU
 // PSRAM traffic starves the DMA.
+#ifndef GEA_RGB_IDF_POSITION
+#define GEA_RGB_IDF_POSITION 0
+#endif
 #ifndef GEA_EMBEDDED_DISPLAY_RGB_BOUNCE
 #define GEA_EMBEDDED_DISPLAY_RGB_BOUNCE 1
 #endif
@@ -58,6 +61,12 @@
 #define GEA_EMBEDDED_DISPLAY_RGB_ISR_CORE 1
 #endif
 
+#ifndef GEA_EMBEDDED_RGB_SINGLE_BUFFER
+#define GEA_EMBEDDED_RGB_SINGLE_BUFFER 0
+#endif
+#if GEA_EMBEDDED_RGB_SINGLE_BUFFER && (!GEA_RGB_IDF_POSITION || !GEA_EMBEDDED_DISPLAY_RGB_BOUNCE)
+#error "Single-buffer drawing requires continuous IDF RGB bounce refills"
+#endif
 #ifndef GEA_EMBEDDED_DISPLAY_RGB_SWAP_FBS
 #define GEA_EMBEDDED_DISPLAY_RGB_SWAP_FBS 1
 #endif
@@ -105,6 +114,11 @@
 #if CONFIG_IDF_TARGET_ESP32S3
 #include "esp32s3/rom/cache.h"
 #include "soc/gdma_struct.h"
+#if GEA_EMBEDDED_RGB_SINGLE_BUFFER && GEA_EMBEDDED_RGB_COPYBACK_DMA && ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+#define GEA_REUSE_STRIP_DMA 1
+#include "esp_private/gdma.h"
+#include "esp_private/gdma_link.h"
+#endif
 #include "esp_async_memcpy.h"
 #endif
 #if CONFIG_IDF_TARGET_ESP32P4
@@ -260,10 +274,14 @@ constexpr int kStripRowChoices[] = {kStripRows, 24, 16, 12, 8};
 #ifndef GEA_EMBEDDED_RGB_COPYBACK_DMA
 #define GEA_EMBEDDED_RGB_COPYBACK_DMA 0
 #endif
-// One half of three 10-row pipeline slots (see allocStripBuffer), and the
+// Three pipeline slots in one half (see allocStripBuffer), and the
 // internal RAM it must leave free beyond the caller's headroom (GDMA link
 // lists, task stacks).
-constexpr int kTripleSlotRows = 30;
+#ifndef GEA_EMBEDDED_RGB_DMA_SLOT_ROWS
+#define GEA_EMBEDDED_RGB_DMA_SLOT_ROWS 10
+#endif
+static_assert(GEA_EMBEDDED_RGB_DMA_SLOT_ROWS >= 4 && GEA_EMBEDDED_RGB_DMA_SLOT_ROWS <= kHeight);
+constexpr int kTripleSlotRows = 3 * GEA_EMBEDDED_RGB_DMA_SLOT_ROWS;
 constexpr std::size_t kTripleSlotReserve = 12 * 1024;
 int g_stripRows = 0;
 // 2: a strip per core (the fused present double-buffers across both). 1: internal
@@ -349,7 +367,14 @@ void allocStripBuffer(std::size_t headroom)
 		g_stripHalves = halves;
 		return true;
 	};
+#if GEA_EMBEDDED_RGB_SINGLE_BUFFER && defined(GEA3D_SPLIT_STRIPS) && GEA3D_SPLIT_STRIPS
+	// Two 24-row halves can fit before the split worker starts but leave
+	// too little DMA memory after startup. Prefer three slots, falling
+	// back to the original height when the requested size does not fit.
+	if (tryAlloc(kTripleSlotRows, 1) || (kTripleSlotRows > 30 && tryAlloc(30, 1))) return;
+#else
 	if (tryAlloc(kStripRows, 2) || tryAlloc(kTripleSlotRows, 1)) return;
+#endif
 #endif
 	for (int rows : kStripRowChoices) {
 		for (int halves = 2; halves >= 1; --halves) {
@@ -452,7 +477,9 @@ struct StaleRect {
 // Many small animations (64 bouncing balls: an old and a new box each) must stay
 // separate rects: with 8, the list folded into one screen-sized box and every
 // frame copied ~300k PSRAM pixels front to back before drawing.
-constexpr int kMaxStaleRects = 160;
+// Live single-buffer drawing has no other framebuffer to patch. Keep only
+// the bounding-box slot required by staleAdd's overflow path.
+constexpr int kMaxStaleRects = GEA_EMBEDDED_RGB_SINGLE_BUFFER ? 1 : 160;
 struct StaleList {
 	StaleRect rects[kMaxStaleRects];
 	int count = 0;
@@ -562,11 +589,18 @@ int g_pendingRot[kMaxScanFbs] = {0, 0, 0};
 bool g_mapReset[kMaxScanFbs] = {false, false, false};
 int g_regionY = 0, g_regionH = 0;
 bool g_ringScroll = false;
+std::uint32_t g_ringScrollCount = 0;
 // The buffer the panel is scanning and the one it switches to at the next frame
 // wrap, with the scanned buffer's mapping latched at that wrap.
 volatile int g_scanIndex = 0;
 volatile int g_pendingScan = 0;
 ScanMap g_scanMap;
+#if GEA_RGB_IDF_POSITION
+// Only this scanout path follows IDF's continuous row offsets. It can
+// change the source between bands without restarting the physical panel.
+std::atomic<bool> g_syncSwap{true};
+std::atomic<int> g_bandReader{-1};
+#endif
 
 __attribute__((always_inline)) inline int mapRow(const ScanMap &m, int y)
 {
@@ -601,6 +635,9 @@ volatile std::int64_t g_frameCompleteUs = 0;
 // The driver fills its own bounce buffers (a board names bounceRows on a
 // direct-scanout target): it restarts a short frame itself.
 bool g_driverBounce = false;
+DRAM_ATTR std::uint32_t g_driverRows = 0;
+DRAM_ATTR std::uint32_t g_driverLastFrame = 0;
+DRAM_ATTR std::uint32_t g_driverMissed = 0;
 
 // VSYNC interrupt lateness: the interval between VSYNC interrupts against
 // the frame period (a late one is a late DMA restart).
@@ -755,13 +792,20 @@ IRAM_ATTR bool onPanelVsync(esp_lcd_panel_handle_t panel, const esp_lcd_rgb_pane
 		if (lateQ4 > 700 * 16) g_vsyncLate700++;
 		if (lateQ4 > g_vsyncLateMaxQ4) g_vsyncLateMaxQ4 = lateQ4;
 #endif
+		// IDF owns the buffers in this mode. Its frame-complete callback
+		// counts full frames. Gea's refill pointers and EOF counts are idle.
+		if (g_driverBounce) {
+			const auto frame = g_frameSeq;
+			if (frame == g_driverLastFrame && g_vsyncSeq > 1) ++g_driverMissed;
+			g_driverLastFrame = frame;
+		}
 		const int bin = panelDmaBin();
 		if (bin >= 0 && bin < 32) g_vsyncAt[bin]++;
 		// An interrupt in time that finds the DMA anywhere but buffer 0 /
 		// descriptor 1 means the DMA itself is out of step with the panel
 		// (behind after an underrun, or ahead): that is the slip a restart
 		// exists for, so it restarts too.
-		{
+		if (!g_driverBounce) {
 			const std::uint32_t fills = g_frameEofFills;
 			g_frameEofFills = 0;
 			const std::uint16_t lateUs = static_cast<std::uint16_t>(std::min<std::uint32_t>(lateQ4 >> 4, 65535));
@@ -779,7 +823,9 @@ IRAM_ATTR bool onPanelVsync(esp_lcd_panel_handle_t panel, const esp_lcd_rgb_pane
 			g_prevEofFills = static_cast<std::uint8_t>(std::min<std::uint32_t>(fills, 255));
 		}
 #if GEA_EMBEDDED_DISPLAY_RGB_BOUNCE
-		if (lateQ4 <= kVsyncOnTimeQ4) {
+		if (GEA_RGB_IDF_POSITION) {
+			// Continuous DMA keeps IDF’s EOF counter aligned with its buffers.
+		} else if (lateQ4 <= kVsyncOnTimeQ4) {
 			if (bin != 1) g_vsyncRealigned++;
 			if (GEA_RGB_PANEL_RESTART && esp_lcd_rgb_panel_restart(panel) == ESP_OK) {
 				g_vsyncRestarts++;
@@ -965,7 +1011,9 @@ IRAM_ATTR bool refillBand(std::uint8_t *given, int posPx, int lenBytes)
 	bool managed = false;
 	std::uint32_t frame = 0;
 	const std::uint32_t vseq = g_vsyncSeq;
-	if (vseq != 0 && g_bounceBuf[1]) {
+	// Continuous scanout uses IDF’s buffer and pixel offset directly.
+	// onPanelFrameComplete latches the ring map between frames.
+	if (!GEA_RGB_IDF_POSITION && vseq != 0 && g_bounceBuf[1]) {
 		const auto &d = gea::platform::board::display;
 		const std::int64_t lineClocks = kWidth + d.hsyncPulseWidth + d.hsyncBackPorch + d.hsyncFrontPorch;
 		const int frameLines = kHeight + d.vsyncPulseWidth + d.vsyncBackPorch + d.vsyncFrontPorch;
@@ -1007,8 +1055,17 @@ IRAM_ATTR bool refillBand(std::uint8_t *given, int posPx, int lenBytes)
 	const int sendingAtStart = panelDmaSending(dst, lenBytes);
 
 	const int row0 = band * rows;
+#if GEA_RGB_IDF_POSITION
+	// Take the framebuffer and its row mapping together. Keep the lock
+	// out of the PSRAM copy and release the old frame after the last read.
+	portENTER_CRITICAL_SAFE(&g_swapMux);
+	g_bandReader.store(g_scanIndex, std::memory_order_relaxed);
+#endif
 	const std::uint16_t *fb = g_scanFb[g_scanIndex];
 	const ScanMap m = g_scanMap;
+#if GEA_RGB_IDF_POSITION
+	portEXIT_CRITICAL_SAFE(&g_swapMux);
+#endif
 	for (int r = 0; r < rows;) {
 		const int phys = mapRow(m, row0 + r);
 		int run = 1;
@@ -1025,6 +1082,9 @@ IRAM_ATTR bool refillBand(std::uint8_t *given, int posPx, int lenBytes)
 		const std::uint32_t bytes = static_cast<std::uint32_t>(static_cast<std::size_t>(run) * kRowBytes);
 		Cache_Start_DCache_Preload(reinterpret_cast<std::uint32_t>(fb + static_cast<std::size_t>(phys) * kWidth), bytes, 0);
 	}
+#endif
+#if GEA_RGB_IDF_POSITION
+	g_bandReader.store(-1, std::memory_order_release);
 #endif
 	{
 		const int sendingAtEnd = panelDmaSending(dst, lenBytes);
@@ -1137,7 +1197,22 @@ void commitSwap(int back)
 	taskENTER_CRITICAL(&g_swapMux);
 	g_pendingScan = back;
 	seq = g_frameSeq + 1;
+#if GEA_RGB_IDF_POSITION
+	const bool immediate = !g_syncSwap.load(std::memory_order_relaxed);
+	if (immediate) {
+		g_scanIndex = back;
+		g_scanMap = g_map[back];
+		seq = g_frameSeq;
+	}
+#endif
 	taskEXIT_CRITICAL(&g_swapMux);
+#if GEA_RGB_IDF_POSITION
+	// The next refill can only acquire 'back'. An already running refill
+	// still owns the previous front until it finishes copying its band.
+	if (immediate) {
+		while (g_bandReader.load(std::memory_order_acquire) == g_frontIndex) {}
+	}
+#endif
 #else
 	// Direct scanout: draw_bitmap writes the whole frame back from the cache
 	// (too long for a critical section), then relinks the tail of every frame's
@@ -1310,6 +1385,9 @@ bool scrollDmaReady()
 	if (g_scrollDma) return true;
 	if (g_scrollDmaFailed) return false;
 	async_memcpy_config_t cfg = ASYNC_MEMCPY_DEFAULT_CONFIG();
+	// IDF retains both descriptor lists until the transaction is reused.
+	// Only the frame task and the row worker can submit, and both wait.
+	cfg.backlog = 2;
 	cfg.dma_burst_size = 128;
 	if (esp_async_memcpy_install_gdma_axi(&cfg, &g_scrollDma) != ESP_OK) {
 		g_scrollDmaFailed = true;
@@ -1327,8 +1405,8 @@ bool IRAM_ATTR onScrollDmaDone(async_memcpy_handle_t, async_memcpy_event_t *, vo
 	return woken == pdTRUE;
 }
 
-// A scroll's shifted copy from the front buffer to the back, as one AXI-GDMA
-// transfer of contiguous memory. The CPU copy costs three PSRAM passes a pixel
+// A scroll's shifted copy from the front buffer to the back, in bounded AXI-GDMA
+// transfers of contiguous memory. The CPU copy costs three PSRAM passes a pixel
 // (the write-allocate fill, the write-back and the read): ~12 ms for a tab
 // swipe's 800x410 viewport on the CrowPanel 5.0, most of a 61 Hz frame. The DMA
 // reads and writes each pixel once in 128-byte bursts, past the cache: 640 KB
@@ -1341,11 +1419,23 @@ bool dmaScrollCopy(const std::uint16_t *src, std::uint16_t *dst, std::size_t byt
 	// on its own semaphore.
 	StaticSemaphore_t doneStorage;
 	SemaphoreHandle_t done = xSemaphoreCreateBinaryStatic(&doneStorage);
-	if (esp_async_memcpy(g_scrollDma, dst, const_cast<std::uint16_t *>(src), bytes, onScrollDmaDone, done) != ESP_OK) {
-		vSemaphoreDelete(done);
-		return false;
+	// A full 1024x600 transfer needs two ~5 KiB contiguous DMA-capable
+	// lists. Keep each below 300 bytes even on a fragmented internal heap.
+	// Split on a destination cache-line boundary so adjacent transfers
+	// never share a partially written line.
+	constexpr std::size_t chunkBytes = 64 * 1024;
+	while (bytes) {
+		const std::size_t n = bytes <= chunkBytes ? bytes :
+			chunkBytes - (reinterpret_cast<std::uintptr_t>(dst) % 128);
+		if (esp_async_memcpy(g_scrollDma, dst, const_cast<std::uint16_t *>(src), n, onScrollDmaDone, done) != ESP_OK) {
+			vSemaphoreDelete(done);
+			return false;
+		}
+		xSemaphoreTake(done, portMAX_DELAY);
+		src += n / sizeof(*src);
+		dst += n / sizeof(*dst);
+		bytes -= n;
 	}
-	xSemaphoreTake(done, portMAX_DELAY);
 	vSemaphoreDelete(done);
 	return true;
 }
@@ -1624,11 +1714,13 @@ esp_ldo_channel_handle_t g_dsiPhyLdo = nullptr;
 esp_err_t updateBacklightDuty()
 {
 #if GEA_EMBEDDED_DISPLAY_DSI
-	// An AMOLED has no backlight: the controller sets its own brightness (DCS
-	// 0x51, sent between frames over the command channel).
-	if (!g_dsiIo) return ESP_OK;
-	const std::uint8_t level = static_cast<std::uint8_t>(g_brightness * 255 / 100);
-	return esp_lcd_panel_io_tx_param(g_dsiIo, 0x51, &level, 1);
+	if constexpr (kBacklightPin < 0) {
+		// An AMOLED has no backlight: the controller sets its own brightness (DCS
+		// 0x51, sent between frames over the command channel).
+		if (!g_dsiIo) return ESP_OK;
+		const std::uint8_t level = static_cast<std::uint8_t>(g_brightness * 255 / 100);
+		return esp_lcd_panel_io_tx_param(g_dsiIo, 0x51, &level, 1);
+	}
 #endif
 	if (!g_backlightPwmInitialized) return ESP_OK;
 	const int brightness = gea::platform::board::display.backlightActiveLow ? 100 - g_brightness : g_brightness;
@@ -1664,8 +1756,8 @@ esp_err_t initBacklight()
 {
 #if GEA_EMBEDDED_DISPLAY_DSI
 	// An AMOLED's brightness is a panel command (updateBacklightDuty); an LCD
-	// on DSI has a real backlight, which the board routes through its expander.
-	if constexpr (kExpanderBacklightPin < 0) return ESP_OK;
+	// on DSI has a real backlight, routed through GPIO or an expander.
+	if constexpr (kExpanderBacklightPin < 0 && kBacklightPin < 0) return ESP_OK;
 #endif
 	if constexpr (kBacklightPin < 0) {
 #if GEA_BOARD_HAS_EXPANDER
@@ -1803,6 +1895,15 @@ esp_err_t createDsiPanel()
 {
 	const auto &display = gea::platform::board::display;
 	esp_err_t err = ESP_OK;
+#ifdef GEA_DSI_POWER_SEQUENCE
+	for (const auto &step : gea::platform::board::dsiPowerSequence) {
+		err = gpio_set_direction(step.pin, GPIO_MODE_OUTPUT);
+		if (err != ESP_OK) return err;
+		err = gpio_set_level(step.pin, 1);
+		if (err != ESP_OK) return err;
+		if (step.delayMs) vTaskDelay(pdMS_TO_TICKS(step.delayMs));
+	}
+#endif
 	if (display.phyLdoChannel >= 0 && !g_dsiPhyLdo) {
 		esp_ldo_channel_config_t ldo = {};
 		ldo.chan_id = display.phyLdoChannel;
@@ -1990,7 +2091,7 @@ esp_err_t initRgbPanel()
 	// This file fills the bounce buffers itself (onBounceEmpty) so it can apply
 	// the ring-scroll mapping, which the driver only allows when it owns no
 	// framebuffer: the scanout buffers are allocated below instead.
-	const int wantFbs = static_cast<int>(config.num_fbs > 0 ? config.num_fbs : 1);
+	const int wantFbs = GEA_EMBEDDED_RGB_SINGLE_BUFFER ? 1 : static_cast<int>(config.num_fbs > 0 ? config.num_fbs : 1);
 	config.num_fbs = 0;
 	config.flags.no_fb = 1;
 	int ownFbs = 0;
@@ -2060,10 +2161,13 @@ esp_err_t initRgbPanel()
 	}
 #if GEA_EMBEDDED_DISPLAY_RGB_BOUNCE
 	g_scanFbCount = ownFbs;
+	g_driverBounce = GEA_RGB_IDF_POSITION;
+	g_driverRows = config.bounce_buffer_size_px / kWidth;
 	{
 		ESP_LOGI(kTag, "bounce buffers: %d rows", static_cast<int>(config.bounce_buffer_size_px / kWidth));
 	}
 #else
+	g_driverRows = config.bounce_buffer_size_px / kWidth;
 	g_scanFbCount = static_cast<int>(config.num_fbs);
 #endif
 	g_swapFbs = g_scanFbCount > 1;
@@ -2119,6 +2223,11 @@ esp_err_t initRgbPanel()
 	// region into the scanout framebuffer in one shot, so the panel only ever sees
 	// finished pixels. Falls back to single-buffered direct draw if PSRAM is exhausted.
 	// With swapped scanout buffers the renderer draws straight into the back one.
+#if GEA_EMBEDDED_RGB_SINGLE_BUFFER
+	// Explicit opt-in for games that accept tearing. Disabling swaps alone
+	// would still allocate a second framebuffer and copy every dirty row.
+	g_drawFramebuffer = g_framebuffer;
+#else
 	g_drawFramebuffer = g_swapFbs ? g_scanFb[1]
 	                              : static_cast<std::uint16_t *>(heap_caps_aligned_alloc(
 	                                    64, kFramebufferBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
@@ -2127,6 +2236,7 @@ esp_err_t initRgbPanel()
 		g_drawFramebuffer = g_framebuffer;
 		g_swapFbs = false;  // drawing straight into the front buffer: nothing to swap
 	}
+#endif
 
 	std::memset(g_framebuffer, 0, kFramebufferBytes);
 	if (g_drawFramebuffer != g_framebuffer) std::memset(g_drawFramebuffer, 0, kFramebufferBytes);
@@ -2240,6 +2350,9 @@ void replayPresentCommand(const gea::platform::display::DisplayPresentCommand &c
 {
 	using Type = gea::platform::display::DisplayPresentCommandType;
 	switch (command.type) {
+		case Type::PaintRows:
+			// The canvas paints rows itself for a display without gea_display_paints_rows.
+			break;
 		case Type::Clear:
 			g_canvas.clear(command.clear.color);
 			break;
@@ -2430,7 +2543,13 @@ std::atomic<int> g_renderWorkerBlockIdle{0};
 constexpr std::uint32_t kRenderRowWorkerStackBytes = 12288;
 
 #ifndef GEA_EMBEDDED_RENDER_WORKER_STACK_EXTERNAL
+// Keep the internal DMA heap available to the radio alongside IDF's
+// permanent pair of RGB bounce buffers.
+#if CONFIG_IDF_TARGET_ESP32S3 && (!GEA_EMBEDDED_DISPLAY_RGB_BOUNCE || GEA_RGB_IDF_POSITION)
+#define GEA_EMBEDDED_RENDER_WORKER_STACK_EXTERNAL 1
+#else
 #define GEA_EMBEDDED_RENDER_WORKER_STACK_EXTERNAL 0
+#endif
 #endif
 
 void renderRowWorkerTask(void *)
@@ -2576,6 +2695,17 @@ bool g_lastSubmitWasDrawBand = false;
 // on the frame task and join via gea_render_parallel_wait before resubmitting.
 bool submitRenderWorkerJob(void (*fn)(void *, int, int), void *ctx, int y0, int y1)
 {
+#if CONFIG_FREERTOS_UNICORE
+	// A second pinned renderer cannot run on a single-core scheduler.
+	return false;
+#endif
+#if CONFIG_IDF_TARGET_ESP32S3 && GEA_EMBEDDED_RUNTIME_TASK_STACK_BYTES && !CONFIG_ESP_MAIN_TASK_AFFINITY_NO_AFFINITY
+	// The first paint can run on gea_init (core 1, priority 5). A worker
+	// created there would be pinned to core 0, where gea_runtime (priority
+	// 24) later spins waiting for it. Paint inline until the runtime core
+	// submits, then keep the worker on the opposite core.
+	if (xPortGetCoreID() != CONFIG_ESP_MAIN_TASK_AFFINITY) return false;
+#endif
 	if (!g_renderRowWorker.attempted) {
 		g_renderRowWorker.attempted = true;
 		const BaseType_t renderCore = xPortGetCoreID();
@@ -2868,6 +2998,12 @@ bool g_pipeInFlight = false;
 constexpr int kMaxPipeSlots = 3;
 int g_pipeSlots = 2;
 std::atomic<int> g_slotPending[kMaxPipeSlots];
+#if GEA_RGB_IDF_POSITION && GEA_EMBEDDED_RGB_COPYBACK_DMA
+// Count completed transfers per slot so panel diagnostics can distinguish
+// an initialized channel from a pipeline silently falling back to CPU copies.
+std::atomic<unsigned> g_slotCopies[kMaxPipeSlots]{};
+std::atomic<unsigned> g_cpuStrips{0};
+#endif
 // Copy-back by GDMA, opt-in per app (gea.defines GEA_EMBEDDED_RGB_COPYBACK_DMA=1).
 // A transfer writes PSRAM in one burst whenever the engine gets to it, with no
 // way to hold it out of a bounce-buffer refill the way the CPU copy does
@@ -2877,8 +3013,10 @@ constexpr bool kCopyBackDma = GEA_EMBEDDED_RGB_COPYBACK_DMA != 0;
 bool copyDmaReady();
 void waitSlotCopied(int slot)
 {
+
 	while (g_slotPending[slot].load(std::memory_order_acquire) != 0) {
 	}
+
 }
 struct StageCopyJob {
 	const std::uint16_t *strip;  // the slot, addressed at (dx0, dy0)
@@ -3063,9 +3201,108 @@ bool g_copyDmaTried = false;
 
 bool IRAM_ATTR onCopyDmaDone(async_memcpy_handle_t, async_memcpy_event_t *, void *arg)
 {
+#if GEA_RGB_IDF_POSITION && GEA_EMBEDDED_RGB_COPYBACK_DMA
+	for (int i = 0; i < kMaxPipeSlots; ++i)
+		if (arg == &g_slotPending[i]) g_slotCopies[i].fetch_add(1, std::memory_order_relaxed);
+#endif
 	static_cast<std::atomic<int> *>(arg)->fetch_sub(1, std::memory_order_release);
 	return false;
 }
+
+#if GEA_REUSE_STRIP_DMA
+// One pair of descriptor lists per SRAM slot. Only the replay core submits,
+// and waitSlotCopied releases the slot before its links are remounted.
+struct StripDma {
+	gdma_channel_handle_t tx = nullptr, rx = nullptr;
+	gdma_link_list_handle_t src[kMaxPipeSlots]{}, dst[kMaxPipeSlots]{};
+	int queue[kMaxPipeSlots]{};
+	int head = 0, count = 0;
+	portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
+	bool ready = false, tried = false;
+	std::atomic<unsigned> submitted{0};
+
+	void IRAM_ATTR start()
+	{
+		const int i = queue[head];
+		ESP_ERROR_CHECK(gdma_start(rx, gdma_link_get_head_addr(dst[i])));
+		ESP_ERROR_CHECK(gdma_start(tx, gdma_link_get_head_addr(src[i])));
+	}
+
+	static bool IRAM_ATTR done(gdma_channel_handle_t, gdma_event_data_t *, void *arg)
+	{
+		auto &self = *static_cast<StripDma *>(arg);
+		portENTER_CRITICAL_ISR(&self.lock);
+		const int i = self.queue[self.head];
+		self.head = (self.head + 1) % kMaxPipeSlots;
+		if (--self.count) self.start();
+		portEXIT_CRITICAL_ISR(&self.lock);
+		return onCopyDmaDone(nullptr, nullptr, &g_slotPending[i]);
+	}
+
+	bool init()
+	{
+		gdma_channel_alloc_config_t alloc{};
+		if (gdma_new_ahb_channel(&alloc, &tx, &rx) != ESP_OK) return false;
+		uint32_t mask = 0;
+		gdma_get_free_m2m_trig_id_mask(tx, &mask);
+		if (!mask) return false;
+		gdma_trigger_t trigger = GDMA_MAKE_TRIGGER(GDMA_TRIG_PERIPH_M2M, 0);
+		trigger.instance_id = __builtin_ctz(mask);
+		gdma_strategy_config_t strategy{};
+		strategy.owner_check = true;
+		strategy.auto_update_desc = true;
+		strategy.eof_till_data_popped = true;
+		gdma_transfer_config_t cfg{};
+		cfg.max_data_burst_size = 32;
+		cfg.access_ext_mem = true;
+		for (auto ch : {rx, tx}) {
+			if (gdma_reset(ch) != ESP_OK || gdma_connect(ch, trigger) != ESP_OK ||
+			    gdma_apply_strategy(ch, &strategy) != ESP_OK || gdma_config_transfer(ch, &cfg) != ESP_OK) return false;
+		}
+		gdma_link_list_config_t links{};
+		links.item_alignment = 4;
+		links.num_items = (pipeSlotRows() * kWidth * sizeof(uint16_t) + 4031) / 4032;
+		for (int i = 0; i < kMaxPipeSlots; ++i)
+			if (gdma_new_link_list(&links, &src[i]) != ESP_OK || gdma_new_link_list(&links, &dst[i]) != ESP_OK) return false;
+		gdma_rx_event_callbacks_t callbacks{};
+		callbacks.on_recv_eof = done;
+		return gdma_register_rx_event_callbacks(rx, &callbacks, this) == ESP_OK;
+	}
+
+	bool submit(int i, void *to, void *from, size_t n)
+	{
+		if ((reinterpret_cast<uintptr_t>(to) | reinterpret_cast<uintptr_t>(from) | n) & 63) return false;
+		if (!tried) {
+			tried = true;
+			ready = init();
+			if (!ready) {
+				for (auto l : src) if (l) gdma_del_link_list(l);
+				for (auto l : dst) if (l) gdma_del_link_list(l);
+				for (auto ch : {rx, tx}) if (ch) { gdma_disconnect(ch); gdma_del_channel(ch); }
+			}
+		}
+		if (!ready) return false;
+		gdma_buffer_mount_config_t buf{};
+		buf.buffer_alignment = 64;
+		buf.length = n;
+		buf.flags.mark_final = GDMA_FINAL_LINK_TO_NULL;
+		buf.buffer = from;
+		buf.flags.mark_eof = true;
+		if (gdma_link_mount_buffers(src[i], 0, &buf, 1, nullptr) != ESP_OK) return false;
+		buf.buffer = to;
+		buf.flags.mark_eof = false;
+		if (gdma_link_mount_buffers(dst[i], 0, &buf, 1, nullptr) != ESP_OK ||
+		    esp_cache_msync(to, n, ESP_CACHE_MSYNC_FLAG_DIR_M2C) != ESP_OK) return false;
+		portENTER_CRITICAL(&lock);
+		queue[(head + count) % kMaxPipeSlots] = i;
+		if (count++ == 0) start();
+		portEXIT_CRITICAL(&lock);
+		submitted.fetch_add(1, std::memory_order_relaxed);
+		return true;
+	}
+};
+StripDma stripDma;
+#endif
 
 bool copyDmaReady()
 {
@@ -3073,7 +3310,14 @@ bool copyDmaReady()
 	if (g_copyDmaTried) return false;
 	g_copyDmaTried = true;
 	async_memcpy_config_t cfg = ASYNC_MEMCPY_DEFAULT_CONFIG();
+#if CONFIG_IDF_TARGET_ESP32S3 && GEA_EMBEDDED_RGB_SINGLE_BUFFER
+	// Each slot submits one contiguous copy. IDF retains descriptor
+	// allocations per queue entry until reuse. Leave one spare for the
+	// completion callback returning the previous entry to the idle queue.
+	cfg.backlog = kMaxPipeSlots + 1;
+#else
 	cfg.backlog = 32;
+#endif
 #if CONFIG_IDF_TARGET_ESP32P4
 	// The P4's PSRAM sits on the AXI bus. On the CrowPanel 5.0 the CPU
 	// copy-back put ~770 KB of PSRAM writes a frame on the core that also
@@ -3096,7 +3340,22 @@ bool copyDmaReady()
 // could not start (the caller copies with the CPU instead).
 bool stageCopyRowsDma(const StageCopyJob &job, int y0, int y1)
 {
-	// Every transfer allocates its descriptors and a cache-line stash buffer
+#if GEA_REUSE_STRIP_DMA
+	// Gea3D already excluded unchanged bands. Queue the contiguous dirty
+	// strip directly, without hashing edge rows or walking the heap.
+	if (!g_regionH && !kFlipRows && xPortGetCoreID() == 0) {
+		const int rows = y1 - y0 + 1;
+		const auto *src = job.strip + static_cast<std::ptrdiff_t>(y0) * job.stride;
+		auto &counter = g_slotPending[job.slot];
+		counter.fetch_add(1, std::memory_order_relaxed);
+		if (stripDma.submit(job.slot, drawRow(y0), const_cast<uint16_t *>(src), rows * job.rowBytes)) {
+			std::memset(g_rowSumOk[job.buffer] + y0, 0, rows);
+			return true;
+		}
+		counter.fetch_sub(1, std::memory_order_relaxed);
+	}
+#endif
+	// Each fallback transfer allocates descriptors and a cache-line stash buffer
 	// from internal DMA-capable RAM. While that is short (the first frames
 	// after boot) the allocation fails -- loudly, on a log path no level
 	// silences -- so the CPU copies until there is room again.
@@ -3122,6 +3381,25 @@ bool stageCopyRowsDma(const StageCopyJob &job, int y0, int y1)
 		runDst = nullptr;
 		runRows = 0;
 	};
+	// Live scanout has no scroll ring. Keep each slot to one DMA completion
+	// even when unchanged rows split the strip into many small runs.
+#if GEA_EMBEDDED_RGB_SINGLE_BUFFER
+	if (!g_regionH && !kFlipRows) {
+		// Only the two edges can shrink a contiguous transfer. Leave the
+		// worker available for scene building instead of hashing its interior.
+		const auto source = [&](int y) { return job.strip + static_cast<std::ptrdiff_t>(y) * job.stride; };
+		while (y0 <= y1 && rowRepeats(job.buffer, y0, source(y0))) ++y0;
+		if (y0 > y1) return true;
+		while (y1 > y0 && rowRepeats(job.buffer, y1, source(y1))) --y1;
+		runDst = drawRow(y0);
+		runSrc = source(y0);
+		runRows = y1 - y0 + 1;
+		// DMA overwrites unchecked rows. Their old signatures are no longer valid.
+		if (runRows > 2) std::memset(g_rowSumOk[job.buffer] + y0 + 1, 0, runRows - 2);
+		flushRun();
+		return true;
+	}
+#endif
 	for (int y = y0; y <= y1; ++y) {
 		std::uint16_t *dst = drawRow(y);
 		const std::uint16_t *src = job.strip + static_cast<std::ptrdiff_t>(y) * job.stride;
@@ -3152,6 +3430,9 @@ void stageCopyRows(void *ctx, int y0, int y1)
 #if GEA_EMBEDDED_DISPLAY_RGB_BOUNCE
 #if CONFIG_IDF_TARGET_ESP32S3
 	if (kCopyBackDma && job.sums && job.stride == kWidth && xPortGetCoreID() != 0 && stageCopyRowsDma(job, y0, y1)) return;
+#if GEA_RGB_IDF_POSITION && GEA_EMBEDDED_RGB_COPYBACK_DMA
+	g_cpuStrips.fetch_add(1, std::memory_order_relaxed);
+#endif
 #endif
 	const bool waitRefill = static_cast<int>(xPortGetCoreID()) != g_panelIsrCore;
 	std::uint16_t *runStart = nullptr;
@@ -3191,7 +3472,12 @@ extern "C" void gea_replay_stage_pipeline(bool on)
 {
 	if (on) {
 #if GEA_RGB_COPY_DMA
+#if GEA_REUSE_STRIP_DMA
+		if (!g_stagePipeline && g_stripBuffer && g_stripHalves == 1 && g_stripRows % 3 == 0 && g_stripRows / 3 >= 4)
+			g_pipeSlots = 3;
+#else
 		if (kCopyBackDma && !g_stagePipeline && g_stripBuffer) copyDmaReady();
+#endif
 #endif
 		if (g_stagePipeline || !g_stripBuffer || pipeSlotRows() < 4 || (xPortGetCoreID() & 1) != 0) return;
 		if (g_replayStage[0].active) return;
@@ -3266,6 +3552,16 @@ extern "C" void gea_replay_stage_end()
 			gea_render_parallel_wait();
 			g_pipeInFlight = false;
 		}
+#if CONFIG_IDF_TARGET_ESP32S3 && GEA_EMBEDDED_RGB_SINGLE_BUFFER && GEA_EMBEDDED_RGB_COPYBACK_DMA
+		// Submit here so row-worker wakeups do not preempt the scene build.
+		// Reuse a slot only after DMA has released it, just as on the worker.
+		if (!copied && job.sums && stageCopyRowsDma(job, dy0, dy1)) {
+
+			g_pipeSlot = (g_pipeSlot + 1) % g_pipeSlots;
+			waitSlotCopied(g_pipeSlot);
+			copied = true;
+		}
+#endif
 		if (!copied && gea_render_parallel_rows_submit(stageCopyRows, &job, dy0, dy1)) {
 			g_pipeInFlight = true;
 			g_pipeSlot = (g_pipeSlot + 1) % g_pipeSlots;
@@ -3630,6 +3926,7 @@ void Display::flush()
 		copyUs += esp_timer_get_time() - swapStart;
 		yieldToIdleIfStarved();
 	}
+	if (GEA_EMBEDDED_RGB_SINGLE_BUFFER) yieldToIdleIfStarved();
 	noteFrameDiag(0, esp_timer_get_time() - start, pixels);
 	addFlushStats(esp_timer_get_time() - start, pixels);
 	addFlushStageStats(copyUs, cacheUs);
@@ -3689,6 +3986,7 @@ void Display::flushRects(const DisplayFlushRect *rects, int count, bool)
 		copyUs += esp_timer_get_time() - swapStart;
 		yieldToIdleIfStarved();
 	}
+	if (GEA_EMBEDDED_RGB_SINGLE_BUFFER) yieldToIdleIfStarved();
 	noteFrameDiag(1, esp_timer_get_time() - start, pixels);
 	addFlushStats(esp_timer_get_time() - start, pixels);
 	addFlushStageStats(copyUs, cacheUs);
@@ -3921,6 +4219,7 @@ void Display::flushRectsRasterized(const DisplayFlushRect *rects, int count, Dis
 		publishSwap();
 		yieldToIdleIfStarved();
 	}
+	if (GEA_EMBEDDED_RGB_SINGLE_BUFFER) yieldToIdleIfStarved();
 	noteFrameDiag(2, esp_timer_get_time() - start, px);
 	rebindCanvasToFramebuffer();
 }
@@ -4098,13 +4397,23 @@ void Display::setBrightness(int brightnessPercent)
 	applyBacklight();
 }
 
-// The panel always draws into a buffer it is not scanning and swaps at the
-// frame end; VSync off does not change that. Drawing into the scanned buffer
-// shows every frame half drawn (the background before the text over it) and
-// flickers on any app that redraws, so it is not a mode this panel offers.
-void Display::setVSync(bool) {}
+// Continuous IDF refills can switch completed frames between bands. Other
+// scanout paths still need frame-boundary swaps to protect the old front.
+void Display::setVSync(bool on) {
+#if GEA_RGB_IDF_POSITION
+	g_syncSwap.store(on, std::memory_order_relaxed);
+#else
+	(void)on;
+#endif
+}
 void Display::invalidate() {}
-bool Display::vsyncEnabled() { return g_swapFbs; }
+bool Display::vsyncEnabled() {
+#if GEA_RGB_IDF_POSITION
+	return g_swapFbs && g_syncSwap.load(std::memory_order_relaxed);
+#else
+	return g_swapFbs;
+#endif
+}
 void Display::vsyncWaitForFrame() {}
 
 void Display::clip(int *x0, int *y0, int *x1, int *y1) { stateCanvas().currentClip(x0, y0, x1, y1); }
@@ -4178,6 +4487,7 @@ void Display::scrollRect(int x, int y, int w, int h, int dx, int dy)
 			// scroll leaves stale rows; the caller repaints them and flushes only
 			// what it repainted (gea_display_scroll_rect_self_flushing).
 			g_swapDiag.rings++;
+			++g_ringScrollCount;
 			ensureBackReady();
 			changeRegion(y, h);
 			ScanMap &m = g_map[g_drawIndex];
@@ -4365,6 +4675,23 @@ extern "C" bool gea_display_scroll_rect_begin(int x, int y, int w, int h, int dx
 // was sending that buffer (current/next descriptor) -- at_start must stay 0.
 extern "C" void gea_display_panel_stats(char *out, int size)
 {
+	if (g_driverBounce) {
+		std::snprintf(out, static_cast<std::size_t>(size),
+		              "driver=idf ring=%d scrolls=%u rows=%u vsync=%u frames=%u missed=%u restarts=%u vsync_dev_max_us=%d",
+		              int(g_ringScroll), unsigned(g_ringScrollCount), unsigned(g_driverRows), unsigned(g_vsyncSeq), unsigned(g_frameSeq),
+		              unsigned(g_driverMissed), unsigned(g_vsyncRestarts), int(g_vsyncLateMaxUs));
+#if GEA_RGB_IDF_POSITION && GEA_EMBEDDED_RGB_COPYBACK_DMA
+		const auto used = std::strlen(out);
+		std::snprintf(out + used, static_cast<std::size_t>(size) - used,
+		              " dma_completed=%u,%u,%u cpu_strips=%u",
+		              g_slotCopies[0].load(), g_slotCopies[1].load(), g_slotCopies[2].load(), g_cpuStrips.load());
+#if GEA_REUSE_STRIP_DMA
+		const auto offset = std::strlen(out);
+		std::snprintf(out + offset, static_cast<std::size_t>(size) - offset, " pooled=%u", stripDma.submitted.load());
+#endif
+#endif
+		return;
+	}
 	const RefillStats r = g_refill;
 	std::memset(&g_refill, 0, sizeof(g_refill));
 	int n = std::snprintf(out, static_cast<std::size_t>(size), "vsync_dev_max_us=%d vsync_dev_gt200=%u ", static_cast<int>(g_vsyncLateMaxUs), static_cast<unsigned>(g_vsyncLate200));

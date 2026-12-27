@@ -62,6 +62,8 @@ if(GEA_EMBEDDED_APP)
     set(GEA_EMBEDDED_APP_NATIVE_SOURCE_RELS "")
     if(GEA_EMBEDDED_APP_META_LENGTH GREATER 3)
         list(SUBLIST GEA_EMBEDDED_APP_META_LIST 3 -1 GEA_EMBEDDED_APP_NATIVE_SOURCE_RELS)
+        # Objective-C sources are an app's Apple side; no ESP32 toolchain compiles them.
+        list(FILTER GEA_EMBEDDED_APP_NATIVE_SOURCE_RELS EXCLUDE REGEX "\\.mm?$")
     endif()
     if(NOT IS_ABSOLUTE "${GEA_EMBEDDED_APP_DIR}")
         message(FATAL_ERROR "GEA_EMBEDDED_APP_META must start with the app's absolute directory (got '${GEA_EMBEDDED_APP_DIR}')")
@@ -266,15 +268,20 @@ if(GEA_APP_CANVAS_ONLY)
     set(GEA_FW_CXX_SOURCES
         "${GEA_ENGINE}/ui/canvas_element.cpp"
         "${GEA_ENGINE}/canvas.cpp"
+        # The canvas present path retains and releases the images it draws.
+        "${GEA_ENGINE}/image_store.cpp"
         "${GEA_ENGINE}/bitmap_font.cpp"
         "${GEA_ENGINE}/rasterized_font.cpp"
         "${GEA_CORE}/app_frame_perf.cpp"
         "${GEA_CORE}/runtime.cpp"
+        # gea_app_entry drains a loaded program and runs worker callbacks.
+        "${GEA_CORE}/program.cpp"
+        "${GEA_HOST}/host/worker.cpp"
         "${GEA_CORE}/events.cpp"
         "${GEA_HOST}/host/timers.cpp"
         "${GEA_HOST}/host/display.cpp"
     )
-    set(GEA_FW_C_SOURCES "")
+    set(GEA_FW_C_SOURCES "${GEA_ENGINE}/vendor/AnimatedGIF/AnimatedGIF.c")
     set(GEA_FW_APP_SENSITIVE_SOURCES "")
 endif()
 
@@ -287,9 +294,18 @@ list(APPEND GEA_FW_CXX_SOURCES
     "${GEA_HOST}/host/gpio.cpp"
     "${GEA_EMBEDDED_ROOT}/targets/esp32/gpio.cpp"
     "${GEA_EMBEDDED_ROOT}/targets/esp32/uart.cpp"
-    "${GEA_EMBEDDED_ROOT}/targets/esp32/device_io.cpp"
     "${GEA_EMBEDDED_ROOT}/targets/esp32/esp_now.cpp"
 )
+
+# The app-facing I2C bus and deep sleep (host/device_io.h). When the CLI's
+# analysis proved the app uses neither I2C nor Power, the answers-unavailable
+# stand-in replaces it, so the I2C master driver and the bus stay out. Without
+# the define (an older CLI) the real one stays linked.
+if(NOT DEFINED GEA_EMBEDDED_CAPABILITY_DEVICE_IO OR GEA_EMBEDDED_CAPABILITY_DEVICE_IO)
+    list(APPEND GEA_FW_CXX_SOURCES "${GEA_EMBEDDED_ROOT}/targets/esp32/device_io.cpp")
+else()
+    list(APPEND GEA_FW_CXX_SOURCES "${GEA_EMBEDDED_ROOT}/targets/esp32/device_io_absent.cpp")
+endif()
 
 # A program host's loader (geapp/geapp_loader.h), its export table and the
 # flash volume programs run from in place.
@@ -305,6 +321,14 @@ endif()
 # The one wrapper of ESP-IDF's panic handler; boards and Home hook into it
 # (services/panic_hook.cpp) rather than wrapping it themselves.
 list(APPEND GEA_FW_CXX_SOURCES "${GEA_EMBEDDED_ROOT}/targets/esp32/services/panic_hook.cpp")
+
+# The ESP32-S3's ROM memmove copies byte by byte (services/memmove.cpp).
+if(CONFIG_IDF_TARGET_ESP32S3)
+    list(APPEND GEA_FW_CXX_SOURCES "${GEA_EMBEDDED_ROOT}/targets/esp32/services/memmove.cpp")
+endif()
+
+# Runs a busy app's code from PSRAM on the ESP32-S3; empty elsewhere.
+list(APPEND GEA_FW_CXX_SOURCES "${GEA_EMBEDDED_ROOT}/targets/esp32/services/hot_code.cpp")
 
 function(gea_framework_compile_definitions)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE ${ARGN})
@@ -436,6 +460,11 @@ function(gea_apply_app_native_build)
 
     # services/panic_hook.cpp: the shared panic handler wrapper.
     target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_panic_handler" "-Wl,-u,__wrap_esp_panic_handler")
+
+    # services/memmove.cpp: word copies in place of the ESP32-S3 ROM's.
+    if(CONFIG_IDF_TARGET_ESP32S3)
+        target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=memmove" "-Wl,-u,__wrap_memmove")
+    endif()
 
     # Home exports its own symbols to the programs it loads. The table is a
     # reserved array filled from the linked ELF's symbol table after the link

@@ -240,6 +240,9 @@ public:
 		for (int i = 0; i < count; ++i) {
 			const auto &c = commands[i];
 			switch (c.type) {
+			case T::PaintRows:
+				// The canvas paints rows itself for a display without gea_display_paints_rows.
+				break;
 			case T::Clear:
 				canvas_.setGlobalAlpha(255);
 				// e-paper is white paper: clear to white (gray4 15) so content has

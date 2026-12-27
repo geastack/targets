@@ -69,6 +69,9 @@ extern "C" void IRAM_ATTR gea_wake_application_isr()
 // A display whose panel link is slower than drawing can collect every flush
 // the app frame makes and send them once, merged, at the trailing flush.
 extern "C" void gea_display_frame_collect(bool collect) __attribute__((weak));
+// A display may still be sending the end of a frame when the next one starts.
+// It finishes here when no frame follows right away.
+extern "C" void gea_display_frame_idle() __attribute__((weak));
 
 #if GEA_EMBEDDED_COMPARISON_BENCHMARK
 #include <sys/time.h>
@@ -501,7 +504,18 @@ public:
 #if !defined(GEA_EMBEDDED_DIRECT_CANVAS_CONTEXT) || !GEA_EMBEDDED_DIRECT_CANVAS_CONTEXT
 		if (callbacks.frame) dispatchFrameTouches();
 #endif
-		if (callbacks.frame) callbacks.frame(FrameScheduler::nowMs(), callbacks.context);
+		if (callbacks.frame) {
+			int frameMs = FrameScheduler::nowMs();
+#if GEA_EMBEDDED_DISPLAY_COHERENT_BANDS
+			// A queued scan edge may wait for DMA. Integrate motion against
+			// the panel clock, independent of how late the task woke up.
+			if (vsyncDriven_.load(std::memory_order_acquire)) {
+				const auto age = static_cast<uint32_t>(frameStartUs) - lastVsyncPostUs_.load(std::memory_order_acquire);
+				if (age < 10000u) frameMs = static_cast<int>((frameStartUs - age) / 1000);
+			}
+#endif
+			callbacks.frame(frameMs, callbacks.context);
+		}
 		if (vsyncDriven_.load(std::memory_order_acquire)) {
 #if !defined(GEA_EMBEDDED_DIRECT_CANVAS_CONTEXT) || !GEA_EMBEDDED_DIRECT_CANVAS_CONTEXT
 			// The phase-set is kept (watchdog stall report); only the timing reads +
@@ -721,13 +735,18 @@ public:
 		frameInProgress_.store(false, std::memory_order_release);
 		setFrameStage(FrameStage::Idle);
 		const int64_t frameDoneUs = esp_timer_get_time();
-#if GEA_EMBEDDED_DISPLAY_CO5300_PRESENT_CS_HELD_STREAM && !GEA_NATIVE_DEBUGGER
+#if (GEA_EMBEDDED_DISPLAY_CO5300_PRESENT_CS_HELD_STREAM && !GEA_NATIVE_DEBUGGER) || GEA_EMBEDDED_DISPLAY_COHERENT_BANDS
 		// An edge during the synchronous DMA drain is still usable within
 		// the extra scanline lead. Only admit an edge newer than this frame.
 		if (vsyncDriven_.load(std::memory_order_acquire)) {
 			const auto edge = lastVsyncPostUs_.load(std::memory_order_acquire);
 			const auto age = static_cast<uint32_t>(frameDoneUs) - edge;
-			if (age <= 3200u && age < frameDoneUs - frameStartUs &&
+			#if GEA_EMBEDDED_DISPLAY_COHERENT_BANDS
+			constexpr unsigned edgeBudgetUs = 9500;
+#else
+			constexpr unsigned edgeBudgetUs = 3200;
+#endif
+			if (age <= edgeBudgetUs && age < frameDoneUs - frameStartUs &&
 				!eventPending_.exchange(true, std::memory_order_acq_rel)) {
 				gea::framework::events::Event event{};
 				event.type = gea::framework::events::EventType::Frame;
@@ -946,6 +965,7 @@ public:
 		const bool timerCatchUpDue = catchUpFrameDue_.exchange(false, std::memory_order_acq_rel);
 #if GEA_EMBEDDED_FRAME_SCHEDULER_DROP_CATCHUP_FRAMES
 		catchUpRequest_.store(false, std::memory_order_release);
+		if (gea_display_frame_idle) gea_display_frame_idle();
 		vTaskDelay(1);
 #else
 		// Graceful overrun: if this frame exceeded the frame budget, or the frame
@@ -966,6 +986,7 @@ public:
 #endif
 			&& (timerCatchUpDue || (frameDoneUs - frameStartUs) >= frameIntervalUs());
 		catchUpRequest_.store(catchUpRequested, std::memory_order_release);
+		if (!catchUpRequested && gea_display_frame_idle) gea_display_frame_idle();
 		bool forceIdleYield = false;
 	#if GEA_EMBEDDED_FRAME_SCHEDULER_MAX_CATCHUP_FRAMES_BEFORE_YIELD > 0
 		// A queued panel event is a busy frame too. Bound the burst, but

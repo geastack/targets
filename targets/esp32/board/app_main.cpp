@@ -15,6 +15,7 @@ namespace gea::targets::esp32::wifi {
 void registerDriver();
 }
 #include "memory_config.h"
+#include "platform/internal_stack.h"
 #include "runtime.h"
 #include "services/buttons.h"
 #include "services/device_control.h"
@@ -203,6 +204,13 @@ extern "C" void app_main(void)
 	logHeapProbe("app_main:before_runtime");
 #endif
 #if GEA_EMBEDDED_RUNTIME_TASK_STACK_BYTES
+#if GEA_EMBEDDED_RUNTIME_TASK_STACK_EXTERNAL && GEA_EMBEDDED_APP_USES_FLASH_IO
+	// Reserve a contiguous internal stack before display DMA sizes its buffers.
+	// The first file read may run during module initialization on the PSRAM task.
+	if (!gea::platform::reserveInternalStackWorker()) {
+		ESP_LOGW(kTag, "Flash I/O stack reservation failed; will retry on first use");
+	}
+#endif
 	// Boot includes SPIFFS/NVS and must finish before entering a PSRAM stack.
 	if (!gea::framework::Runtime::boot(runtimeOptions())) {
 		ESP_LOGE(kTag, "Gea bring-up failed; the UI will not start (the app's own tasks keep running)");

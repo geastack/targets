@@ -122,8 +122,15 @@ for (const cmakePath of esp32TargetCMakeFiles) {
   // The application component lives in the chip-family layer the board
   // includes (esp32/board/board_component.cmake or the SPI panel component);
   // follow every such include and check the combined text.
+  // Heltec boards bind the common directory before including the SPI component.
+  const shared = targetCmake.match(/^set\(shared "([^"]+)"\)/m)?.[1]
+  const panel = targetCmake.match(/include\("\$\{CMAKE_CURRENT_LIST_DIR\}\/([^"]+\/vision_master\.cmake)"\)/)
+  const component = panel
+    ? targetCmake + '\n' + readFileSync(resolve(dirname(cmakePath), panel[1]), 'utf8')
+    : targetCmake
+  const expanded = shared ? component.replaceAll('${shared}', shared) : component
   const sharedIncludes = [
-    ...targetCmake.matchAll(
+    ...expanded.matchAll(
       /include\("\$\{(CMAKE_CURRENT_LIST_DIR|GEA_EMBEDDED_ROOT)\}\/([^"$]+\/(?:main\/CMakeLists\.txt|board_component\.cmake|gea_spi_panel_component\.cmake))"\)/g
     )
   ]

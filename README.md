@@ -84,6 +84,7 @@ where that definition names the display.
 | `esp32-s3-devkit-n16r8` | ESP32-S3 | `esp32-s3-touch-amoled-2.06` | headless |  |
 | `esp32-s3-waveshare-touch-lcd-7` | ESP32-S3 | `esp32-s3-touch-amoled-2.06` | rgb_panel RGB 800×480 |  |
 | `esp32-s3-elecrow-crowpanel-advance-5.0` | ESP32-S3 | `esp32-s3-touch-amoled-2.06` | rgb_panel RGB 800×480 |  |
+| `esp32-s3-viewe-uedx80480050e-wb-b` | ESP32-S3 | `esp32-s3/base` | rgb_panel RGB 800×480 | [VIEWE](targets/esp32-s3/viewe/README.md) |
 | `esp32-s3-elecrow-crowpanel-advance-7.0` | ESP32-S3 | `esp32-s3-touch-amoled-2.06` | rgb_panel RGB 800×480 |  |
 | `esp32-s3-touch-amoled-2.06` | ESP32-S3 | `esp32-s3-touch-amoled-2.06` |  |  |
 | `esp32-s3-touch-amoled-1.8` | ESP32-S3 | `esp32-s3-touch-amoled-1.8` |  |  |
@@ -101,6 +102,7 @@ where that definition names the display.
 | `esp32-p4-m5stack-tab5` | ESP32-P4 | `esp32-p4-m5stack-tab5` |  | [README](targets/esp32-p4/m5stack/tab5/README.md) |
 | `esp32-p4-waveshare-touch-lcd-3.5` | ESP32-P4 | `esp32-p4-waveshare-touch-lcd-3.5` |  |  |
 | `esp32-p4` | ESP32-P4 | `esp32-p4` |  | composable base |
+| `esp32-p4-viewe-uep4s070h1024v600c-wba` | ESP32-P4 | `esp32-p4/base` | JD9165 MIPI-DSI 1024×600 | [VIEWE](targets/esp32-p4/viewe/README.md) |
 | `esp32-p4-elecrow-crowpanel-advanced-5.0` | ESP32-P4 | `esp32-p4` | rgb_panel RGB 800×480 |  |
 | `esp32-p4-waveshare-knob-touch-amoled-1.75` | ESP32-P4 | `esp32-p4` | co5300 MIPI-DSI 466×466 |  |
 | `rp2350-waveshare-touch-amoled-2.41` | RP2350 | `rp2350-waveshare-touch-amoled-2.41` |  | [README](targets/rp2350/waveshare/touch-amoled-2.41/README.md) |
@@ -112,6 +114,7 @@ where that definition names the display.
 | `esp32-s3-touch-lcd-3.49` | ESP32-S3 | `esp32-s3-touch-lcd-3.49` |  |  |
 | `esp32-s31-espressif-mosaico` | ESP32-S31 | `esp32-s31-espressif-mosaico` |  | [README](targets/esp32-s31/espressif/mosaico/README.md) |
 | `esp32-s31` | ESP32-S31 | `esp32-s31` |  | composable base |
+| `esp32-s31-viewe-desknob` | ESP32-S31 | `esp32-s31/base` | gc9b72 QSPI 360×360 | [VIEWE](targets/esp32-s31/viewe/README.md) |
 | `esp32-s31-waveshare-touch-lcd-4.3c` | ESP32-S31 | `esp32-s31` | rgb_panel RGB 800×480 |  |
 | `esp32-s3-m5stack-stopwatch` | ESP32-S3 | `esp32-s3-m5stack-stopwatch` |  | [README](targets/esp32-s3/m5stack/stopwatch/README.md) |
 | `esp32-s3-touch-lcd-1.54` | ESP32-S3 | `esp32-s3-touch-lcd-1.54` |  | [README](targets/esp32-s3/waveshare/touch-lcd-1.54/README.md) |

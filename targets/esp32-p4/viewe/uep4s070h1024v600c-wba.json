@@ -1,0 +1,207 @@
+{
+  "id": "esp32-p4-viewe-uep4s070h1024v600c-wba",
+  "extends": "esp32-p4",
+  "adapter": "esp32-idf",
+  "mcu": "esp32p4",
+  "_source": "VIEWESMART/7-1024X600-ESP32-P4-C6-TOUCH-DISPLAY 0e94d84, 11_7inch_lvgl_demo_v9 and 07_wifistation",
+  "chipRevision": 1,
+  "cpuFreq": 320,
+  "psram": { "xip": true },
+  "psramMallocAlwaysInternal": 16384,
+  "psramMallocReserveInternal": 32768,
+  "cache": { "l2SizeKb": 256, "l2LineBytes": 128 },
+  "flashSize": "16MB",
+  "flashMode": "qio",
+  "flashFreq": 40,
+  "console": {
+    "transport": "uart",
+    "uart": 0,
+    "baud": 115200
+  },
+  "buses": {
+    "i2c": {
+      "sda": 7,
+      "scl": 8
+    }
+  },
+  "chips": {
+    "display": {
+      "driver": "jd9165",
+      "interface": "mipi-dsi",
+      "width": 1024,
+      "height": 600,
+      "pclkHz": 50000000,
+      "hsyncPulseWidth": 20,
+      "hsyncBackPorch": 136,
+      "hsyncFrontPorch": 160,
+      "vsyncPulseWidth": 2,
+      "vsyncBackPorch": 12,
+      "vsyncFrontPorch": 20,
+      "scanFramebuffers": 2,
+      "lanes": 2,
+      "laneBitRateMbps": 600,
+      "phyLdo": {
+        "channel": 3,
+        "voltageMv": 2500
+      },
+      "pins": {
+        "reset": 22,
+        "backlight": 23
+      },
+      "powerSequence": [
+        {
+          "pin": 4,
+          "delayMs": 30
+        },
+        {
+          "pin": 5
+        }
+      ],
+      "initCommands": [
+        {"command": 48, "data": [0], "delayMs": 0},
+        {"command": 247, "data": [73, 97, 2, 0], "delayMs": 0},
+        {"command": 48, "data": [1], "delayMs": 0},
+        {"command": 4, "data": [12], "delayMs": 0},
+        {"command": 5, "data": [8], "delayMs": 0},
+        {"command": 11, "data": [17], "delayMs": 0},
+        {"command": 32, "data": [4], "delayMs": 0},
+        {"command": 31, "data": [0], "delayMs": 0},
+        {"command": 35, "data": [56], "delayMs": 0},
+        {"command": 40, "data": [24], "delayMs": 0},
+        {"command": 41, "data": [41], "delayMs": 0},
+        {"command": 42, "data": [1], "delayMs": 0},
+        {"command": 43, "data": [41], "delayMs": 0},
+        {"command": 44, "data": [1], "delayMs": 0},
+        {"command": 48, "data": [2], "delayMs": 0},
+        {"command": 0, "data": [5], "delayMs": 0},
+        {"command": 1, "data": [34], "delayMs": 0},
+        {"command": 2, "data": [8], "delayMs": 0},
+        {"command": 3, "data": [18], "delayMs": 0},
+        {"command": 4, "data": [22], "delayMs": 0},
+        {"command": 5, "data": [100], "delayMs": 0},
+        {"command": 6, "data": [0], "delayMs": 0},
+        {"command": 7, "data": [0], "delayMs": 0},
+        {"command": 8, "data": [120], "delayMs": 0},
+        {"command": 9, "data": [0], "delayMs": 0},
+        {"command": 10, "data": [4], "delayMs": 0},
+        {"command": 11, "data": [22, 23, 11, 13, 13, 13, 17, 16, 7, 7, 9], "delayMs": 0},
+        {"command": 12, "data": [9, 30, 30, 28, 28, 13, 13, 13, 13, 13, 13], "delayMs": 0},
+        {"command": 13, "data": [10, 5, 11, 13, 13, 13, 17, 16, 6, 6, 8], "delayMs": 0},
+        {"command": 14, "data": [8, 31, 31, 29, 29, 13, 13, 13, 13, 13, 13], "delayMs": 0},
+        {"command": 15, "data": [10, 5, 13, 11, 13, 13, 17, 16, 29, 29, 31], "delayMs": 0},
+        {"command": 16, "data": [31, 8, 8, 6, 6, 13, 13, 13, 13, 13, 13], "delayMs": 0},
+        {"command": 17, "data": [22, 23, 13, 11, 13, 13, 17, 16, 28, 28, 30], "delayMs": 0},
+        {"command": 18, "data": [30, 9, 9, 7, 7, 13, 13, 13, 13, 13, 13], "delayMs": 0},
+        {"command": 19, "data": [0, 0, 0, 0], "delayMs": 0},
+        {"command": 20, "data": [0, 0, 65, 65], "delayMs": 0},
+        {"command": 21, "data": [0, 0, 0, 0], "delayMs": 0},
+        {"command": 23, "data": [0], "delayMs": 0},
+        {"command": 24, "data": [133], "delayMs": 0},
+        {"command": 25, "data": [6, 9], "delayMs": 0},
+        {"command": 26, "data": [5, 8], "delayMs": 0},
+        {"command": 27, "data": [10, 4], "delayMs": 0},
+        {"command": 38, "data": [0], "delayMs": 0},
+        {"command": 39, "data": [0], "delayMs": 0},
+        {"command": 48, "data": [6], "delayMs": 0},
+        {"command": 18, "data": [63, 38, 39, 53, 45, 52, 63, 63, 63, 53, 42, 32, 22, 8], "delayMs": 0},
+        {"command": 19, "data": [63, 38, 40, 53, 39, 41, 41, 47, 53, 47, 38, 32, 22, 8], "delayMs": 0},
+        {"command": 48, "data": [10], "delayMs": 0},
+        {"command": 2, "data": [79], "delayMs": 0},
+        {"command": 11, "data": [64], "delayMs": 0},
+        {"command": 48, "data": [13], "delayMs": 0},
+        {"command": 13, "data": [4], "delayMs": 0},
+        {"command": 16, "data": [12], "delayMs": 0},
+        {"command": 17, "data": [12], "delayMs": 0},
+        {"command": 18, "data": [12], "delayMs": 0},
+        {"command": 19, "data": [12], "delayMs": 0},
+        {"command": 48, "data": [0], "delayMs": 0},
+        {"command": 17, "data": [], "delayMs": 120},
+        {"command": 41, "data": [], "delayMs": 20}
+      ]
+    },
+    "touch": {
+      "driver": "gt911",
+      "interface": "i2c",
+      "i2cHz": 400000,
+      "pins": {}
+    },
+    "audio": {
+      "driver": "ns4168",
+      "interface": "i2s",
+      "pins": {
+        "powerAmplifier": 31,
+        "bclk": 33,
+        "ws": 32,
+        "dout": 34,
+        "micBclk": 26,
+        "micDin": 27
+      },
+      "microphone": "pdm"
+    }
+  },
+  "wireless": {
+    "coprocessor": "esp32c6",
+    "transport": "sdio",
+    "slot": 1,
+    "busWidth": 4,
+    "clockKhz": 40000,
+    "resetActiveHigh": true,
+    "pins": {
+      "clk": 18,
+      "cmd": 19,
+      "d0": 14,
+      "d1": 15,
+      "d2": 16,
+      "d3": 17,
+      "reset": 54
+    }
+  },
+  "storage": {
+    "microSD": {
+      "interface": "sdmmc-1bit",
+      "pins": {
+        "clk": 43,
+        "cmd": 44,
+        "data0": 39
+      }
+    }
+  },
+  "controls": {
+    "launcherButton": {
+      "pin": 35,
+      "activeLevel": 0
+    }
+  },
+  "partitions": {
+    "nvs": {
+      "type": "data",
+      "subtype": "nvs",
+      "offset": "0x9000",
+      "size": "0x6000"
+    },
+    "otadata": {
+      "type": "data",
+      "subtype": "ota",
+      "offset": "0xf000",
+      "size": "0x2000"
+    },
+    "phy_init": {
+      "type": "data",
+      "subtype": "phy",
+      "offset": "0x11000",
+      "size": "0x1000"
+    },
+    "ota_0": {
+      "type": "app",
+      "subtype": "ota_0",
+      "offset": "0x20000",
+      "size": "0x7f0000"
+    },
+    "ota_1": {
+      "type": "app",
+      "subtype": "ota_1",
+      "offset": "0x810000",
+      "size": "0x7f0000"
+    }
+  }
+}

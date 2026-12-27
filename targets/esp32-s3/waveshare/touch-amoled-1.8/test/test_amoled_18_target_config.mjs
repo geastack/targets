@@ -56,6 +56,7 @@ assert.doesNotMatch(sdkconfigDefaults, /CONFIG_ESPTOOLPY_FLASHSIZE_32MB=y/)
 const targets = JSON.parse(read('targets.json'))
 assert.deepEqual(targets['esp32-s3-touch-amoled-1.8'], {
   adapter: 'esp32-idf',
+  clockProfile: 's3',
   targetPath: 'targets/esp32-s3/waveshare/touch-amoled-1.8',
   flashSize: '16MB',
   flashMode: 'qio',
@@ -63,7 +64,27 @@ assert.deepEqual(targets['esp32-s3-touch-amoled-1.8'], {
   idfTarget: 'esp32s3',
   esptoolChip: 'esp32s3',
   // Full-duplex audio needs the IPC stack budget returned to TLS/DMA.
-  ipcTaskStackSize: '4096'
+  ipcTaskStackSize: '4096',
+  board: {
+    "id": "waveshare-amoled-18",
+    "label": "Waveshare ESP32-S3 Touch AMOLED 1.8",
+    "alias": "amoled-18",
+    "mcu": "ESP32-S3",
+    "capabilities": {
+      "display": "1.8 inch AMOLED touch panel",
+      "touch": "board integrated touch",
+      "wireless": [
+        "WiFi",
+        "BLE"
+      ],
+      "storage": [
+        "flash",
+        "PSRAM"
+      ],
+      "audio": [],
+      "gps": false
+    }
+  }
 })
 
 const sh8601Binding = read('targets/esp32/chip_bindings/displays/sh8601.cpp')

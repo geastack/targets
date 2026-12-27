@@ -23,10 +23,37 @@ assert.deepEqual(
   targetMetadata['rp2350-tufty-2350'],
   {
     adapter: 'rp2350-pico',
+    clockProfile: 'rp2350',
     targetPath: 'targets/rp2350/pimoroni/tufty-2350',
     flashSize: '16MB',
     appPlatform: 'rp2350',
-    compatibleAppPlatforms: ['esp32']
+    compatibleAppPlatforms: ['esp32'],
+    board: {
+      "id": "pimoroni-tufty-2350",
+      "label": "Pimoroni Tufty 2350",
+      "alias": "tufty-2350",
+      "mcu": "RP2350",
+      "capabilities": {
+        "display": "2.8 inch 320x240 IPS LCD (ST7789 parallel)",
+        "touch": "none",
+        "wireless": [
+          "WiFi",
+          "BLE"
+        ],
+        "storage": [
+          "16 MB flash",
+          "8 MB PSRAM"
+        ],
+        "audio": [],
+        "gps": false,
+        "sensors": [
+          "PCF85063 RTC",
+          "buttons",
+          "battery sense",
+          "rear lighting"
+        ]
+      }
+    }
   },
   'Tufty target should advertise its Pico SDK adapter metadata'
 )
@@ -221,4 +248,3 @@ assert.match(panel, /gRasterLine\[kPanelWidth\]/, 'Tufty panel stream raster sho
 assert.match(panel, /expandRowFromFramebuffer/, 'Tufty panel should expand framebuffer rows for lo-res modes')
 assert.match(panel, /for \(int repeat = 0; repeat < kPanelScale; \+\+repeat\)/, 'Tufty panel should repeat pixels for scaled modes')
 assert.match(panel, /beginPixels\(0, 0, kNativePanelWidth - 1, kNativePanelHeight - 1\)/, 'Tufty panel clear should cover the native panel')
-

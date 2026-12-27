@@ -19,6 +19,9 @@
 namespace gea::targets::esp32::wifi {
 void registerDriver();
 }
+namespace gea::targets::esp32::ethernet {
+void registerDriver();
+}
 
 // Registers the platform camera backend (host/camera.cpp) with the runtime's
 // board-independent <camera> preview seam. Forward-declared here for the same
@@ -113,12 +116,18 @@ void gea_plugin_cpp_register_prelude() __attribute__((weak));
 // state as the state to restore. Not in a header, but not static either.
 extern "C" void s_cache_hal_init_ctx(void);
 
+#if !CONFIG_ESP32P4_SELECTS_REV_LESS_V3
 namespace {
 // Cache autoload (the P4's hardware prefetch) over PSRAM: on a miss or hit
 // the L1 data cache and the L2 fetch the next lines ahead. IDF leaves it
 // off. Frames, vertex buffers and display lists in PSRAM are walked
 // forward, and with it gea3d's heavy 3D frames build and paint ~20% faster
 // (3,400 triangles: build 19 -> 16 ms, paint 19 -> 15 ms on the CoreP4X).
+//
+// Revision 3 silicon only. The one v1.3 board tried (VIEWE 7", 360 MHz, code
+// and data in PSRAM) read wrong data within seconds with it on. That board's
+// core supply is also too low for 360 MHz (its README), so this may be the
+// board and not the chip.
 void enablePsramAutoload()
 {
 	struct l1_dcache_l2_autoload_config config = {};
@@ -139,10 +148,13 @@ void enablePsramAutoload()
 	s_cache_hal_init_ctx();
 }
 }  // namespace
+#endif
 
 extern "C" void app_main(void)
 {
+#if !CONFIG_ESP32P4_SELECTS_REV_LESS_V3
 	enablePsramAutoload();
+#endif
 	if (gea_plugin_cpp_register_prelude) gea_plugin_cpp_register_prelude();
 #if GEA_BOARD_HAS_RTC
 	// Before anything reads the wall clock: a board with a battery-backed RTC
@@ -172,6 +184,7 @@ extern "C" void app_main(void)
 #ifndef GEA_EMBEDDED_WIFI_DISABLED
 	gea::targets::esp32::wifi::registerDriver();
 #endif
+	gea::targets::esp32::ethernet::registerDriver();
 
 	// Wire the microSD card as the persistent file-cache backend (used by the
 	// runtime image host's loadFile/writeFile — e.g. the maps OSM tile cache).

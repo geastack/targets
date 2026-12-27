@@ -386,7 +386,7 @@ namespace
   }
 #endif
 
-  // The partition table this firmware was built with (main/CMakeLists.txt
+  // The partition table this firmware was built with (board.cmake
   // embeds the build's partition-table.bin). A board flashed with an older
   // layout keeps it until something rewrites 0x8000, and on this board the only
   // other writer is the ROM downloader, which needs BOOT held through a power

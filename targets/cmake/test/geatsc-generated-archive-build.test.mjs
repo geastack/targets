@@ -18,8 +18,22 @@ import path from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
-import { buildGeneratedArchive, defaultJobCount, parseDepfile } from '../geatsc-generated-archive-build.mjs'
+import { buildGeneratedArchive, defaultJobCount, parseDepfile, workerCompileFlags } from '../geatsc-generated-archive-build.mjs'
 import { cmakeBinary } from './cmake-binary.mjs'
+
+test('ESP32 workers are compiled for speed, except in a build meant for a debugger', () => {
+  const quiet = ['-Wno-array-bounds', '-Wno-stringop-overflow', '-Wno-stringop-overread']
+  for (const gcc of ['/bin/xtensa-esp32s3-elf-g++', 'xtensa-esp-elf-g++.exe']) {
+    const flags = workerCompileFlags(gcc, ['-Os', '-g'])
+    assert.equal(flags[0], '-O3')
+    assert.ok(flags.includes('-freorder-blocks') && flags.includes('--param=max-unswitch-insns=800'))
+    assert.deepEqual(flags.slice(-3), quiet)
+  }
+  assert.deepEqual(workerCompileFlags('riscv32-esp-elf-g++', ['-O2']), ['-O3', ...quiet])
+  assert.deepEqual(workerCompileFlags('xtensa-esp32s3-elf-g++', ['-O2', '-Og']), [])
+  assert.deepEqual(workerCompileFlags('riscv32-esp-elf-g++', ['-O0']), [])
+  assert.deepEqual(workerCompileFlags('arm-none-eabi-g++', ['-O2']), [])
+})
 
 const temporaryRoots = []
 after(() => {
@@ -336,6 +350,54 @@ test('CMake archive helper delegates to the incremental runner', () => {
   )
   assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}\n${result.error ?? ''}`)
   assert.deepEqual(JSON.parse(readFileSync(archive, 'utf8')), ['cmake-wrapper.cpp'])
+})
+
+test('only worker units are compiled for speed, and a debug level rebuilds them without it', async () => {
+  const root = temporaryRoot()
+  const fake = fakeToolchain(root)
+  const compiler = fake.compiler.replace('fake-compiler', 'riscv32-esp-elf-g++')
+  copyFileSync(fake.compiler, compiler)
+  const worker = path.join(root, 'worker-d3bf4ee1ae1f4d6a')
+  mkdirSync(worker)
+  const sources = [path.join(root, 'app.cpp'), path.join(root, 'worker-pool.cpp'), path.join(worker, 'physics.worker.cpp')]
+  for (const source of sources) writeFileSync(source, 'int x;\n')
+  const sourceList = path.join(root, 'sources.txt')
+  const flagsFile = path.join(root, 'flags.rsp')
+  writeFileSync(sourceList, sources.join('\n'))
+  process.env.FAKE_COMPILE_LOG = fake.compileLog
+  process.env.FAKE_COMPILE_DELAY_MS = '1'
+  const build = async (level) => {
+    writeFileSync(flagsFile, `${level}\n`)
+    writeFileSync(fake.compileLog, '')
+    await buildGeneratedArchive({
+      sourceList, archive: path.join(root, 'lib.a'), objectDir: path.join(root, 'objects'), depfile: path.join(root, 'lib.d'),
+      flagsFile, compiler, ar: fake.ar, jobs: 1,
+    })
+    return compileEvents(fake.compileLog)
+      .filter((event) => event.type === 'start')
+      .map((event) => [event.name, ...event.args.filter((flag) => /^-O/.test(flag))].join(' '))
+  }
+  assert.deepEqual(await build('-O2'), ['app.cpp', 'worker-pool.cpp', 'physics.worker.cpp -O3'])
+  assert.deepEqual(await build('-O2'), [])
+  assert.deepEqual(await build('-Og'), ['app.cpp', 'worker-pool.cpp', 'physics.worker.cpp'])
+
+  // The GEA_GEATSC_OPTIMIZE_* variables still choose, workers included, and
+  // each change of one rebuilds.
+  const asked = async (variables) => {
+    Object.assign(process.env, variables)
+    try {
+      return await build('-O2')
+    } finally {
+      for (const name of Object.keys(variables)) delete process.env[name]
+    }
+  }
+  assert.deepEqual(await asked({ GEA_GEATSC_OPTIMIZE_LEVEL: '-Oz' }), ['app.cpp -Oz', 'worker-pool.cpp -Oz', 'physics.worker.cpp -Oz'])
+  assert.deepEqual(await asked({ GEA_GEATSC_OPTIMIZE_SIZE_EXCEPT: 'physics' }), ['app.cpp -Os', 'worker-pool.cpp -Os', 'physics.worker.cpp -O3'])
+  assert.deepEqual(
+    await asked({ GEA_GEATSC_OPTIMIZE_LEVEL: '-Oz', GEA_GEATSC_OPTIMIZE_SPEED: 'pool', GEA_GEATSC_OPTIMIZE_SPEED_FLAGS: '-O3' }),
+    ['app.cpp -Oz', 'worker-pool.cpp -O2 -O3', 'physics.worker.cpp -Oz'],
+  )
+  assert.deepEqual(await build('-O2'), ['app.cpp', 'worker-pool.cpp', 'physics.worker.cpp -O3'])
 })
 
 // The host's own C++ archive toolchain. A Windows host has no /usr/bin: there

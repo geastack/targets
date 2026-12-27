@@ -213,6 +213,9 @@ public:
 		for (int i = 0; i < count; ++i) {
 			const auto &c = commands[i];
 			switch (c.type) {
+			case T::PaintRows:
+				// The canvas paints rows itself for a display without gea_display_paints_rows.
+				break;
 			case T::Clear:
 				canvas_.setGlobalAlpha(255);
 				canvas_.clear(static_cast<pixel::native_t>(15));

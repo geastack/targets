@@ -295,6 +295,46 @@ function sizeOptimizedFlags(sourcePath) {
   return new RegExp(except).test(sourcePath) ? [] : ['-Os']
 }
 
+// What Xtensa GCC leaves off at -O3 and a hot loop wants. Its port disables
+// block reordering because conditional branches reach 128 bytes; the assembler
+// hops over the ones that do not, which costs less than keeping cold paths
+// inside the loop. The others keep long loop bodies in the sixteen address
+// registers. The unswitching budget lets a loop that tests one flag per turn,
+// as the compiler's masked tables do, become a fast loop and a cold one; the
+// default stops at 50 instructions.
+const XTENSA_SPEED_FLAGS = [
+  '-fsched-pressure',
+  '-freorder-blocks',
+  '-frename-registers',
+  '-fira-loop-pressure',
+  '--param=max-unswitch-insns=800',
+]
+
+// Deep inlining makes GCC's flow-based bounds warnings misfire on the runtime's
+// header-prefixed allocations (subscript -2 of a payload).
+const FALSE_BOUNDS_WARNINGS = ['-Wno-array-bounds', '-Wno-stringop-overflow', '-Wno-stringop-overread']
+
+// A dedicated worker exists to compute, and it is a few files beside a whole
+// app, so an ESP32 build compiles its units for speed whatever level the app
+// takes. A build meant for a debugger keeps them at its own level.
+export function workerCompileFlags(compiler, appFlags) {
+  const name = path.basename(compiler)
+  if (!name.includes('-esp')) return []
+  const level = appFlags.filter((flag) => /^-O/.test(flag)).at(-1)
+  if (level === '-O0' || level === '-Og') return []
+  return ['-O3', ...(/^xtensa-.*-g\+\+(?:\.exe)?$/.test(name) ? XTENSA_SPEED_FLAGS : []), ...FALSE_BOUNDS_WARNINGS]
+}
+
+// Every worker module is emitted into a directory of its own.
+const isWorkerUnit = (sourcePath) => /[\\/]worker-[0-9a-f]{16}[\\/]/.test(sourcePath)
+
+// A level asked for by variable is an explicit choice, so it beats the one a
+// worker gets on its own.
+function unitFlags(sourcePath, workerFlags) {
+  const asked = sizeOptimizedFlags(sourcePath)
+  return asked.length === 0 && isWorkerUnit(sourcePath) ? workerFlags : asked
+}
+
 async function compileObject(record, options, compileSignature) {
   const suffix = `${process.pid}.${Math.random().toString(16).slice(2)}.tmp`
   const temporaryObject = `${record.objectPath}.${suffix}`
@@ -304,7 +344,7 @@ async function compileObject(record, options, compileSignature) {
     const compilerArgs = [
       `@${options.flagsFile}`,
       ...options.generatedCompileFlags,
-      ...sizeOptimizedFlags(record.sourcePath),
+      ...unitFlags(record.sourcePath, options.workerFlags),
       '-MMD',
       '-MP',
       '-MF',
@@ -599,6 +639,7 @@ export async function buildGeneratedArchive(rawOptions) {
     }
   }
 
+  options.workerFlags = workerCompileFlags(options.compiler, readFileSync(options.flagsFile, 'utf8').split(/\s+/))
   const compileSignature = sha256([
     OBJECT_SIGNATURE_VERSION,
     options.compilerLauncher ? toolIdentity(options.compilerLauncher) : '',
@@ -611,6 +652,7 @@ export async function buildGeneratedArchive(rawOptions) {
     `size-except:${process.env.GEA_GEATSC_OPTIMIZE_SIZE_EXCEPT ?? ''}`,
     `speed:${process.env.GEA_GEATSC_OPTIMIZE_SPEED ?? ''}:${process.env.GEA_GEATSC_OPTIMIZE_SPEED_FLAGS ?? ''}`,
     `level:${process.env.GEA_GEATSC_OPTIMIZE_LEVEL ?? ''}`,
+    `worker:${options.workerFlags.join(' ')}`,
     // A new .gch means every object that baked the old one in must rebuild;
     // stat identity is stable across builds that reuse the cached PCH.
     pch ? toolIdentity(pch.gchPath) : 'no-pch',
@@ -640,7 +682,7 @@ export async function buildGeneratedArchive(rawOptions) {
   const compiled = staleRecords.length
   const reused = records.length - compiled
   process.stdout.write(
-    `geatsc-generated-archive: compiled=${compiled} reused=${reused} jobs=${Math.min(jobs, Math.max(1, compiled))} archived=${archiveChanged ? 1 : 0} pch=${pch ? (pch.rebuilt ? 'built' : 'reused') : 'off'} os=${records.filter((record) => sizeOptimizedFlags(record.sourcePath).length > 0).length}\n`,
+    `geatsc-generated-archive: compiled=${compiled} reused=${reused} jobs=${Math.min(jobs, Math.max(1, compiled))} archived=${archiveChanged ? 1 : 0} pch=${pch ? (pch.rebuilt ? 'built' : 'reused') : 'off'} os=${records.filter((record) => sizeOptimizedFlags(record.sourcePath).length > 0).length} workers=${records.filter((record) => isWorkerUnit(record.sourcePath)).length}\n`,
   )
   return { compiled, reused, jobs, archived: archiveChanged, records, pch }
 }

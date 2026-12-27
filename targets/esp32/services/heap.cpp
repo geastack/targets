@@ -144,7 +144,12 @@ public:
 private:
   static void *allocateWithCaps(std::size_t size, std::size_t alignment, std::uint32_t caps)
   {
-    if (alignment > alignof(std::max_align_t)) {
+    // The S3 and the P4 load and store 16 bytes at once, from such a boundary
+    // only. Memory that is handed over whole, as between workers, has to start
+    // on one by itself.
+    if (size >= 1024 && alignment < 16) alignment = 16;
+    // ESP-IDF heaps can return 4-byte alignment even for 8-byte C++ objects.
+    if (alignment > alignof(std::uint32_t)) {
       return heap_caps_aligned_alloc(alignment, size, caps);
     }
     return heap_caps_malloc(size, caps);

@@ -72,38 +72,8 @@ endfunction()
 
 include("${GEA_EMBEDDED_ROOT}/targets/esp32/gea_find_sources.cmake")
 
-# Source files that affect Gea compiler -> geatsc output. Keep this scoped to
-# the embedded framework, upstream Gea compiler, and @geatsc/plugin-gea.
-_gea_find_sources(_GEA_COMPILER_DEP_SRCS "${GEA_CORE}/..")
-_gea_find_sources(_GEA_UPSTREAM_GEA_SRCS "${GEA_COMPILER}" PRUNE_VENDOR)
-_gea_find_sources(_GEATSC_GEA_PLUGIN_SRCS "${GEA_PLUGIN}")
-if(CMAKE_SCRIPT_MODE_FILE)
-    file(GLOB_RECURSE _GEATSC_GEA_PLUGIN_DIST_SRCS
-        "${GEA_PLUGIN}/dist/*.js"
-        "${GEA_PLUGIN}/dist/*.json"
-    )
-else()
-    file(GLOB_RECURSE _GEATSC_GEA_PLUGIN_DIST_SRCS CONFIGURE_DEPENDS
-        "${GEA_PLUGIN}/dist/*.js"
-        "${GEA_PLUGIN}/dist/*.json"
-    )
-endif()
-list(APPEND _GEA_COMPILER_DEP_SRCS
-    "${GEA_CORE}/scripts/build-gea-vite-geatsc.mjs"
-    "${GEA_CORE}/scripts/gea-embedded-compat-transform.mjs"
-    "${GEA_CORE}/scripts/gea-vite-lottie-plugin.mjs"
-    "${GEA_CORE}/scripts/lottie-compile.mjs"
-    "${GEA_CORE}/scripts/generate-gea-embedded-fonts.mjs"
-    ${_GEA_UPSTREAM_GEA_SRCS}
-    ${_GEATSC_GEA_PLUGIN_SRCS}
-    ${_GEATSC_GEA_PLUGIN_DIST_SRCS}
-)
-list(REMOVE_DUPLICATES _GEA_COMPILER_DEP_SRCS)
-get_property(_GEA_CONFIGURE_DEPS_REGISTERED GLOBAL PROPERTY GEA_CONFIGURE_DEPS_REGISTERED)
-if(NOT CMAKE_SCRIPT_MODE_FILE AND _GEA_COMPILER_DEP_SRCS AND NOT _GEA_CONFIGURE_DEPS_REGISTERED)
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_GEA_COMPILER_DEP_SRCS})
-    set_property(GLOBAL PROPERTY GEA_CONFIGURE_DEPS_REGISTERED TRUE)
-endif()
+# The geatsc step's inputs and the linker-script cache: see the helper.
+include("${GEA_EMBEDDED_ROOT}/targets/esp32/gea_geatsc_inputs.cmake")
 
 # Platform-universal ESP32 host facades (single source of truth).
 include("${GEA_EMBEDDED_ROOT}/targets/esp32/host_sources.cmake")
@@ -452,28 +422,39 @@ if(GEA_APP_CANVAS_ONLY)
     set(GEA_FW_CXX_SOURCES_FOR_APP
         "${GEA_ENGINE}/ui/canvas_element.cpp"
         "${GEA_ENGINE}/canvas.cpp"
+        # The canvas present path retains and releases the images it draws.
+        "${GEA_ENGINE}/image_store.cpp"
         "${GEA_ENGINE}/bitmap_font.cpp"
         "${GEA_ENGINE}/rasterized_font.cpp"
         "${GEA_CORE}/app_frame_perf.cpp"
         "${GEA_CORE}/runtime.cpp"
+        # gea_app_entry drains a loaded program and runs worker callbacks.
+        "${GEA_CORE}/program.cpp"
+        "${GEA_HOST}/host/worker.cpp"
         "${GEA_CORE}/events.cpp"
         "${GEA_HOST}/host/timers.cpp"
         "${GEA_HOST}/host/display.cpp"
     )
-    set(GEA_FW_C_SOURCES_FOR_APP "")
+    set(GEA_FW_C_SOURCES_FOR_APP "${GEA_ENGINE}/vendor/AnimatedGIF/AnimatedGIF.c")
 endif()
 
 # The BOOT button reports to a system shell when one is installed (host/system.h).
 set(GEA_BOARD_LAUNCHER_BUTTON_SOURCES "launcher_button.cpp")
 
+# The I2C bus serves the board's own drivers (touch, PMIC, sensors), which a
+# canvas-only app does not link, and the app-facing I2C host (device_io.cpp),
+# which gea_framework.cmake links only for apps that use I2C or Power. It is
+# NC-tolerant, so a board without I2C still boots.
+if(NOT GEA_APP_CANVAS_ONLY OR NOT DEFINED GEA_EMBEDDED_CAPABILITY_DEVICE_IO OR GEA_EMBEDDED_CAPABILITY_DEVICE_IO)
+    list(APPEND GEA_EMBEDDED_BOARD_SOURCES "${GEA_EMBEDDED_ROOT}/targets/esp32/board/i2c.cpp")
+endif()
 if(NOT GEA_APP_CANVAS_ONLY)
-    # i2c.cpp, launcher_button.cpp and sdcard_mount.cpp are already NC-tolerant:
-    # each checks GPIO_NUM_NC and declines to bring its peripheral up, so a board
+    # launcher_button.cpp and sdcard_mount.cpp are already NC-tolerant: each
+    # checks GPIO_NUM_NC and declines to bring its peripheral up, so a board
     # that has none of them compiles and boots without special-casing. touch.cpp
     # is not — it binds the FT3168 controller directly — so a board with no
     # `chips.touch` takes the no-op Touchscreen instead.
     list(APPEND GEA_EMBEDDED_BOARD_SOURCES
-        "${GEA_EMBEDDED_ROOT}/targets/esp32/board/i2c.cpp"
         ${GEA_BOARD_LAUNCHER_BUTTON_SOURCES}
         "sdcard_mount.cpp"
     )
@@ -905,6 +886,8 @@ file(GLOB_RECURSE _GEATSC_DIST_SRCS CONFIGURE_DEPENDS
     "${GEA_COMPILER}/dist/targets/cpp/runtime/*.cpp"
     "${GEA_PLUGIN}/dist/*.js"
 )
+set(_GEATSC_DEPFILE "${GENERATED_APP_DIR}/geatsc_build.d")
+gea_geatsc_depfile_command(_GEATSC_DEPFILE_COMMAND "${_GEATSC_BUILD_STAMP}" "${_GEATSC_DEPFILE}")
 add_custom_command(
     OUTPUT ${_GEATSC_BUILD_STAMP}
     COMMAND node ${_GEA_VITE_GEATSC_SCRIPT}
@@ -924,6 +907,7 @@ add_custom_command(
             # gea.compilerPlugins: an app's own geatsc plugins, e.g. the one that
             # declares its native host-function boundary. Empty for most apps.
             ${GEA_EMBEDDED_APP_GEATSC_PLUGIN_ARGS}
+    ${_GEATSC_DEPFILE_COMMAND}
     COMMAND ${CMAKE_COMMAND} -E touch ${_GEATSC_BUILD_STAMP}
     DEPENDS
         "${GEA_BUILD_CONFIG_JSON}"
@@ -936,15 +920,16 @@ add_custom_command(
         ${_GEA_FONT_ASSETS}
     BYPRODUCTS
         "${GEATSC_SOURCE_LIST}"
-        "${GENERATED_APP_DIR}/entry.cpp"
+        # Only files geatsc writes. A byproduct it no longer writes (entry.cpp,
+        # runtime.cpp and runtime_pch.h belonged to the previous compiler) is
+        # always "missing" to ninja, which reran geatsc on every build.
         "${GENERATED_APP_DIR}/generated_support.hpp"
-        "${GENERATED_APP_DIR}/runtime.cpp"
-        "${GENERATED_APP_DIR}/runtime_pch.h"
         ${GENERATED_CONFIG_H}
         ${GENERATED_FONT_CPP}
         ${GENERATED_FONT_H}
         ${GENERATED_ASSETS_CPP}
         "${GENERATED_APP_DIR}/gea-vite-bundle.js"
+    DEPFILE "${_GEATSC_DEPFILE}"
     COMMENT "Compiling ${GEA_EMBEDDED_APP}: TSX -> JS via vite-plugin-gea -> C++ via geatsc"
     VERBATIM
 )

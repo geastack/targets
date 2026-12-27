@@ -38,6 +38,7 @@ const program = `
 #define GEA_EMBEDDED_UI_STATE_DYNAMIC_INIT 0
 #endif
 using TaskHandle_t = void *;
+using UBaseType_t = unsigned;
 using QueueHandle_t = void *;
 using StackType_t = std::uint8_t;
 using esp_timer_handle_t = void *;

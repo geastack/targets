@@ -29,6 +29,7 @@
 #include <string_view>
 #include <vector>
 
+#include "driver/gpio.h"
 #include "driver/i2s_pdm.h"
 #include "driver/i2s_std.h"
 #include "esp_heap_caps.h"
@@ -127,6 +128,13 @@ public:
 			tx_ = nullptr;
 			return false;
 		}
+#ifdef GEA_I2S_AMP_ENABLE_PIN
+		constexpr auto enable = static_cast<gpio_num_t>(GEA_I2S_AMP_ENABLE_PIN);
+		if (gpio_set_direction(enable, GPIO_MODE_OUTPUT) != ESP_OK || gpio_set_level(enable, 1) != ESP_OK) {
+			closeLocked();
+			return false;
+		}
+#endif
 		setExpanderLine(kAudio.expanderMute, false);
 		setExpanderLine(kAudio.expanderShutdown, false);
 		sampleRate_ = sampleRate;
@@ -203,6 +211,9 @@ private:
 
 	void closeLocked() {
 		if (!tx_) return;
+#ifdef GEA_I2S_AMP_ENABLE_PIN
+		gpio_set_level(static_cast<gpio_num_t>(GEA_I2S_AMP_ENABLE_PIN), 0);
+#endif
 		setExpanderLine(kAudio.expanderShutdown, true);
 		i2s_channel_disable(tx_);
 		i2s_del_channel(tx_);
