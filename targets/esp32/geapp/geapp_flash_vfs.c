@@ -120,10 +120,44 @@ static bool privatePath(const char *path, char *out)
 static void doOpen(Call *c) { c->result = open(c->path, c->flags, c->mode); }
 static void doClose(Call *c) { c->result = close(c->fd); }
 static void doRead(Call *c) { c->result = read(c->fd, c->out, c->size); }
-static void doWrite(Call *c) { c->result = write(c->fd, c->in, c->size); }
+// A multi-megabyte app can take longer than the idle watchdog interval
+// to erase and program. Keep the proxy lock for the entire call, but
+// block the priority-6 worker for a tick so idle tasks get CPU time.
+// Count across calls too: stdio can split one upload into small writes.
+#define WRITE_QUANTUM (32u * 1024u)
+static void writeChunks(Call *c, bool positioned)
+{
+	static size_t budget = WRITE_QUANTUM; // owned by the single flash worker
+	const unsigned char *src = c->in;
+	size_t done = 0;
+	off_t offset = c->offset;
+	do {
+		if (!budget) {
+			vTaskDelay(1);
+			budget = WRITE_QUANTUM;
+		}
+		size_t n = c->size - done;
+		if (n > budget) n = budget;
+		const ssize_t written = positioned ? pwrite(c->fd, src, n, offset) : write(c->fd, src, n);
+		if (written < 0) {
+			c->result = done ? (long)done : -1;
+			return;
+		}
+		budget -= written;
+		done += written;
+		if ((size_t)written < n || done == c->size) break;
+		src += written;
+		if (positioned && __builtin_add_overflow(offset, written, &offset)) {
+			errno = EOVERFLOW;
+			break;
+		}
+	} while (done < c->size);
+	c->result = (long)done;
+}
+static void doWrite(Call *c) { writeChunks(c, false); }
 static void doLseek(Call *c) { c->result = lseek(c->fd, c->offset, c->mode); }
 static void doPread(Call *c) { c->result = pread(c->fd, c->out, c->size, c->offset); }
-static void doPwrite(Call *c) { c->result = pwrite(c->fd, c->in, c->size, c->offset); }
+static void doPwrite(Call *c) { writeChunks(c, true); }
 static void doFstat(Call *c) { c->result = fstat(c->fd, c->st); }
 static void doFsync(Call *c) { c->result = fsync(c->fd); }
 static void doStat(Call *c) { c->result = stat(c->path, c->st); }
