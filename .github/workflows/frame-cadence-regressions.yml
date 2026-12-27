@@ -2,9 +2,29 @@ name: Frame cadence regressions
 on:
   push:
     branches: [main]
-    paths: ['targets/esp32/services/frame_scheduler.cpp', 'targets/esp32/display.cpp', 'targets/esp32/test/frame-cadence.test.mjs', '.github/workflows/frame-cadence-regressions.yml']
+    paths:
+      - targets/esp32/services/frame_scheduler.cpp
+      - targets/esp32/display.cpp
+      - targets/esp32-s3/waveshare/touch-amoled-2.06/main/app_main.cpp
+      - targets/esp32-s3/waveshare/touch-amoled-2.06/main/CMakeLists.txt
+      - .github/workflows/frame-cadence-regressions.yml
+      - targets/esp32/test/frame-cadence.test.mjs
+      - targets/esp32/test/display-reservation-task.test.mjs
+      - targets/esp32/test/display-flush-floor.test.mjs
+      - targets/esp32/test/display-internal-reserve.test.mjs
+      - targets/esp32/test/display-snapshot-routing.test.mjs
   pull_request:
-    paths: ['targets/esp32/services/frame_scheduler.cpp', 'targets/esp32/display.cpp', 'targets/esp32/test/frame-cadence.test.mjs', '.github/workflows/frame-cadence-regressions.yml']
+    paths:
+      - targets/esp32/services/frame_scheduler.cpp
+      - targets/esp32/display.cpp
+      - targets/esp32-s3/waveshare/touch-amoled-2.06/main/app_main.cpp
+      - targets/esp32-s3/waveshare/touch-amoled-2.06/main/CMakeLists.txt
+      - .github/workflows/frame-cadence-regressions.yml
+      - targets/esp32/test/frame-cadence.test.mjs
+      - targets/esp32/test/display-reservation-task.test.mjs
+      - targets/esp32/test/display-flush-floor.test.mjs
+      - targets/esp32/test/display-internal-reserve.test.mjs
+      - targets/esp32/test/display-snapshot-routing.test.mjs
 permissions:
   contents: read
 jobs:
@@ -16,3 +36,7 @@ jobs:
         with:
           node-version: '22'
       - run: node --test targets/esp32/test/frame-cadence.test.mjs
+      - run: node --test targets/esp32/test/display-reservation-task.test.mjs
+      - run: node --test targets/esp32/test/display-flush-floor.test.mjs
+      - run: node --test targets/esp32/test/display-internal-reserve.test.mjs
+      - run: node --test targets/esp32/test/display-snapshot-routing.test.mjs
