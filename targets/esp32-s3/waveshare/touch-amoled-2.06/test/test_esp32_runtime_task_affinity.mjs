@@ -37,8 +37,8 @@ assert.match(
 
 assert.match(
   appMain,
-  /vTaskPrioritySet\(nullptr,\s*kRuntimeTaskPriority\);[\s\S]*?startDeviceControlTask\(\);[\s\S]*?runRuntime\(\);/,
-  'app_main should start device control, then run the runtime directly on main_task'
+  /vTaskPrioritySet\(nullptr,\s*kRuntimeTaskPriority\);[\s\S]*?if \(!kDeferControls\) startControls\(\);[\s\S]*?runRuntime\(\);/,
+  'the single-task path should start controls before running on main_task'
 )
 
 assert.doesNotMatch(
@@ -80,3 +80,10 @@ assert.doesNotMatch(
   /Runtime::runNativeBoot\(\)/,
   'runNativeBoot alone leaves the framework bring-up, and its flash access, on the loop task'
 )
+
+assert.match(appMain, /void startControls\(\)\s*\{[^}]*startDeviceControlTask\(\);[^}]*startLauncherButtonTask\(\);[^}]*buttons::start\(\);/)
+assert.match(appMain, /void runtimeTask\(void \*\)[\s\S]*?if \(kDeferControls\)[\s\S]*?startControls\(\);[\s\S]*?runRuntime\(\);/,
+  'Home should start controls on the loop task before processing frames')
+assert.match(appMain, /if \(!gea::framework::Runtime::boot\(runtimeOptions\(\)\)\)[^{]*\{[^}]*if \(kDeferControls\) startControls\(\);/,
+  'a failed boot must still leave device control reachable')
+assert.match(appMain, /storage::installSdCardFileCache\(\);[\s\S]*?ble::startOtaServer\(\);[\s\S]*?Runtime::boot\(/)

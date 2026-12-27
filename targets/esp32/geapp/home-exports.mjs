@@ -83,6 +83,8 @@ export const PROGRAM_STATE_REGISTRIES = [
 
 export function isExportable(name) {
   if (!name || name.includes('_GLOBAL__N_')) return false
+  // Only the firmware's Settings service may invoke the board erase hook.
+  if (name === 'gea_board_format_sdcard') return false
   if (PROGRAM_HOOK_NAMES.has(name)) return false
   if (PROGRAM_STATE_REGISTRIES.some((registry) => name.includes(registry))) return false
   return !PROGRAM_HOOK_PREFIXES.some((prefix) => name.startsWith(prefix))

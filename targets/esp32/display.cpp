@@ -460,7 +460,11 @@ namespace gea::platform::esp32::display
   // already-running OTA HTTP server unreachable. At this size a second row
   // buffer saves negligible wire time, while reserving even this small floor
   // lets the candidate search fall through to the 1-deep pipeline.
+#ifdef GEA_EMBEDDED_FLUSH_DMA_RESERVE_BYTES
+  constexpr std::size_t kFlushDmaReserveBytes = GEA_EMBEDDED_FLUSH_DMA_RESERVE_BYTES;
+#else
   constexpr std::size_t kFlushDmaReserveBytes = 768;
+#endif
   constexpr int kFlushQueueDepthDefault = GEA_EMBEDDED_DISPLAY_FLUSH_QUEUE_DEPTH;
   constexpr int kFlushQueueDepthLimit = GEA_EMBEDDED_DISPLAY_FLUSH_QUEUE_DEPTH_LIMIT;
   // SPI transaction-queue depth is DECOUPLED from the flush-buffer count. A
@@ -2805,6 +2809,8 @@ namespace gea::platform::esp32::display
       bindCanvasesForActiveOrientation();
 #else
       canvas_.bindPixels(frameBuffer_, platform_display::kWidth, platform_display::kHeight, kFramebufferStridePx);
+      // A fused flush can run on either core. Neither may retain a DMA strip.
+      workerCanvas_.bindPixels(frameBuffer_, platform_display::kWidth, platform_display::kHeight, kFramebufferStridePx);
 #endif
     }
 
