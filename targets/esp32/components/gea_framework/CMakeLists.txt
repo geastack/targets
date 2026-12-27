@@ -61,7 +61,9 @@ idf_component_register(
         esp_pm
         esp_ringbuf
         ${GEA_EMBEDDED_FRAMEWORK_CODE_REQUIRES}
-        mbedtls  # host/crypto_esp.cpp
+        # Cryptography's AES-GCM and P-256 (host/crypto.cpp). An app with network
+        # has it through esp-tls as well.
+        mbedtls
     INCLUDE_DIRS
         ${GEA_FW_INCLUDE_DIRS}
     LDFRAGMENTS
