@@ -685,7 +685,8 @@ private:
   // network, and the caller's esp_wifi_set_config would fail. An access point
   // that drops the station can cause the same reason, ASSOC_LEAVE, and then the
   // station does have to reconnect. Disconnecting an idle station may cause no
-  // event at all, so a disconnect is only remembered for kOwnDisconnectUs.
+  // event at all, so a disconnect is only remembered for kOwnDisconnectUs, and
+  // only until the station is connected again.
   bool takeOwnDisconnect() {
     std::lock_guard<std::mutex> lock(ownDisconnectMutex_);
     if (ownDisconnects_ > 0 &&
@@ -920,6 +921,14 @@ private:
         esp_wifi_connect();
     } else if (eventBase == WIFI_EVENT &&
                eventId == WIFI_EVENT_STA_CONNECTED) {
+      // Events come in order, so an own disconnect from before this connection
+      // has had its event or gets none, and the next event is the access
+      // point's. Unless the station has already disconnected itself again.
+      wifi_ap_record_t ap = {};
+      if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+        std::lock_guard<std::mutex> ownLock(ownDisconnectMutex_);
+        ownDisconnects_ = 0;
+      }
       std::lock_guard<std::mutex> lock(joinMutex_);
       if (joinActive_)
         joinAssociated_ = true;

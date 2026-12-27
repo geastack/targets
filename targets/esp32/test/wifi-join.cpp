@@ -1,6 +1,6 @@
 // The ESP32 station of connectivity/wifi.cpp on a simulated radio: a join that
-// runs out of time leaves it connected to the network it had before.
-// Turning Wi-Fi off ends a join and frees the driver, but only once
+// runs out of time leaves it connected to the network it had before, and it
+// stays on it. Turning Wi-Fi off ends a join and frees the driver, but only once
 // the radio's stop event has arrived.
 #include "fake_wifi.h"
 
@@ -366,5 +366,12 @@ int main(int count, char **arguments) {
   CHECK(connects == before + 1);
   CHECK(wifi.lastError() == error);
   CHECK(!wifi.hasStoredNetwork() && flash.empty());
+
+  // The access point lets the station go right after that. It gives the same
+  // reason as the station's own disconnect, but nobody else reconnects now.
+  station = Link::Idle;
+  events.push_back({WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, WIFI_REASON_ASSOC_LEAVE});
+  settle();
+  CHECK(wifi.status() == "connected" && wifi.ssid() == "home");
   return 0;
 }
