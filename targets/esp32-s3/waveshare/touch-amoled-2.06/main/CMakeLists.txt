@@ -834,9 +834,9 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE
 # Sleep In/Out, so display.cpp provides the strong gea_display_set_powered /
 # gea_display_powered hooks.
 target_compile_definitions(${COMPONENT_LIB} PRIVATE GEA_EMBEDDED_DISPLAY_PANEL_POWER=1)
-# The panel's corners are rounded; what draws near the edges (Home's status
-# bar) keeps clear of a 70px radius.
-target_compile_definitions(${COMPONENT_LIB} PRIVATE GEA_EMBEDDED_DISPLAY_CORNER_RADIUS=70)
+# 9.2mm corners on a panel 33.087mm (410px) wide:
+# https://files.waveshare.com/wiki/ESP32-S3-Touch-AMOLED-2.06/Esp32-s3-touch-amoled-2_06_dimensions.pdf
+target_compile_definitions(${COMPONENT_LIB} PRIVATE GEA_EMBEDDED_DISPLAY_CORNER_RADIUS=114)
 
 # Production lockdown: gated by CONFIG_GEA_EMBEDDED_PRODUCTION_LOCKDOWN (sdkconfig.defaults).
 # When enabled, adds defines that compile out perf/heap logs and disable diagnostics server.
