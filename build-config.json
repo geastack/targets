@@ -51,7 +51,9 @@
         "renderer.recordInlinePositions",
         "diagnostics.performanceCounters",
         "diagnostics.frameTiming",
-        "renderer.framebuffer"
+        "renderer.framebuffer",
+        "memory.vectorLoops",
+        "memory.uiState"
       ],
       "defaults": {
         "ui": {
