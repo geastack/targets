@@ -305,7 +305,8 @@ int main(int count, char **arguments) {
       pass(20000);
       settle();
     }
-    wifi.configure("home", "home password");
+    // Turned on again, the station is back on the network it had before.
+    wifi.setEnabled(true);
     settle();
     CHECK(wifi.status() == "connected" && wifi.ssid() == "home");
     return 0;

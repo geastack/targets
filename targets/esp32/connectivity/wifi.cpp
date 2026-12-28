@@ -214,7 +214,7 @@ public:
     if (!enabled_) {
       scanPending_ = false;
       connectAfterScan_ = false;
-      clearJoin();
+      clearJoin(true);
       if (apNetif_ || apOwnsRadio_)
         stopAccessPoint();
       if (!initialized_)
@@ -832,9 +832,12 @@ private:
     self->failJoin(code);
   }
 
-  // Ends a running join without a result.
-  void clearJoin() {
+  // Ends a running join without a result. `goBack`: the station's network is
+  // again the one from before the join.
+  void clearJoin(bool goBack = false) {
     std::lock_guard<std::mutex> lock(joinMutex_);
+    if (goBack && joinActive_)
+      restorePreviousNetwork();
     joinActive_ = false;
     failed_ = false;
     lastError_.store("", std::memory_order_relaxed);
@@ -851,6 +854,14 @@ private:
       esp_timer_stop(joinTimer_);
   }
 
+  // Call with joinMutex_ held, while a join is running.
+  void restorePreviousNetwork() {
+    std::snprintf(ssid_, sizeof(ssid_), "%s", previousSsid_);
+    std::snprintf(password_, sizeof(password_), "%s", previousPassword_);
+    previousSsid_[0] = '\0';
+    previousPassword_[0] = '\0';
+  }
+
   // Ends a running join with an error and goes back to the network the station
   // used before it.
   void failJoin(const char *code) {
@@ -863,10 +874,7 @@ private:
       lastError_.store(code, std::memory_order_relaxed);
       if (joinTimer_)
         esp_timer_stop(joinTimer_);
-      std::snprintf(ssid_, sizeof(ssid_), "%s", previousSsid_);
-      std::snprintf(password_, sizeof(password_), "%s", previousPassword_);
-      previousSsid_[0] = '\0';
-      previousPassword_[0] = '\0';
+      restorePreviousNetwork();
     }
     ESP_LOGW(kTag, "WiFi join failed: %s", code);
     if (initialized_ && started_)
