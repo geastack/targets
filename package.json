@@ -46,6 +46,7 @@
     "@geastack/host": "^0.1.44"
   },
   "scripts": {
+    "ci:test": "npm test && python3 targets/esp32/test/test_echo_cancellation_adapter.py && node scripts/check-concat.mjs",
     "test": "for f in $(git ls-files | grep -E '(^|/)(test[-_][^/]*|[^/]*\\.test)\\.mjs$'); do echo \"==> $f\"; node \"$f\" || exit 1; done"
   }
 }
