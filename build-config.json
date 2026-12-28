@@ -600,6 +600,10 @@
       "cssDevicePixelRatio": 1,
       "supported": []
     },
+    "esp32-s3-epaper-1.69-er2": {
+      "cssDevicePixelRatio": 1,
+      "supported": []
+    },
     "esp32-s3-lilygo-t5-epaper-4.7": {
       "cssDevicePixelRatio": 1,
       "supported": []

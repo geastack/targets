@@ -1,0 +1,40 @@
+set(shared "${CMAKE_CURRENT_LIST_DIR}/../../../../esp32")
+set(GEA_EMBEDDED_TARGET_DISPLAY_MONOCHROME 0)
+set(GEA_EMBEDDED_TARGET_MAIN_DIR "${CMAKE_CURRENT_LIST_DIR}")
+set(GEA_EMBEDDED_TARGET_CPP_BOARD "esp32-s3-epaper-1.69-er2")
+set(GEA_EMBEDDED_TARGET_DISPLAY_WIDTH 400)
+set(GEA_EMBEDDED_TARGET_DISPLAY_HEIGHT 400)
+set(GEA_EMBEDDED_TARGET_DISPLAY_NATIVE_WIDTH 400)
+set(GEA_EMBEDDED_TARGET_DISPLAY_NATIVE_HEIGHT 400)
+set(GEA_EMBEDDED_TARGET_CSS_DEVICE_PIXEL_RATIO "1.0")
+set(GEA_EMBEDDED_TARGET_PIXEL_PANEL_ENDIAN 0)
+set(GEA_EMBEDDED_TARGET_EXTRA_SOURCES "epaper.cpp")
+set(GEA_EMBEDDED_TARGET_EXTRA_REQUIRES esp_driver_ledc spi_flash esp_psram esp_driver_i2c esp_adc joltwallet__littlefs spiffs)
+set(GEA_EMBEDDED_TARGET_COMPILE_DEFINITIONS
+    GEA_EMBEDDED_RUNTIME_TASK_STACK_BYTES=32768
+    GEA_EMBEDDED_RUNTIME_TASK_STACK_EXTERNAL=1
+    GEA_EMBEDDED_APP_USES_FLASH_IO=1
+    GEA_EMBEDDED_BOARD_ID="${GEA_EMBEDDED_TARGET_CPP_BOARD}"
+    GEA_STORAGE_SPIFFS=1
+    GEA_BOARD_HAS_SPEAKER=1
+    GEA_BOARD_EARLY_INIT=initEr2
+    GEA_FRAMEBUFFER_PANEL=1)
+set(GEA_EMBEDDED_TARGET_APP_MAIN_SOURCE "${shared}/board/app_main.cpp")
+set(GEA_EMBEDDED_TARGET_BUTTONS_SOURCE "${shared}/services/buttons.cpp")
+set(GEA_EMBEDDED_TARGET_DISPLAY_SOURCE "${shared}/display_headless.cpp")
+set(GEA_EMBEDDED_TARGET_I2C_SOURCE "${shared}/board/i2c.cpp")
+set(GEA_EMBEDDED_TARGET_LAUNCHER_BUTTON_SOURCE "${shared}/board/launcher_button.cpp")
+set(GEA_EMBEDDED_TARGET_POWER_SOURCE "${shared}/chip_bindings/power/axp2101.cpp")
+set(GEA_EMBEDDED_TARGET_TOUCH_SOURCE "${shared}/touch_absent.cpp")
+set(GEA_EMBEDDED_TARGET_IMU_SOURCE "${shared}/chip_bindings/imu/qmi8658.cpp")
+set(GEA_EMBEDDED_TARGET_SDCARD_SOURCE "${shared}/sdcard_sdmmc_1bit.cpp")
+list(APPEND GEA_EMBEDDED_TARGET_EXTRA_SOURCES
+    "$ENV{GEA_CHIPS_DIR}/power/axp2101/axp2101.cpp"
+    "$ENV{GEA_CHIPS_DIR}/imu/qmi8658/qmi8658.cpp"
+    "$ENV{GEA_CHIPS_DIR}/rtc/pcf85063/pcf85063.cpp"
+    "${shared}/chip_bindings/rtc/pcf85063.cpp")
+include("${shared}/gea_spi_panel_component.cmake")
+if(NOT CMAKE_SCRIPT_MODE_FILE)
+    include("${shared}/gea_board_buttons.cmake")
+    gea_board_buttons(${COMPONENT_LIB})
+endif()
