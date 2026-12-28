@@ -105,6 +105,10 @@ constexpr unsigned char kElfMagic[4] = {0x7f, 'E', 'L', 'F'};
 constexpr int kClass32 = 1;
 constexpr int kDataLsb = 1;
 constexpr std::uint16_t kTypeDyn = 3;
+// OS-specific ELF type. Older firmware rejects it before reading any tables.
+constexpr std::uint16_t kTypeSymbolIdsV1 = 0xfe01;
+constexpr std::uint16_t kTypeSymbolIdsV2 = 0xfe02;
+constexpr std::uint16_t kTypeSymbolIdsV3 = 0xfe03;
 
 #if GEAPP_XTENSA
 constexpr std::uint16_t kMachine = 94;  // EM_XTENSA
@@ -133,6 +137,7 @@ constexpr std::int32_t kDtPltRelSz = 2;
 constexpr std::int32_t kDtHash = 4;
 constexpr std::int32_t kDtStrTab = 5;
 constexpr std::int32_t kDtSymTab = 6;
+constexpr std::int32_t kDtStrSz = 10;
 constexpr std::int32_t kDtRela = 7;
 constexpr std::int32_t kDtRelaSz = 8;
 constexpr std::int32_t kDtTextRel = 22;
@@ -253,6 +258,50 @@ struct Module {
 	const Symbol *symbols = nullptr;
 	std::uint32_t symbolCount = 0;
 	const char *strings = nullptr;
+	bool symbolIds = false;
+	const std::uint32_t *definitions = nullptr;
+	std::uint32_t definitionCount = 0;
+
+	// V3 orders definitions and optional imports before required imports.
+	// A required import needs only its ID. Local TLS keeps both size and
+	// offset for the same bounds check as a regular ELF symbol.
+	Symbol symbolRecord(std::uint32_t index) const
+	{
+		if (!definitions) return symbols[index];
+		Symbol entry{};
+		if (index >= definitionCount) return entry;
+		const auto word = definitions[index];
+		if (word == 0xffffffffu) {
+			entry.info = kBindWeak << 4;
+		} else {
+			entry.shndx = 1;
+			entry.value = word;
+			if (word & 0x80000000u) {
+				entry.info = kTypeTls;
+				entry.value = word & 0xffff;
+				entry.size = (word >> 16) & 0x7fff;
+			}
+		}
+		return entry;
+	}
+
+	// Compact programs carry one little-endian export ID per symbol, in
+	// symbol-index order. Never follow st_name as a string in that format.
+	std::uint64_t symbolId(std::uint32_t index) const
+	{
+		if (!symbolIds) return exportHash(strings + symbols[index].name);
+		std::uint64_t id;
+		std::memcpy(&id, strings + index * sizeof(id), sizeof(id));
+		return id;
+	}
+
+	const char *symbolLabel(std::uint32_t index, char (&buffer)[20]) const
+	{
+		if (!symbolIds) return strings + symbols[index].name;
+		const std::uint64_t id = symbolId(index);
+		std::snprintf(buffer, sizeof(buffer), "#%08x%08x", static_cast<unsigned>(id >> 32), static_cast<unsigned>(id));
+		return buffer;
+	}
 	std::uint32_t initArray = 0;
 	std::uint32_t initArraySize = 0;
 	std::uint32_t finiArray = 0;
@@ -562,12 +611,13 @@ bool resolveThreadLocal(const Module &module, std::uint32_t index, std::uint32_t
 		fail(error, errorSize, "symbol index %u out of range", static_cast<unsigned>(index));
 		return false;
 	}
-	const Symbol &symbol = module.symbols[index];
-	const char *name = module.strings + symbol.name;
-	if (const std::uintptr_t exported = findExport(name)) {
+	const Symbol symbol = module.symbolRecord(index);
+	const std::uint64_t id = module.symbolId(index);
+	char label[20];
+	if (const std::uintptr_t exported = geapp_find_export_id_v1(id)) {
 		const std::uintptr_t anchor = findExport("geapp_program_tls");
 		if (!(exported & kTlsExportTag)) {
-			fail(error, errorSize, "%s is thread-local in the app but not in this firmware; rebuild the app", name);
+			fail(error, errorSize, "%s is thread-local in the app but not in this firmware; rebuild the app", module.symbolLabel(index, label));
 			return false;
 		}
 		if (!(anchor & kTlsExportTag)) {
@@ -582,7 +632,7 @@ bool resolveThreadLocal(const Module &module, std::uint32_t index, std::uint32_t
 		out = area + symbol.value;
 		return true;
 	}
-	fail(error, errorSize, "unresolved thread-local symbol %s", name);
+	fail(error, errorSize, "unresolved thread-local symbol %s", module.symbolLabel(index, label));
 	return false;
 }
 
@@ -897,59 +947,59 @@ bool readAt(const Source &source, std::uint32_t offset, void *out, std::size_t s
 	return std::fread(out, 1, size, source.file) == size;
 }
 
-std::uintptr_t specialSymbol(const char *name)
+std::uintptr_t specialSymbol(std::uint64_t id)
 {
 	struct Special {
-		const char *name;
+		std::uint64_t id;
 		std::uintptr_t address;
 	};
 	static const Special specials[] = {
-		{"__cxa_atexit", reinterpret_cast<std::uintptr_t>(&geapp_cxa_atexit)},
-		{"__cxa_thread_atexit", reinterpret_cast<std::uintptr_t>(&geapp_cxa_thread_atexit)},
-		{"xTaskCreatePinnedToCore", reinterpret_cast<std::uintptr_t>(&geapp_xTaskCreatePinnedToCore)},
-		{"xTaskCreatePinnedToCoreWithCaps", reinterpret_cast<std::uintptr_t>(&geapp_xTaskCreatePinnedToCoreWithCaps)},
-		{"vTaskDelete", reinterpret_cast<std::uintptr_t>(&geapp_vTaskDelete)},
-		{"vTaskDeleteWithCaps", reinterpret_cast<std::uintptr_t>(&geapp_vTaskDeleteWithCaps)},
-		{"xQueueGenericCreate", reinterpret_cast<std::uintptr_t>(&geapp_xQueueGenericCreate)},
-		{"xQueueCreateMutex", reinterpret_cast<std::uintptr_t>(&geapp_xQueueCreateMutex)},
-		{"xQueueCreateCountingSemaphore", reinterpret_cast<std::uintptr_t>(&geapp_xQueueCreateCountingSemaphore)},
-		{"vQueueDelete", reinterpret_cast<std::uintptr_t>(&geapp_vQueueDelete)},
-		{"malloc", reinterpret_cast<std::uintptr_t>(&geapp_malloc)},
-		{"calloc", reinterpret_cast<std::uintptr_t>(&geapp_calloc)},
-		{"realloc", reinterpret_cast<std::uintptr_t>(&geapp_realloc)},
-		{"heap_caps_malloc", reinterpret_cast<std::uintptr_t>(&geapp_heap_caps_malloc)},
-		{"heap_caps_calloc", reinterpret_cast<std::uintptr_t>(&geapp_heap_caps_calloc)},
-		{"heap_caps_realloc", reinterpret_cast<std::uintptr_t>(&geapp_heap_caps_realloc)},
-		{"heap_caps_aligned_alloc", reinterpret_cast<std::uintptr_t>(&geapp_heap_caps_aligned_alloc)},
-		{"heap_caps_aligned_calloc", reinterpret_cast<std::uintptr_t>(&geapp_heap_caps_aligned_calloc)},
-		{"aligned_alloc", reinterpret_cast<std::uintptr_t>(&geapp_aligned_alloc)},
-		{"strdup", reinterpret_cast<std::uintptr_t>(&geapp_strdup)},
-		{"strndup", reinterpret_cast<std::uintptr_t>(&geapp_strndup)},
-		{"_Znwj", reinterpret_cast<std::uintptr_t>(&geapp_new)},
-		{"_Znaj", reinterpret_cast<std::uintptr_t>(&geapp_new_array)},
-		{"_ZnwjRKSt9nothrow_t", reinterpret_cast<std::uintptr_t>(&geapp_new_nothrow)},
-		{"_ZnajRKSt9nothrow_t", reinterpret_cast<std::uintptr_t>(&geapp_new_array_nothrow)},
-		{"_ZnwjSt11align_val_t", reinterpret_cast<std::uintptr_t>(&geapp_new_aligned)},
-		{"_ZnajSt11align_val_t", reinterpret_cast<std::uintptr_t>(&geapp_new_array_aligned)},
-		{"esp_timer_create", reinterpret_cast<std::uintptr_t>(&geapp_esp_timer_create)},
-		{"esp_timer_delete", reinterpret_cast<std::uintptr_t>(&geapp_esp_timer_delete)},
-		{"xTimerCreate", reinterpret_cast<std::uintptr_t>(&geapp_xTimerCreate)},
-		{"xTimerCreateStatic", reinterpret_cast<std::uintptr_t>(&geapp_xTimerCreateStatic)},
-		{"xTimerGenericCommand", reinterpret_cast<std::uintptr_t>(&geapp_xTimerGenericCommand)},
-		{"fopen", reinterpret_cast<std::uintptr_t>(&geapp_fopen)},
-		{"fclose", reinterpret_cast<std::uintptr_t>(&geapp_fclose)},
-		{"open", reinterpret_cast<std::uintptr_t>(&geapp_open)},
-		{"close", reinterpret_cast<std::uintptr_t>(&geapp_close)},
-		{"opendir", reinterpret_cast<std::uintptr_t>(&geapp_opendir)},
-		{"closedir", reinterpret_cast<std::uintptr_t>(&geapp_closedir)},
-		{"lwip_socket", reinterpret_cast<std::uintptr_t>(&geapp_lwip_socket)},
-		{"lwip_accept", reinterpret_cast<std::uintptr_t>(&geapp_lwip_accept)},
-		{"lwip_close", reinterpret_cast<std::uintptr_t>(&geapp_lwip_close)},
-		{"gpio_isr_handler_add", reinterpret_cast<std::uintptr_t>(&geapp_gpio_isr_handler_add)},
-		{"gpio_isr_handler_remove", reinterpret_cast<std::uintptr_t>(&geapp_gpio_isr_handler_remove)},
+		{exportHash("__cxa_atexit"), reinterpret_cast<std::uintptr_t>(&geapp_cxa_atexit)},
+		{exportHash("__cxa_thread_atexit"), reinterpret_cast<std::uintptr_t>(&geapp_cxa_thread_atexit)},
+		{exportHash("xTaskCreatePinnedToCore"), reinterpret_cast<std::uintptr_t>(&geapp_xTaskCreatePinnedToCore)},
+		{exportHash("xTaskCreatePinnedToCoreWithCaps"), reinterpret_cast<std::uintptr_t>(&geapp_xTaskCreatePinnedToCoreWithCaps)},
+		{exportHash("vTaskDelete"), reinterpret_cast<std::uintptr_t>(&geapp_vTaskDelete)},
+		{exportHash("vTaskDeleteWithCaps"), reinterpret_cast<std::uintptr_t>(&geapp_vTaskDeleteWithCaps)},
+		{exportHash("xQueueGenericCreate"), reinterpret_cast<std::uintptr_t>(&geapp_xQueueGenericCreate)},
+		{exportHash("xQueueCreateMutex"), reinterpret_cast<std::uintptr_t>(&geapp_xQueueCreateMutex)},
+		{exportHash("xQueueCreateCountingSemaphore"), reinterpret_cast<std::uintptr_t>(&geapp_xQueueCreateCountingSemaphore)},
+		{exportHash("vQueueDelete"), reinterpret_cast<std::uintptr_t>(&geapp_vQueueDelete)},
+		{exportHash("malloc"), reinterpret_cast<std::uintptr_t>(&geapp_malloc)},
+		{exportHash("calloc"), reinterpret_cast<std::uintptr_t>(&geapp_calloc)},
+		{exportHash("realloc"), reinterpret_cast<std::uintptr_t>(&geapp_realloc)},
+		{exportHash("heap_caps_malloc"), reinterpret_cast<std::uintptr_t>(&geapp_heap_caps_malloc)},
+		{exportHash("heap_caps_calloc"), reinterpret_cast<std::uintptr_t>(&geapp_heap_caps_calloc)},
+		{exportHash("heap_caps_realloc"), reinterpret_cast<std::uintptr_t>(&geapp_heap_caps_realloc)},
+		{exportHash("heap_caps_aligned_alloc"), reinterpret_cast<std::uintptr_t>(&geapp_heap_caps_aligned_alloc)},
+		{exportHash("heap_caps_aligned_calloc"), reinterpret_cast<std::uintptr_t>(&geapp_heap_caps_aligned_calloc)},
+		{exportHash("aligned_alloc"), reinterpret_cast<std::uintptr_t>(&geapp_aligned_alloc)},
+		{exportHash("strdup"), reinterpret_cast<std::uintptr_t>(&geapp_strdup)},
+		{exportHash("strndup"), reinterpret_cast<std::uintptr_t>(&geapp_strndup)},
+		{exportHash("_Znwj"), reinterpret_cast<std::uintptr_t>(&geapp_new)},
+		{exportHash("_Znaj"), reinterpret_cast<std::uintptr_t>(&geapp_new_array)},
+		{exportHash("_ZnwjRKSt9nothrow_t"), reinterpret_cast<std::uintptr_t>(&geapp_new_nothrow)},
+		{exportHash("_ZnajRKSt9nothrow_t"), reinterpret_cast<std::uintptr_t>(&geapp_new_array_nothrow)},
+		{exportHash("_ZnwjSt11align_val_t"), reinterpret_cast<std::uintptr_t>(&geapp_new_aligned)},
+		{exportHash("_ZnajSt11align_val_t"), reinterpret_cast<std::uintptr_t>(&geapp_new_array_aligned)},
+		{exportHash("esp_timer_create"), reinterpret_cast<std::uintptr_t>(&geapp_esp_timer_create)},
+		{exportHash("esp_timer_delete"), reinterpret_cast<std::uintptr_t>(&geapp_esp_timer_delete)},
+		{exportHash("xTimerCreate"), reinterpret_cast<std::uintptr_t>(&geapp_xTimerCreate)},
+		{exportHash("xTimerCreateStatic"), reinterpret_cast<std::uintptr_t>(&geapp_xTimerCreateStatic)},
+		{exportHash("xTimerGenericCommand"), reinterpret_cast<std::uintptr_t>(&geapp_xTimerGenericCommand)},
+		{exportHash("fopen"), reinterpret_cast<std::uintptr_t>(&geapp_fopen)},
+		{exportHash("fclose"), reinterpret_cast<std::uintptr_t>(&geapp_fclose)},
+		{exportHash("open"), reinterpret_cast<std::uintptr_t>(&geapp_open)},
+		{exportHash("close"), reinterpret_cast<std::uintptr_t>(&geapp_close)},
+		{exportHash("opendir"), reinterpret_cast<std::uintptr_t>(&geapp_opendir)},
+		{exportHash("closedir"), reinterpret_cast<std::uintptr_t>(&geapp_closedir)},
+		{exportHash("lwip_socket"), reinterpret_cast<std::uintptr_t>(&geapp_lwip_socket)},
+		{exportHash("lwip_accept"), reinterpret_cast<std::uintptr_t>(&geapp_lwip_accept)},
+		{exportHash("lwip_close"), reinterpret_cast<std::uintptr_t>(&geapp_lwip_close)},
+		{exportHash("gpio_isr_handler_add"), reinterpret_cast<std::uintptr_t>(&geapp_gpio_isr_handler_add)},
+		{exportHash("gpio_isr_handler_remove"), reinterpret_cast<std::uintptr_t>(&geapp_gpio_isr_handler_remove)},
 	};
 	for (const Special &special : specials)
-		if (std::strcmp(name, special.name) == 0) return special.address;
+		if (id == special.id) return special.address;
 	return 0;
 }
 
@@ -965,20 +1015,21 @@ bool resolve(Module &module, std::uint32_t index, std::uintptr_t &out, char *err
 		fail(error, errorSize, "symbol index %u out of range", static_cast<unsigned>(index));
 		return false;
 	}
-	const Symbol &symbol = module.symbols[index];
-	const char *name = module.strings + symbol.name;
-	if (const std::uintptr_t special = specialSymbol(name)) {
+	const std::uint64_t id = module.symbolId(index);
+	char label[20];
+	if (const std::uintptr_t special = specialSymbol(id)) {
 		out = special;
 		return true;
 	}
-	if (const std::uintptr_t exported = findExport(name)) {
+	if (const std::uintptr_t exported = geapp_find_export_id_v1(id)) {
 		if (exported & kTlsExportTag) {
-			fail(error, errorSize, "%s is thread-local in this firmware but not in the app; rebuild the app", name);
+			fail(error, errorSize, "%s is thread-local in this firmware but not in the app; rebuild the app", module.symbolLabel(index, label));
 			return false;
 		}
 		out = exported;
 		return true;
 	}
+	const Symbol symbol = module.symbolRecord(index);
 	if (symbol.shndx != kShnUndef) {
 		out = addressAt(module, symbol.value);
 		return true;
@@ -987,7 +1038,55 @@ bool resolve(Module &module, std::uint32_t index, std::uintptr_t &out, char *err
 		out = 0;
 		return true;
 	}
-	fail(error, errorSize, "unresolved symbol %s", name);
+	fail(error, errorSize, "unresolved symbol %s", module.symbolLabel(index, label));
+	return false;
+}
+
+// V2 stores a run of in-place Xtensa RELATIVE relocations immediately
+// before DT_RELA. No symbol resolution or temporary table is needed.
+bool relocateRelative(Module &module, std::uint32_t end, std::uint32_t count, char *error, std::size_t errorSize)
+{
+	if (end > module.size || (end & 3) || count > end / 4 || module.size < 4) {
+		fail(error, errorSize, "invalid relative relocation table");
+		return false;
+	}
+	const auto *offsets = reinterpret_cast<const std::uint32_t *>(module.image + end) - count;
+	for (std::uint32_t i = 0; i < count; ++i) {
+		const auto at = offsets[i];
+		if ((at & 3) || at < end || at > module.size - 4) {
+			fail(error, errorSize, "invalid relative relocation offset");
+			return false;
+		}
+		auto *target = reinterpret_cast<std::uint32_t *>(module.image + at);
+		*target = static_cast<std::uint32_t>(addressAt(module, *target));
+	}
+	return true;
+}
+
+// V3 relative targets are 16-bit word indexes within 256 KiB pages.
+// Each run is applied directly, with no expanded table in memory.
+bool relocatePages(Module &module, std::uint32_t begin, std::uint32_t end, char *error, std::size_t errorSize)
+{
+	if (begin <= end && end <= module.size && !(begin & 3) && !(end & 3)) {
+		while (begin < end) {
+			const auto *run = reinterpret_cast<const std::uint16_t *>(module.image + begin);
+			const std::uint32_t page = run[0], count = run[1];
+			const std::uint32_t bytes = 4 + ((count + 1) & ~1u) * 2;
+			if (!count || page >= (1u << 14) || bytes > end - begin) break;
+			for (std::uint32_t i = 0; i < count; ++i) {
+				const std::uint32_t at = (page << 18) + 4u * run[i + 2];
+				if (at < end || at > module.size - 4) {
+					fail(error, errorSize, "invalid page relocation offset");
+					return false;
+				}
+				auto *target = reinterpret_cast<std::uint32_t *>(module.image + at);
+				*target = static_cast<std::uint32_t>(addressAt(module, *target));
+			}
+			begin += bytes;
+		}
+		if (begin == end) return true;
+	}
+	fail(error, errorSize, "invalid relative relocation pages");
 	return false;
 }
 
@@ -1183,7 +1282,10 @@ Module *map(const char *path, std::uint32_t offset, std::uint32_t length, char *
 		fail(error, errorSize, "%s is not a 32-bit ELF", path);
 		return nullptr;
 	}
-	if (header.type != kTypeDyn || header.machine != kMachine) {
+	const bool packedRelative = GEAPP_XTENSA && header.type == kTypeSymbolIdsV2;
+	const bool pages = GEAPP_XTENSA && header.type == kTypeSymbolIdsV3;
+	const bool symbolIds = pages || packedRelative || (GEAPP_XTENSA && header.type == kTypeSymbolIdsV1);
+	if ((!symbolIds && header.type != kTypeDyn) || header.machine != kMachine) {
 		std::fclose(file);
 		fail(error, errorSize, "%s is not a%s %s shared object", path, GEAPP_XTENSA ? "n" : "", kMachineName);
 		return nullptr;
@@ -1294,7 +1396,7 @@ Module *map(const char *path, std::uint32_t offset, std::uint32_t length, char *
 		module->threadLocalSize = threadLocals->memsz;
 	}
 
-	std::uint32_t symbolTable = 0, stringTable = 0, hashTable = 0;
+	std::uint32_t symbolTable = 0, stringTable = 0, hashTable = 0, stringBytes = 0;
 	std::uint32_t rela = 0, relaSize = 0, jmpRel = 0, pltRelSize = 0;
 	const auto *entries = reinterpret_cast<const Dynamic *>(module->image + dynamic->vaddr);
 	for (std::size_t i = 0; i * sizeof(Dynamic) < dynamic->memsz && entries[i].tag != kDtNull; ++i) {
@@ -1310,6 +1412,7 @@ Module *map(const char *path, std::uint32_t offset, std::uint32_t length, char *
 			return nullptr;
 		case kDtSymTab: symbolTable = entry.value; break;
 		case kDtStrTab: stringTable = entry.value; break;
+		case kDtStrSz: stringBytes = entry.value; break;
 		case kDtHash: hashTable = entry.value; break;
 		case kDtRela: rela = entry.value; break;
 		case kDtRelaSz: relaSize = entry.value; break;
@@ -1322,7 +1425,7 @@ Module *map(const char *path, std::uint32_t offset, std::uint32_t length, char *
 		default: break;
 		}
 	}
-	if (!symbolTable || !stringTable || !hashTable) {
+	if (!symbolTable || !stringTable || !hashTable || hashTable > span || span - hashTable < 8 || symbolTable > span || stringTable > span) {
 		fail(error, errorSize, "%s has no dynamic symbol table (link it with --hash-style=sysv)", path);
 		destroy(module);
 		return nullptr;
@@ -1332,7 +1435,22 @@ Module *map(const char *path, std::uint32_t offset, std::uint32_t length, char *
 	// DT_HASH: nbucket, nchain; nchain is the symbol count.
 	module->symbolCount = reinterpret_cast<const std::uint32_t *>(module->image + hashTable)[1];
 
-	if ((relaSize && !relocate(*module, rela, relaSize, error, errorSize)) ||
+	if ((!pages && module->symbolCount > (span - symbolTable) / sizeof(Symbol)) ||
+	    (pages && (stringTable < symbolTable || ((symbolTable | stringTable) & 3) || (stringTable - symbolTable) / 4 > module->symbolCount)) ||
+	    (symbolIds && (stringBytes > span - stringTable || stringBytes % 8 != 0 || stringBytes / 8 != module->symbolCount))) {
+		fail(error, errorSize, "%s has malformed dynamic symbol records", path);
+		destroy(module);
+		return nullptr;
+	}
+	module->symbolIds = symbolIds;
+	if (pages) {
+		module->definitions = reinterpret_cast<const std::uint32_t *>(module->image + symbolTable);
+		module->definitionCount = (stringTable - symbolTable) / 4;
+	}
+
+	if ((pages && !relocatePages(*module, stringTable + stringBytes, rela, error, errorSize)) ||
+	    (packedRelative && !relocateRelative(*module, rela, reinterpret_cast<const std::uint32_t *>(module->image + hashTable)[0], error, errorSize)) ||
+	    (relaSize && !relocate(*module, rela, relaSize, error, errorSize)) ||
 	    (pltRelSize && !relocate(*module, jmpRel, pltRelSize, error, errorSize))) {
 		destroy(module);
 		return nullptr;
@@ -1419,10 +1537,13 @@ Module *load(const char *path, char *error, std::size_t errorSize)
 void *symbol(const Module *module, const char *name)
 {
 	if (!module) return nullptr;
-	for (std::uint32_t i = 1; i < module->symbolCount; ++i) {
-		const Symbol &entry = module->symbols[i];
+	const auto id = module->symbolIds ? exportHash(name) : 0;
+	const auto limit = module->definitions ? module->definitionCount : module->symbolCount;
+	for (std::uint32_t i = 1; i < limit; ++i) {
+		const Symbol entry = module->symbolRecord(i);
 		if (entry.shndx == kShnUndef) continue;
-		if (std::strcmp(module->strings + entry.name, name) == 0) return reinterpret_cast<void *>(addressAt(*module, entry.value));
+		if (module->symbolIds ? module->symbolId(i) == id : std::strcmp(module->strings + entry.name, name) == 0)
+			return reinterpret_cast<void *>(addressAt(*module, entry.value));
 	}
 	return nullptr;
 }

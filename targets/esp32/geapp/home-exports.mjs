@@ -27,7 +27,7 @@ import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import { pathToFileURL } from 'node:url'
 
-import { abiFacts, fnv1a64, homeAbiTables, writeHomeAbi } from './dwarf-abi.mjs'
+import { abiFacts, fnv1a64, homeAbiTables, sharedLayoutFingerprint, writeHomeAbi } from './dwarf-abi.mjs'
 
 export { fnv1a64 }
 
@@ -217,6 +217,14 @@ export function fillExports(elf, readelf, { list } = {}) {
       layoutBody.writeUInt32LE(value, at + 8)
     })
     fs.writeSync(fd, layoutBody, 0, layoutBody.length, layoutsTable.fileOffset)
+    // A v2 loader reserves a fingerprint after the full, fixed-capacity
+    // array. An earlier loader has no room there and keeps v1 packages.
+    const fingerprintOffset = HEADER_BYTES + layoutCapacity * LAYOUT_BYTES
+    if (layoutsTable.size === fingerprintOffset + 32) {
+      abi.shared = sharedLayoutFingerprint(abi.layouts)
+      const fingerprint = abi.shared ? Buffer.from(abi.shared, 'hex') : Buffer.alloc(32)
+      fs.writeSync(fd, fingerprint, 0, fingerprint.length, layoutsTable.fileOffset + fingerprintOffset)
+    }
     writeHomeAbi(`${elf}.abi.json`, abi, fs)
     if (list) fs.writeFileSync(list, entries.map((entry) => entry.name).sort().join('\n') + '\n')
     return { count: entries.length, capacity, layouts: layouts.length, layoutCapacity, signatures: abi.signatures.size }

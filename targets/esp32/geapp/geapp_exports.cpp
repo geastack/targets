@@ -28,6 +28,7 @@ struct ExportsTable {
 struct LayoutsTable {
 	ExportsHeader header;
 	LayoutEntry entries[GEA_GEAPP_LAYOUTS_CAPACITY];
+	std::uint8_t sharedFingerprint[32]{};
 };
 
 }  // namespace
@@ -120,9 +121,21 @@ std::uint32_t layoutCount()
 
 std::uintptr_t findExport(const char *name)
 {
-	const ExportEntry *entry = findExportEntry(exportHash(name));
+	return geapp_find_export_id_v1(exportHash(name));
+}
+
+extern "C" std::uintptr_t geapp_find_export_id_v1(std::uint64_t id)
+{
+	const ExportEntry *entry = findExportEntry(id);
 	return entry ? entry->address : 0;
 }
+
+// The SDK detects the offset-only relative relocation format by this
+// alias. Older packagers still see the original symbol-ID capability.
+#if defined(__XTENSA__)
+extern "C" std::uintptr_t geapp_find_export_id_v2(std::uint64_t) __attribute__((alias("geapp_find_export_id_v1")));
+extern "C" std::uintptr_t geapp_find_export_id_v3(std::uint64_t) __attribute__((alias("geapp_find_export_id_v1")));
+#endif
 
 bool checkProgramAbi(const void *data, std::size_t size, std::string &error)
 {
@@ -134,12 +147,15 @@ bool checkProgramAbi(const void *data, std::size_t size, std::string &error)
 		std::memcpy(&value, bytes + at, sizeof(value));
 		return value;
 	};
-	if (!data || size < kHeader || std::memcmp(bytes, kMagic, sizeof(kMagic)) != 0 || word(8) != 1) {
+	if (!data || size < kHeader || std::memcmp(bytes, kMagic, sizeof(kMagic)) != 0 || (word(8) != 1 && word(8) != 2)) {
 		error = "it carries no record of what it was compiled against; rebuild it for this firmware";
 		return false;
 	}
 	const std::uint32_t layoutsInProgram = word(12), signaturesInProgram = word(16);
-	if (size != kHeader + (static_cast<std::size_t>(layoutsInProgram) + signaturesInProgram) * kEntry) {
+	const bool shared = word(8) == 2;
+	const std::size_t header = kHeader + (shared ? 32 : 0);
+	if (size < header || (size - header) % kEntry ||
+	    static_cast<std::uint64_t>(layoutsInProgram) + signaturesInProgram != (size - header) / kEntry) {
 		error = "its record of what it was compiled against is damaged; reinstall it";
 		return false;
 	}
@@ -147,9 +163,18 @@ bool checkProgramAbi(const void *data, std::size_t size, std::string &error)
 		error = "this firmware has no type layout table; rebuild Home";
 		return false;
 	}
+	if (shared) {
+		const auto &fingerprint = layouts()->sharedFingerprint;
+		constexpr std::uint8_t empty[32]{};
+		if (std::memcmp(fingerprint, empty, sizeof(empty)) == 0 ||
+		    std::memcmp(bytes + kHeader, fingerprint, sizeof(fingerprint)) != 0) {
+			error = "its shared type layouts differ from this firmware; rebuild it for this firmware";
+			return false;
+		}
+	}
 	std::uint32_t layoutsDiffer = 0, signaturesDiffer = 0;
 	for (std::uint32_t i = 0; i < layoutsInProgram + signaturesInProgram; ++i) {
-		const std::size_t at = kHeader + static_cast<std::size_t>(i) * kEntry;
+		const std::size_t at = header + static_cast<std::size_t>(i) * kEntry;
 		const std::uint64_t hash = joinHash(word(at), word(at + 4));
 		const std::uint32_t digest = word(at + 8);
 		if (i < layoutsInProgram) {

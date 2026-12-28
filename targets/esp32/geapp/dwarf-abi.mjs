@@ -21,6 +21,7 @@
 // linked image (Home's ELF, a program's .so): no relocations to apply.
 
 import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 
 // ---- ELF ---------------------------------------------------------------
 
@@ -520,16 +521,35 @@ export function homeAbiTables(facts, exportedNames) {
 
 const hex = (hash) => hash.toString(16).padStart(16, '0')
 
+// Only the tools need this list. Home already stores every layout. Its
+// post-link pass writes one fingerprint over the sorted (ID, digest) pairs.
+// The list is deliberately fixed across compatible firmware additions.
+let sharedIds
+export function sharedLayoutFingerprint(layouts) {
+  sharedIds ??= new Set(readFileSync(new URL('./shared-layouts-v1.txt', import.meta.url), 'utf8')
+    .trim().split(/\s+/).map(key => BigInt('0x' + key)))
+  const bytes = Buffer.alloc(sharedIds.size * 12)
+  let at = 0
+  for (const hash of sharedIds) {
+    const digest = layouts.get(hash)
+    if (!digest) return undefined
+    bytes.writeBigUInt64LE(hash, at)
+    bytes.writeUInt32LE(digest, at + 8)
+    at += 12
+  }
+  return createHash('sha256').update(bytes).digest('hex')
+}
+
 export function writeHomeAbi(file, tables, fs) {
   const entries = (map) => [...map].sort((a, b) => (a[0] < b[0] ? -1 : 1)).map(([hash, value]) => [hex(hash), value])
-  fs.writeFileSync(file, JSON.stringify({ version: 1, layouts: entries(tables.layouts), signatures: entries(tables.signatures) }) + '\n')
+  fs.writeFileSync(file, JSON.stringify({ version: 1, shared: tables.shared, layouts: entries(tables.layouts), signatures: entries(tables.signatures) }) + '\n')
 }
 
 export function readHomeAbi(file, fs) {
   const json = JSON.parse(fs.readFileSync(file, 'utf8'))
   if (json.version !== 1) throw new Error(`${file}: unsupported Home ABI format ${json.version}`)
   const map = (entries) => new Map(entries.map(([hash, value]) => [BigInt(`0x${hash}`), value]))
-  return { layouts: map(json.layouts), signatures: map(json.signatures) }
+  return { layouts: map(json.layouts), signatures: map(json.signatures), ...(json.shared ? { shared: json.shared } : {}) }
 }
 
 export const ABI_ENTRY_MAGIC = 'GEAPPABI'
@@ -569,20 +589,29 @@ export function programAbiEntry(programFacts, imports, home) {
     if (ours !== theirs) signatureMismatches.push(name)
     signatures.push([hash, ours])
   }
+  const entry = encodeProgramAbi(layouts, signatures, layoutMismatches.length ? undefined : home.shared)
+  return { entry, layouts: layouts.length, signatures: signatures.length, layoutMismatches, signatureMismatches }
+}
+
+export function encodeProgramAbi(layouts, signatures, fingerprint) {
   const byHash = (a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)
-  layouts.sort(byHash)
-  signatures.sort(byHash)
-  const entry = Buffer.alloc(24 + (layouts.length + signatures.length) * 12)
+  // Only fold a complete, exact match. An old SDK, a smaller app, a
+  // different dictionary or any changed field keeps the full v1 record.
+  const shared = fingerprint && sharedLayoutFingerprint(new Map(layouts)) === fingerprint
+  const explicit = shared ? layouts.filter(([hash]) => !sharedIds.has(hash)) : [...layouts]
+  const header = shared ? 56 : 24
+  const entry = Buffer.alloc(header + (explicit.length + signatures.length) * 12)
   entry.write(ABI_ENTRY_MAGIC, 0, 'latin1')
-  entry.writeUInt32LE(ABI_ENTRY_VERSION, 8)
-  entry.writeUInt32LE(layouts.length, 12)
+  entry.writeUInt32LE(shared ? 2 : ABI_ENTRY_VERSION, 8)
+  entry.writeUInt32LE(explicit.length, 12)
   entry.writeUInt32LE(signatures.length, 16)
-  let at = 24
-  for (const [hash, value] of [...layouts, ...signatures]) {
+  if (shared) entry.write(fingerprint, 24, 'hex')
+  let at = header
+  for (const [hash, value] of [...explicit.sort(byHash), ...[...signatures].sort(byHash)]) {
     entry.writeUInt32LE(Number(hash & 0xffffffffn), at)
     entry.writeUInt32LE(Number(hash >> 32n), at + 4)
     entry.writeUInt32LE(value, at + 8)
     at += 12
   }
-  return { entry, layouts: layouts.length, signatures: signatures.length, layoutMismatches, signatureMismatches }
+  return entry
 }
