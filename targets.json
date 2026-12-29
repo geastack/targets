@@ -1113,6 +1113,7 @@
     "clockProfile": "s3",
     "targetPath": "targets/esp32-s3/waveshare/touch-lcd-3.5b",
     "flashSize": "16MB",
+    "ipcTaskStackSize": "4096",
     "appPlatform": "esp32",
     "idfTarget": "esp32s3",
     "esptoolChip": "esp32s3",

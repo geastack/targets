@@ -255,6 +255,13 @@ if(_GEA_EMBEDDED_ENABLE_HTTPS)
     list(APPEND GEA_EMBEDDED_HTTPS_REQUIRES mbedtls)
 endif()
 
+# The ES8311 driver calls the echo canceller when Home enables full duplex.
+# Use the same capability gate as the shared ESP32 board component.
+if(GEA_EMBEDDED_CAPABILITY_AUDIO AND GEA_EMBEDDED_CAPABILITY_AEC)
+    set(GEA_AEC_SOURCE "${GEA_EMBEDDED_ROOT}/targets/esp32/chip_bindings/audio/echo_cancellation.cpp")
+    set(GEA_AEC_REQUIRES esp-sr)
+endif()
+
 # The BOOT button reports to a system shell when one is installed (host/system.h).
 set(GEA_BOARD_LAUNCHER_BUTTON_SOURCES "${GEA_EMBEDDED_ROOT}/targets/esp32/board/launcher_button.cpp")
 idf_component_register(
@@ -270,6 +277,7 @@ idf_component_register(
         "touch.cpp"
         "${GEA_CHIPS}/imu/qmi8658/qmi8658.cpp"
         "${GEA_EMBEDDED_ROOT}/targets/esp32/chip_bindings/audio/es8311.cpp"
+        ${GEA_AEC_SOURCE}
         "${GEA_EMBEDDED_ROOT}/targets/esp32/chip_bindings/imu/qmi8658.cpp"
         "${GEA_EMBEDDED_ROOT}/targets/esp32/connectivity/diagnostics_transport.cpp"
         # WiFi station driver. The P4 has no radio: its esp_wifi_* calls resolve
@@ -331,6 +339,7 @@ idf_component_register(
         sdmmc
         fatfs
         esp_codec_dev
+        ${GEA_AEC_REQUIRES}
         esp_video
         esp_lcd_st7796
         esp_lcd_touch_ft5x06
