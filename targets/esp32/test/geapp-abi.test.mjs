@@ -11,10 +11,12 @@ import {
   AMBIGUOUS,
   abiFacts,
   digest32,
+  encodeProgramAbi,
   fnv1a64,
   homeAbiTables,
   programAbiEntry,
   readHomeAbi,
+  sharedLayoutFingerprint,
   writeHomeAbi
 } from '../geapp/dwarf-abi.mjs'
 
@@ -115,6 +117,38 @@ for (const arch of ['riscv32', 'xtensa']) {
   const read = readHomeAbi('home.abi.json', { readFileSync: () => written })
   assert.deepEqual(read, tables)
   assert.equal(digest32(0x100000000n), 1)
+}
+
+// Only the fixed intersection participates. App-specific additions do not
+// invalidate the dictionary. A missing member must disable folding entirely.
+{
+  const ids = readFileSync(new URL('../geapp/shared-layouts-v1.txt', import.meta.url), 'utf8')
+    .trim().split(/\s+/).map(key => BigInt('0x' + key))
+  assert.equal(new Set(ids).size, 6472)
+  const layouts = new Map(ids.map(id => [id, 1]))
+  const shared = sharedLayoutFingerprint(layouts)
+  assert.match(shared, /^[a-f0-9]{64}$/)
+  layouts.set(0n, 123)
+  assert.equal(sharedLayoutFingerprint(new Map([...layouts].reverse())), shared)
+  const pack = fingerprint => encodeProgramAbi([...layouts], [[7n, 4]], fingerprint)
+  const folded = pack(shared)
+  assert.equal(folded.length, 56 + 2 * 12)
+  assert.deepEqual([8, 12, 16].map(at => folded.readUInt32LE(at)), [2, 1, 1])
+  assert.equal(folded.toString('hex', 24, 56), shared)
+  assert.deepEqual([56, 64, 68, 76].map(at => folded.readUInt32LE(at)), [0, 123, 7, 4])
+  assert.equal(pack().length - folded.length, 77632)
+  const home = { layouts, signatures: new Map(), shared }
+  let written
+  writeHomeAbi('sdk', home, { writeFileSync: (_, text) => (written = text) })
+  assert.deepEqual(readHomeAbi('sdk', { readFileSync: () => written }), home)
+  const small = programAbiEntry({ layouts: new Map(), signatures: new Map() }, [], home)
+  assert.equal(small.entry.readUInt32LE(8), 1)
+  layouts.set(ids[0], 2)
+  assert.notEqual(sharedLayoutFingerprint(layouts), shared)
+  assert.deepEqual(pack(shared), pack())
+  layouts.delete(ids[0])
+  assert.equal(sharedLayoutFingerprint(layouts), undefined)
+  assert.deepEqual(pack(shared), pack())
 }
 
 console.log('geapp ABI records: ok')

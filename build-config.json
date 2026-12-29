@@ -51,7 +51,9 @@
         "renderer.recordInlinePositions",
         "diagnostics.performanceCounters",
         "diagnostics.frameTiming",
-        "renderer.framebuffer"
+        "renderer.framebuffer",
+        "memory.vectorLoops",
+        "memory.uiState"
       ],
       "defaults": {
         "ui": {
@@ -595,6 +597,10 @@
       "constraints": {}
     },
     "esp32-s3-epaper-1.54": {
+      "cssDevicePixelRatio": 1,
+      "supported": []
+    },
+    "esp32-s3-epaper-1.69-er2": {
       "cssDevicePixelRatio": 1,
       "supported": []
     },

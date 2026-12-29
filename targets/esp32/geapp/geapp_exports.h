@@ -63,6 +63,8 @@ inline constexpr std::uintptr_t kTlsExportTag = 0x80000000u;
 // The firmware address of `name` (or, tagged kTlsExportTag, its TLS offset),
 // or 0 when the firmware does not export it.
 std::uintptr_t findExport(const char *name);
+// The packager also uses this exported entry as the loader capability marker.
+extern "C" std::uintptr_t geapp_find_export_id_v1(std::uint64_t id);
 std::uint32_t exportCount();
 std::uint32_t layoutCount();
 
