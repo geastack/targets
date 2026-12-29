@@ -12,6 +12,10 @@ test('catalog resolves the 16 MB S3 target and its build policy', () => {
   const entry = JSON.parse(readFileSync(path.join(root, 'targets.json')))['esp32-s3-touch-lcd-3.5b']
   assert.equal(entry.idfTarget, 'esp32s3')
   assert.equal(entry.flashSize, '16MB')
+  const defaults = read('sdkconfig.defaults')
+  assert.equal(entry.ipcTaskStackSize, '4096')
+  assert.match(defaults, /^CONFIG_ESP_IPC_TASK_STACK_SIZE=4096$/m)
+  assert.match(defaults, /^CONFIG_FREERTOS_IDLE_TASK_STACKSIZE=3072$/m)
   assert.equal(path.join(root, entry.targetPath), target)
   const policy = JSON.parse(readFileSync(path.join(root, 'build-config.json'))).boards['esp32-s3-touch-lcd-3.5b']
   assert.deepEqual(policy.constraints['display.framebufferStream'], ['independent'])
