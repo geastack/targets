@@ -31,7 +31,7 @@ set(GEA_BOARD_PLATFORM_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/../../../../esp32/board/app_main.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../../../../esp32/board/i2c.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/buttons.cpp"
-    "${CMAKE_CURRENT_LIST_DIR}/touch.cpp"
+    "${GEA_EMBEDDED_ROOT}/targets/esp32/chip_bindings/touch/cst820.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/panel_reset.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/power.cpp"
     "${GEA_EMBEDDED_ROOT}/targets/esp32/chip_bindings/audio/es8311.cpp"

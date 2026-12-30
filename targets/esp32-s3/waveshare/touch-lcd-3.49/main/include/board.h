@@ -70,8 +70,8 @@ struct SdMmcConfig {
 };
 
 struct BatteryConfig {
-	// VBAT through a 1:3 divider into ADC1.
 	gpio_num_t sense;
+	int divider;
 };
 
 struct LauncherButtonConfig {
@@ -149,7 +149,7 @@ inline constexpr SdMmcConfig storage{
 	.cmd = GPIO_NUM_39,
 	.data0 = GPIO_NUM_40,
 };
-inline constexpr BatteryConfig battery{.sense = GPIO_NUM_4};
+inline constexpr BatteryConfig battery{.sense = GPIO_NUM_4, .divider = 3};
 // BOOT. The app-facing buttons (BOOT and PWR on GPIO16) are declared in
 // targets.json.
 inline constexpr LauncherButtonConfig launcherButton{

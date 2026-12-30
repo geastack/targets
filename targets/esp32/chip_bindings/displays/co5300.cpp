@@ -78,10 +78,12 @@ namespace gea::platform::esp32::chip_bindings::co5300
     };
 #endif
 
+#if GEA_EMBEDDED_CO5300_WAVESHARE_175_INIT || GEA_EMBEDDED_CO5300_WAVESHARE_132_INIT
 #if GEA_EMBEDDED_CO5300_WAVESHARE_175_INIT
     static const std::uint8_t kCmdFe20[] = {0x20};
     static const std::uint8_t kCmd19[] = {0x10};
     static const std::uint8_t kCmd1c[] = {0xA0};
+#endif
     static const std::uint8_t kCmdFe00[] = {0x00};
     static const std::uint8_t kCmdC4[] = {0x80};
     static const std::uint8_t kCmd3a[] = {0x55};
@@ -92,10 +94,12 @@ namespace gea::platform::esp32::chip_bindings::co5300
     static const std::uint8_t kCmd2a[] = {0x00, 0x06, 0x01, 0xD7};
     static const std::uint8_t kCmd2b[] = {0x00, 0x00, 0x01, 0xD1};
 
-    static const co5300_lcd_init_cmd_t kWaveshare175InitCommands[] = {
+    static const co5300_lcd_init_cmd_t kWaveshareRoundInitCommands[] = {
+#if GEA_EMBEDDED_CO5300_WAVESHARE_175_INIT
         {0xFE, kCmdFe20, sizeof(kCmdFe20), 0},
         {0x19, kCmd19, sizeof(kCmd19), 0},
         {0x1C, kCmd1c, sizeof(kCmd1c), 0},
+#endif
         {0xFE, kCmdFe00, sizeof(kCmdFe00), 0},
         {0xC4, kCmdC4, sizeof(kCmdC4), 0},
         {0x3A, kCmd3a, sizeof(kCmd3a), 0},
@@ -104,8 +108,13 @@ namespace gea::platform::esp32::chip_bindings::co5300
         {0x51, kCmd51, sizeof(kCmd51), 0},
         {0x63, kCmd63, sizeof(kCmd63), 0},
         {0x2A, kCmd2a, sizeof(kCmd2a), 0},
+#if GEA_EMBEDDED_CO5300_WAVESHARE_132_INIT
+        {0x2B, kCmd2b, sizeof(kCmd2b), 0},
+        {0x11, nullptr, 0, 100},
+#else
         {0x2B, kCmd2b, sizeof(kCmd2b), 600},
         {0x11, nullptr, 0, 600},
+#endif
         {0x29, nullptr, 0, 0},
     };
 #endif
@@ -328,9 +337,9 @@ namespace gea::platform::esp32::chip_bindings::co5300
     vendorConfig.init_cmds = kStopwatchInitCommands;
     vendorConfig.init_cmds_size = sizeof(kStopwatchInitCommands) / sizeof(kStopwatchInitCommands[0]);
 #endif
-#if GEA_EMBEDDED_CO5300_WAVESHARE_175_INIT
-    vendorConfig.init_cmds = kWaveshare175InitCommands;
-    vendorConfig.init_cmds_size = sizeof(kWaveshare175InitCommands) / sizeof(kWaveshare175InitCommands[0]);
+#if GEA_EMBEDDED_CO5300_WAVESHARE_175_INIT || GEA_EMBEDDED_CO5300_WAVESHARE_132_INIT
+    vendorConfig.init_cmds = kWaveshareRoundInitCommands;
+    vendorConfig.init_cmds_size = sizeof(kWaveshareRoundInitCommands) / sizeof(kWaveshareRoundInitCommands[0]);
 #endif
 #if GEA_EMBEDDED_CO5300_MOSAICO_INIT
     vendorConfig.init_cmds = kMosaicoInitCommands;
