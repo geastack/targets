@@ -357,10 +357,6 @@ if(TARGET idf::espressif__esp_video AND TARGET idf::esp_driver_gpio)
     target_compile_definitions(${_GEA_ESP_VIDEO_LIB} PRIVATE CAM_CTLR_COLOR_YUV422=CAM_CTLR_COLOR_YUV422_UYVY)
 endif()
 
-# Enable exFAT in FatFs (to mount exFAT microSD cards) WITHOUT editing the ESP-IDF
-# tree: IDF has no Kconfig for FF_FS_EXFAT, so we force-include a repo-local ffconf.h
-# (FF_FS_EXFAT=1) into the fatfs component. Its `#ifndef _FFCONF_DEFINED` guard makes
-# IDF's own ffconf.h a no-op once ours is included first.
 include("${GEA_EMBEDDED_ROOT}/targets/esp32-p4/shared/p4_layer.cmake")
 
 set(GEA_EMBEDDED_HEAP_DIAGNOSTICS_LOG_VALUE 0)

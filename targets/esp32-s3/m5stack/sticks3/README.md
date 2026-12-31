@@ -24,7 +24,7 @@ installed for you by `gea setup`.
 
 2. Plug in the StickS3 and register it. Pick **M5Stack StickS3 (K150)**, keep
    the alias `sticks3`, and choose the detected USB device. The first run
-   also installs ESP-IDF v6.0.2.
+   also installs ESP-IDF v6.1.1.
 
    ```sh
    npx gea setup

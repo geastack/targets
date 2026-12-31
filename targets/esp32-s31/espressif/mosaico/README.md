@@ -24,11 +24,8 @@ V1.2 user guide; see `../mosaico.json` and `include/board_extension.h`.
 
 ## Toolchain
 
-The ESP32-S31 exists only in ESP-IDF master (6.2-dev, a preview target).
-`targets.json` pins this target to `idfVersion: "6.2"`, so the CLI selects an
-installed ESP-IDF 6.2 checkout for it, and keeps the newest stable install for
-every other board. Install one next to your other IDF versions, for example
-`~/esp32/esp-idf-v6.2-dev`, with `./install.sh esp32s31`.
+The CLI uses ESP-IDF v6.1.1 for all ESP32 targets. Run `gea setup --esp-idf`
+to install or verify the shared SDK. ESP32-S31 support is in preview.
 
 ## Flashing
 
@@ -96,34 +93,51 @@ whose compiler analysis reaches the `Camera` binding. The BSP owns the separate
 expansion I2C1 bus on GPIO0/1; Gea continues to own the onboard I2C0 bus, panel,
 touch and audio. The Type-C USB-OTG console works while DVP capture is active.
 
-`Camera.open()` starts continuous UYVY capture on a native worker. The SC101IOT
-streams 640 × 480, its default mode in `sdkconfig.defaults`: the stream's two
-buffers and the DVP driver's backup frame are each a whole frame, and three
-1.8 MB frames at 1280 × 720 often do not fit in PSRAM beside a loaded app, so the
-open failed. The preview takes every frame at the sensor's 15 fps. The worker
-returns each borrowed camera buffer immediately after downsampling, and JPEG
-encoding runs at most once every two seconds. `Camera.captureFrame()` consumes
-the newest JPEG data URL without waiting; it returns an empty string when no
-fresh image is ready. There is one pending image, so a disconnected consumer
-cannot accumulate frames.
+The upstream camera BSP targets ESP-IDF 6.2. For 6.1.1, `camera.cmake`
+downloads the pinned archive, verifies its SHA-256 digest and builds the
+camera components in the app's build directory. It adapts the DVP patch to
+the 6.1 alignment macros and applies the SC101IOT clock delay patch to a
+local copy of the sensor source. Configuration fails if either patch is
+missing. Neither patch modifies the shared SDK.
 
-Images are rotated counter-clockwise by 90 degrees to correct the module's
-mounting orientation, then fit inside **320 × 240 pixels** at JPEG quality 70.
-The encoder uses whole 16-pixel blocks: the SC101IOT's 640 × 480 stream becomes
-an upright **176 × 240** image, as does the OV3640's 1024 × 768 default. Encoded images are capped at 96 KiB before base64 encoding.
-Local preview and still captures retain the sensor's original capture aspect
-ratio at 160 pixels wide (160 × 120 on both), without
-the upload's portrait rotation or JPEG block alignment. `Camera.orientation`
-reports the configured 180° mounting; preview pixels are already corrected for it.
-The two paths transform the raw sensor frame differently: the upload rotates it
-90° counter-clockwise into portrait (`uyvyToRgb888Ccw90` in `camera.cpp`), while
-the preview flips it 180° on both axes to undo the upside-down mounting.
-The module has no hinge-angle sensor, so this value does not detect folding
-between front-facing and rear-facing positions.
-Preview uses nearest-neighbor pixel sampling, with no averaging filter. A visible native
-`<camera fit="contain">` preview refreshes up to ten times per second;
-JPEG uploads remain limited to one every two seconds. Video recording,
-zoom and manual sensor tuning are not implemented by this backend.
+`Camera.open()` starts continuous UYVY capture on a native worker. The SC101IOT
+streams 1280 × 720 at 15 fps. The two stream buffers and DVP backup buffer
+each use 1,843,200 bytes. The capture worker reuses one aligned RGB buffer
+for preview conversion and uploads. Its S31 PPA client rotates
+the upside-down UYVY sensor image 180° and converts it to RGB565. The module
+has no hinge sensor, so folding the module does not change this rotation.
+
+At 1× the 320 × 180 live preview contains the entire field of view. A separate
+PPA client scales it to 480 × 270 on the square display with 105 pixels above
+and below. The worker publishes each preview without waiting for the UI.
+The still and recording paths convert the original sensor buffer independently.
+Only the optional network upload uses a 90° counter-clockwise portrait rotation
+and a small JPEG at quality 70. `Camera.captureFrame()` takes the latest such
+data URL without blocking, returning an empty string if none is available.
+The preview log distinguishes received frames, rejected reads, distinct
+frames copied to the UI, and redraws of the same frame. The camera supplies
+about 15 distinct frames per second even when the UI repaints at 30 Hz.
+Camera-enabled builds leave 32 KiB of internal DMA memory available when
+choosing display strip sizes so the sensor and JPEG engine can initialize.
+The reserve applies at allocation time and is shared with other drivers.
+
+JPEG uploads remain limited to one every two seconds. Camera Studio uses
+the entire sensor at 1× and a centered digital crop at 2× and 3×. Bright
+and Dark change digital brightness while the sensor stays in auto exposure.
+`Camera.capturePhoto()` returns a native-size image handle. Camera Studio
+uses a single-frame JPEG sink for CAP (`/nand/photo-<timestamp>.jpg`, quality
+92) and a Motion JPEG sink for REC (`/nand/clip-<timestamp>.mjpeg`, adaptive
+JPEG quality, no audio). Both save 1280 × 720 on the SC101IOT. A separate
+writer drains a 512 KiB queue into NAND. The encoder adjusts JPEG quality
+based on frame size and queued bytes. The recording plane and queue are
+released on stop so Gallery has room to decode a full 720p frame.
+Each video frame carries
+an APP15 marker with the four bytes GEA1 followed by little-endian uint32
+frame length (including the marker) and capture time in milliseconds since
+start. Gallery shows four thumbnails per page in newest-first order.
+Video badges show the duration estimated from frame timestamps or the
+legacy frame count. Playback reads one frame at a time, uses the timestamps for playback,
+and also accepts older untimed preview clips at 15 fps.
 
 `Camera.close()` stops the worker, releases the module lease and capture
 buffers, deletes the JPEG encoder and clears the pending image. Sensor reads
@@ -133,9 +147,3 @@ if the SDK stalls during shutdown, it logs the failure and retains the live reso
 later close/open can safely retry.
 After three consecutive capture timeouts, the capture worker calls the SDK's
 stream restart with no borrowed frames to recover a stalled DVP queue.
-
-The pinned official camera component applies its ESP-IDF DVP and SC101IOT
-stability patches during configuration. The target scopes Git discovery to
-prevent an enclosing consumer repository from silently skipping the sensor patch.
-Check configuration output for patch
-warnings: a failed patch application means those workarounds are absent.

@@ -11,11 +11,8 @@ if(CONFIG_SPIRAM)
     target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=rtc_clk_cpu_freq_set_config")
 endif()
 
-# exFAT microSD: IDF has no Kconfig for FF_FS_EXFAT, so force-include the
-# family's ffconf.h (FF_FS_EXFAT=1) into the fatfs component. Its
-# `#ifndef _FFCONF_DEFINED` guard makes IDF's own ffconf.h a no-op.
 if(TARGET idf::fatfs)
     idf_component_get_property(_GEA_FATFS_LIB fatfs COMPONENT_LIB)
-    target_compile_options(${_GEA_FATFS_LIB} PRIVATE
-        "SHELL:-include ${CMAKE_CURRENT_LIST_DIR}/fatfs_ffconf.h")
+    target_compile_options(${_GEA_FATFS_LIB} PUBLIC
+        "-include${GEA_EMBEDDED_ROOT}/targets/esp32/fatfs_ffconf.h")
 endif()

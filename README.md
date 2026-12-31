@@ -92,6 +92,7 @@ where that definition names the display.
 | `esp32-s3-touch-amoled-1.75` | ESP32-S3 | `esp32-s3-touch-amoled-1.75` |  |  |
 | `esp32-s3-touch-amoled-1.75c` | ESP32-S3 | `esp32-s3-touch-amoled-1.75c` |  |  |
 | `esp32-s3-epaper-1.54` | ESP32-S3 | `esp32-s3-epaper-1.54` |  |  |
+| `esp32-s3-epaper-1.69-er2` | ESP32-S3 | `esp32-s3-epaper-1.69-er2` | 400 × 400 round six-color e-paper | [README](targets/esp32-s3/waveshare/epaper-1.69-er2/README.md) |
 | `esp32-s3-lilygo-t5-epaper-4.7` | ESP32-S3 | `esp32-s3-lilygo-t5-epaper-4.7` |  |  |
 | `esp32-m5stack-m5paper` | ESP32 | `esp32-m5stack-m5paper` |  | [README](targets/esp32-classic/m5stack/m5paper/README.md) |
 | `esp32-s3-heltec-vision-master-e290` | ESP32-S3 | `esp32-s3-heltec-vision-master-e290` |  | [README](targets/esp32-s3/heltec/vision-master-e290/README.md) |

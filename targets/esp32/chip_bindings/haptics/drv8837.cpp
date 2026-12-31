@@ -33,7 +33,6 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "hal/systimer_ll.h"
-#include "soc/soc_caps.h"
 
 namespace {
 
@@ -68,7 +67,7 @@ std::uint64_t g_runUs = 0;  // what is left of the pulse after the kick
 
 gptimer_handle_t g_guard = nullptr;
 bool g_guardRunning = false;
-std::uint64_t g_guardLast[SOC_SYSTIMER_COUNTER_NUM];
+std::uint64_t g_guardLast[SYSTIMER_LL_COUNTER_NUM];
 std::uint32_t g_guardLastCycles = 0;
 std::uint32_t g_cpuCyclesPerUs = 1;
 volatile std::uint32_t g_guardRepairs = 0;
@@ -127,7 +126,7 @@ bool IRAM_ATTR onGuardAlarm(gptimer_handle_t, const gptimer_alarm_event_data_t *
 	const std::uint64_t elapsed =
 		static_cast<std::uint64_t>(cycles - g_guardLastCycles) * kSystimerTicksPerUs / g_cpuCyclesPerUs;
 	g_guardLastCycles = cycles;
-	for (std::uint32_t unit = 0; unit < SOC_SYSTIMER_COUNTER_NUM; ++unit) {
+	for (std::uint32_t unit = 0; unit < SYSTIMER_LL_COUNTER_NUM; ++unit) {
 		std::uint64_t value = readSystimer(unit);
 		if (value < g_guardLast[unit]) {
 			// A missed alarm fires as soon as the counter passes it again.
@@ -174,7 +173,7 @@ void startGuard()
 {
 	if (!g_guard || g_guardRunning) return;
 	g_guardLastCycles = esp_cpu_get_cycle_count();
-	for (std::uint32_t unit = 0; unit < SOC_SYSTIMER_COUNTER_NUM; ++unit) g_guardLast[unit] = readSystimer(unit);
+	for (std::uint32_t unit = 0; unit < SYSTIMER_LL_COUNTER_NUM; ++unit) g_guardLast[unit] = readSystimer(unit);
 	g_guardRunning = gptimer_start(g_guard) == ESP_OK;
 }
 

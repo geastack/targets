@@ -365,7 +365,9 @@ namespace
   }
 #endif
 
-#if CONFIG_BOOTLOADER_APP_ROLLBACK_CONFIRM_BY_APP
+#if !CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE
+#error "Mosaico USB updates require app rollback and boot confirmation"
+#endif
   // A new app (installed over USB into the other OTA slot) is confirmed once it
   // has run this long. One that crashes or hangs-and-resets first is rolled
   // back by the bootloader on the next boot, and the board stays reachable.
@@ -384,7 +386,6 @@ namespace
     else
       ESP_LOGE(kTag, "app confirm failed: %s", esp_err_to_name(err));
   }
-#endif
 
   // The partition table this firmware was built with (board.cmake
   // embeds the build's partition-table.bin). A board flashed with an older
@@ -487,9 +488,7 @@ namespace
     // Mounted here rather than on first use: GEADEV PUSH writes /nand without
     // asking the provider (a blank chip is formatted on this first mount).
     gea::platform::storage::ensureMounted();
-#if CONFIG_BOOTLOADER_APP_ROLLBACK_CONFIRM_BY_APP
     confirmRunningApp();
-#endif
     // After the confirm: the slot this rewrite keeps booting is a proven one.
     migratePartitionTable();
     vTaskDelete(nullptr);

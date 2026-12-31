@@ -37,18 +37,10 @@ namespace {
 
 constexpr const char *kTag = "gea_esp32_ota";
 constexpr int kServerPort = 8080;
-// The handler streams through a 1 KiB stack buffer. A 3 KiB server task corrupted
-// its FreeRTOS frame as esp_ota_begin entered the flash path on real hardware,
-// resetting the connection after the client's first 128 KiB socket window. Four
-// KiB is the smallest allocation that leaves room for that call chain beside
-// the USB device-control task and both radio stacks.
-//
-// 8 KiB, not 4, since /screenshot landed here: capturing a frame replays the
-// retained UI tree (renderRetainedSnapshotRgb565), whose stack cost scales with
-// tree depth. The serial device-control task sizes itself at 8 KiB for exactly
-// that call, and this task now makes the same one. The extra 4 KiB of internal
-// DRAM is affordable only because the IPC task stacks gave back ~24 KiB.
-constexpr int kServerStackSize = 8192;
+// HTTP handlers share this stack for OTA writes, screenshot replay and
+// GeaOS package installation. Installing Camera Studio on Mosaico tripped
+// stack protection at 8 KiB. Match the USB device-control task's budget.
+constexpr int kServerStackSize = 16384;
 
 // ESP-IDF only arms flash auto-suspend for an explicit allow-list of JEDEC ids
 // (spi_flash_chip_gd.c / _winbond.c / _generic.c). Enabling the feature on a

@@ -54,15 +54,5 @@
     "dependency": {
       "version": "==1.1.2"
     }
-  },
-  "mosaico_module_camera": {
-    "when": [
-      "camera"
-    ],
-    "dependency": {
-      "git": "https://github.com/esp-mosaico/esp-mosaico-bsp.git",
-      "version": "a4bfb426afcf2911c01fdd9b6d6f024019f00f8f",
-      "path": "components/mosaico_module_camera"
-    }
   }
 }

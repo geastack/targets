@@ -73,6 +73,47 @@ void heap_caps_free(void *p) {
 }
 `
 
+// A USB update must survive the next reset after the startup grace period.
+const defaults = readFileSync(new URL('../../esp32-s31/espressif/mosaico/sdkconfig.defaults', import.meta.url), 'utf8')
+assert.match(defaults, /^CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y$/m)
+assert.match(method(board, '  void boardStartTask('), /confirmRunningApp\(\);[\s\S]*migratePartitionTable\(\);/)
+run(`${platform}
+#define pdMS_TO_TICKS(ms) (ms)
+enum esp_ota_img_states_t { ESP_OTA_IMG_NEW, ESP_OTA_IMG_PENDING_VERIFY, ESP_OTA_IMG_VALID };
+esp_ota_img_states_t current;
+int elapsed = 0, confirmed = 0;
+bool failed = false;
+int esp_ota_get_running_partition() { return 7; }
+int esp_ota_get_state_partition(int slot, esp_ota_img_states_t *state) {
+  assert(slot == 7);
+  *state = current;
+  return failed ? ESP_FAIL : ESP_OK;
+}
+void vTaskDelay(int ms) { elapsed += ms; }
+int esp_ota_mark_app_valid_cancel_rollback() {
+  assert(elapsed == 8000);
+  ++confirmed;
+  current = ESP_OTA_IMG_VALID;
+  return ESP_OK;
+}
+${board.match(/constexpr std::uint32_t kConfirmAfterMs = \d+;/)[0]}
+${method(board, '  void confirmRunningApp()')}
+int main() {
+  for (auto state : {ESP_OTA_IMG_NEW, ESP_OTA_IMG_PENDING_VERIFY}) {
+    current = state;
+    elapsed = confirmed = 0;
+    failed = true;
+    confirmRunningApp();
+    assert(!elapsed && !confirmed);
+    failed = false;
+    confirmRunningApp();
+    confirmRunningApp();
+    assert(confirmed == 1 && elapsed == 8000);
+  }
+}
+`)
+console.log('Mosaico OTA confirmation: new, pending, valid and failed state reads passed')
+
 // Execute migration itself with flash calls replaced by fakes. Every destructive
 // operation asserts that the comparison allocation has already been released.
 run(`${platform}

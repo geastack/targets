@@ -67,13 +67,8 @@ CONFIG_CAMERA_OV5647_MIPI_IF_FORMAT_INDEX_DAFAULT=3
 - `CONFIG_FATFS_SECTOR_512=y` + `CONFIG_FATFS_USE_LABEL=y` — SD cards use 512-byte
   sectors (IDF defaults to 4096), and the exFAT code path needs the volume-label
   option defined.
-- **exFAT** (cards ≥64GB usually ship exFAT, which IDF's FATFS disables and exposes no
-  Kconfig for) is enabled **without touching the ESP-IDF tree**: `main/fatfs_ffconf.h`
-  is a repo-local copy of IDF's `ffconf.h` with `FF_FS_EXFAT=1`, force-included into
-  the fatfs component from `main/CMakeLists.txt` (`-include …/fatfs_ffconf.h`). Its
-  `#ifndef _FFCONF_DEFINED` guard makes IDF's own ffconf.h a no-op, so the override
-  wins and the config is fully reproducible from the repo. If ESP-IDF is upgraded,
-  re-sync `fatfs_ffconf.h` from the new `components/fatfs/src/ffconf.h`.
+- **exFAT** support uses the SDK's own configuration. The shared header
+  `targets/esp32/fatfs_ffconf.h` enables `FF_FS_EXFAT` for FatFs and its callers.
 
 **Device** (`main/camera.cpp`, `CameraDriver`):
 - Mounts the microSD at `/sdcard` (SDMMC slot 1, 4-bit, CLK43/CMD44/D0–D3=39–42, P4

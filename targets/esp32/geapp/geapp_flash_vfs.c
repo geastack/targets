@@ -367,9 +367,8 @@ typedef struct {
 
 static wl_handle_t s_wl = WL_INVALID_HANDLE;
 
-// ESP-IDF block devices all the way up: wl_get_blockdev arrived in 6.0, but
-// esp_vfs_fat_bdl_mount is missing from 6.0.2 and present in 6.2.
-#if __has_include("esp_blockdev.h") && ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 2, 0)
+// ESP-IDF 6.1 adds esp_vfs_fat_bdl_mount on top of 6.0's wl_get_blockdev.
+#if __has_include("esp_blockdev.h") && ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 1, 0)
 #define GEA_GEAPP_FLASH_MMAP_READS 1
 #else
 #define GEA_GEAPP_FLASH_MMAP_READS 0

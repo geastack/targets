@@ -4,5 +4,4 @@
 # gea-dependencies.json by the CLI capability analyzer.
 dependencies:
   idf:
-    # ESP32-S31 exists only in ESP-IDF master (6.2-dev), as a preview target.
-    version: '>=6.2.0-dev'
+    version: '>=6.1.1'

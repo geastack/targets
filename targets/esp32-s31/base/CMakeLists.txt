@@ -12,12 +12,12 @@ set(PROJECT_VER "${GEA_EMBEDDED_APP}" CACHE STRING "Firmware app id" FORCE)
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 idf_build_set_property(MINIMAL_BUILD ON)
 gea_solve_dependencies_in_build_dir()
-# A component that patches its sources with `git apply --no-index` against
-# PROJECT_DIR (a board's camera module) is skipped silently inside a consumer's
-# Git checkout: Git finds the enclosing repository and ignores the
-# project-relative paths. Stop discovery at this layer while components configure.
-set(GEA_PREVIOUS_GIT_CEILING "$ENV{GIT_CEILING_DIRECTORIES}")
-get_filename_component(GEA_GIT_CEILING "${CMAKE_CURRENT_LIST_DIR}/../.." REALPATH)
-set(ENV{GIT_CEILING_DIRECTORIES} "${GEA_GIT_CEILING}")
+# Only boards with a camera extension need to supply components before IDF
+# solves dependencies.
+if(GEA_EMBEDDED_CAPABILITY_CAMERA AND EXISTS "${GEA_CUSTOM_TARGET_DIR}/target.cmake")
+    include("${GEA_CUSTOM_TARGET_DIR}/target.cmake")
+    if(GEA_CUSTOM_TARGET_EXTENSION_DIR)
+        include("${GEA_CUSTOM_TARGET_EXTENSION_DIR}/camera.cmake" OPTIONAL)
+    endif()
+endif()
 project(gea_embedded)
-set(ENV{GIT_CEILING_DIRECTORIES} "${GEA_PREVIOUS_GIT_CEILING}")

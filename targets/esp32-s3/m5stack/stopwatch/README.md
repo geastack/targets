@@ -25,7 +25,7 @@ installed for you by `gea setup`.
 
 2. Plug in the StopWatch and register it. Pick **M5Stack StopWatch (C152)**,
    keep the alias `stopwatch`, and choose the detected USB device. The first
-   run also installs ESP-IDF v6.0.2.
+   run also installs ESP-IDF v6.1.1.
 
    ```sh
    npx gea setup
