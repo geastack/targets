@@ -13,6 +13,8 @@ assert.ok(scaler)
 const crop = source.match(/const int cw = [\s\S]*?const int top = .*?;/)?.[0]
 const sample = source.match(/const int sx = left [\s\S]*?const int sy = top .*?;/)?.[0]
 assert.ok(crop && sample)
+const advance = source.match(/if \(!written \|\| now - nextFrame[^;]*;\s*nextFrame \+= period;/)?.[0]
+assert.ok(advance)
 const input = `
 #include <algorithm>
 #include <cassert>
@@ -22,6 +24,19 @@ namespace pixel { using native_t = uint16_t; }
 ${source.match(/struct Preview \{[\s\S]*?\n};/)[0]}
 ${scaler}
 int main() {
+  // The actual sensor supplies one frame every 64 ms. The JPEG clock must
+  // recover from a brief stall without emitting any sensor frame twice.
+  const int period = 1000000 / 15;
+  for (int delay : {0, 40000, 63000}) {
+    int written=0, nextFrame=0;
+    for (int i=0; i<250; i++) {
+      const int now = delay + i * 64000 + (i == 100 ? 51000 : 0);
+      if (now + period / 2 < nextFrame) continue;
+      ${advance}
+      written++;
+    }
+    assert(written==240);
+  }
   // Three nested regions exercise the sensor coordinates used at each zoom.
   struct { int width, height; } source{640,480};
   for (int zoom : {100,200,300}) {
