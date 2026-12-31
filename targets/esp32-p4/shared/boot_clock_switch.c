@@ -21,10 +21,9 @@
 
 #if GEA_P4_CPU_MHZ
 #include "esp_private/regi2c_ctrl.h"
-#include "esp_rom_regi2c.h"
+#include "hal/regi2c_ctrl.h"
 #include "esp_rom_sys.h"
 #include "hal/clk_tree_ll.h"
-#include "hal/regi2c_ctrl_ll.h"
 #include "soc/regi2c_cpll.h"
 // For a board whose core supply is too low for 360 MHz (cpuFreq in its
 // definition). IDF has no 320 MHz entry: the PLL runs at 40 MHz x 8.
@@ -33,11 +32,11 @@ static void IRAM_ATTR setCpuPll320(void)
 	clk_ll_cpu_set_src(SOC_CPU_CLK_SRC_XTAL);
 	clk_ll_bus_update();
 	ANALOG_CLOCK_ENABLE();
-	regi2c_ctrl_ll_cpll_calibration_start();
-	esp_rom_regi2c_write(I2C_CPLL, I2C_CPLL_HOSTID, I2C_CPLL_OC_DIV_7_0, 8);
-	while (!regi2c_ctrl_ll_cpll_calibration_is_done()) {}
+	clk_ll_cpll_calibration_start();
+	REGI2C_WRITE(I2C_CPLL, I2C_CPLL_OC_DIV_7_0, 8);
+	while (!clk_ll_cpll_calibration_is_done()) {}
 	esp_rom_delay_us(20);
-	regi2c_ctrl_ll_cpll_calibration_stop();
+	clk_ll_cpll_calibration_stop();
 	ANALOG_CLOCK_DISABLE();
 	clk_ll_cpu_set_src(SOC_CPU_CLK_SRC_CPLL);
 	clk_ll_bus_update();

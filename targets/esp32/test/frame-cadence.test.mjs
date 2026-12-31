@@ -11,6 +11,38 @@ const scheduler = readFileSync(`${root}/services/frame_scheduler.cpp`, 'utf8').r
 const display = readFileSync(`${root}/display.cpp`, 'utf8').replace(/\r\n/g, '\n')
 const rgb = readFileSync(`${root}/chip_bindings/displays/rgb_panel.cpp`, 'utf8').replace(/\r\n/g, '\n')
 const scanDeadline = between(rgb.slice(rgb.indexOf('void commitSwap(int back)')), 'constexpr std::int64_t prefetchUs', '#if GEA_RGB_LINK_SWITCH_COMPLETE')
+test('IDF 6.1 S31 direct RGB frees a buffer on one link switch and never restarts in VSYNC', () => {
+  const policy = between(rgb, '#if GEA_EMBEDDED_DISPLAY_DSI\n#define GEA_RGB_PANEL_RESTART', '// The pipelined strip copy-back')
+  const swap = between(rgb, '#if GEA_RGB_LINK_SWITCH_COMPLETE', '\n#endif\n\tg_freeSeq[g_frontIndex] = seq;')
+  for (const [chip, minor, bounce, dsi, restart, linkSwitch] of [
+    ['ESP32S31', 1, 0, 0, 0, 1],
+    ['ESP32S31', 2, 0, 0, 0, 1],
+    ['ESP32S31', 1, 1, 0, 0, 0],
+    ['ESP32S3', 1, 1, 0, 1, 0],
+    ['ESP32P4', 1, 0, 1, 0, 0],
+    ['ESP32P4', 0, 0, 0, 1, 0]
+  ]) {
+    const input = `
+#define ESP_IDF_VERSION_VAL(a,b,c) (((a) << 16) | ((b) << 8) | (c))
+#define ESP_IDF_VERSION ESP_IDF_VERSION_VAL(6, ${minor}, 1)
+#define CONFIG_IDF_TARGET_${chip} 1
+#define GEA_EMBEDDED_DISPLAY_RGB_BOUNCE ${bounce}
+#define GEA_EMBEDDED_DISPLAY_DSI ${dsi}
+${policy}
+static_assert(GEA_RGB_PANEL_RESTART == ${restart});
+static_assert(GEA_RGB_LINK_SWITCH_COMPLETE == ${linkSwitch});
+constexpr int freeSequence(bool relinkedEarly) {
+  int seq = 0, seqBefore = 10, g_frameSeq = 11;
+  ${swap}
+  return seq;
+}
+static_assert(freeSequence(false) == ${linkSwitch ? 11 : 13});
+static_assert(freeSequence(true) == ${linkSwitch ? 11 : 12});
+`
+    const result = spawnSync(process.env.CXX || 'clang++', ['-std=c++20', '-fsyntax-only', '-x', 'c++', '-'], { input, encoding: 'utf8' })
+    assert.equal(result.status, 0, `${chip} 6.${minor}.1: ${result.stderr}`)
+  }
+})
 // Windows cannot start an executable without its suffix.
 const exe = process.platform === 'win32' ? '.exe' : ''
 function between(source, begin, end) {

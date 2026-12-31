@@ -24,7 +24,7 @@ USB-C port, not the USB-A host port). ESP-IDF is installed for you by
 
 2. Plug in the Tab5 and register it. Pick **M5Stack Tab5**, keep the alias
    `m5tab`, and choose the detected USB device. The first run also installs
-   ESP-IDF v6.0.2.
+   ESP-IDF v6.1.1.
 
    ```sh
    npx gea setup

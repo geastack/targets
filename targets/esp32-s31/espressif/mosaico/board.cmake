@@ -86,7 +86,11 @@ endif()
 # component manager. Other apps keep the camera backend absent.
 if(GEA_EMBEDDED_CAPABILITY_CAMERA OR "${GEA_EMBEDDED_CAPABILITY_CAMERA}" STREQUAL "1")
     list(APPEND GEA_S31_BOARD_REQUIRES mosaico_module_camera esp_driver_jpeg)
-    list(APPEND GEA_S31_BOARD_DEFINITIONS GEA_MOSAICO_CAMERA_ENABLED=1)
+    # Home opens the sensor after Wi-Fi and the display. Let the display
+    # select shorter DMA strips so DVP and JPEG can allocate descriptors.
+    list(APPEND GEA_S31_BOARD_DEFINITIONS
+        GEA_MOSAICO_CAMERA_ENABLED=1
+        GEA_EMBEDDED_FLUSH_DMA_RESERVE_BYTES=32768)
 else()
     list(APPEND GEA_S31_BOARD_DEFINITIONS GEA_MOSAICO_CAMERA_ENABLED=0)
 endif()

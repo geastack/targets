@@ -455,8 +455,8 @@ idf_component_register(
 
 if(TARGET idf::fatfs)
     idf_component_get_property(_GEA_FATFS_LIB fatfs COMPONENT_LIB)
-    target_compile_options(${_GEA_FATFS_LIB} PRIVATE
-        "SHELL:-include ${CMAKE_CURRENT_LIST_DIR}/fatfs_ffconf.h")
+    target_compile_options(${_GEA_FATFS_LIB} PUBLIC
+        "-include${GEA_EMBEDDED_ROOT}/targets/esp32/fatfs_ffconf.h")
 endif()
 
 # Board id as a C string for app native sources (e.g. the diagnostics

@@ -132,7 +132,7 @@
 #else
 #define GEA_RGB_DMA_SCROLL 0
 #endif
-// esp_lcd_rgb_panel_restart() realigns the scanout DMA at a VSYNC. ESP-IDF 6.2
+// esp_lcd_rgb_panel_restart() realigns the scanout DMA at a VSYNC. ESP-IDF 6.1
 // implements it only on the S3 (its separate restart link); elsewhere it returns
 // ESP_ERR_NOT_SUPPORTED after logging, and a log from the VSYNC ISR aborts
 // (newlib lock created in an interrupt) -- the ESP32-S31 boot-looped on the
@@ -141,16 +141,16 @@
 // A DSI panel has no such restart: its DMA relinks itself at every frame end.
 #if GEA_EMBEDDED_DISPLAY_DSI
 #define GEA_RGB_PANEL_RESTART 0
-#elif CONFIG_IDF_TARGET_ESP32S3 || ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(6, 2, 0)
+#elif CONFIG_IDF_TARGET_ESP32S3 || ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(6, 1, 0)
 #define GEA_RGB_PANEL_RESTART 1
 #else
 #define GEA_RGB_PANEL_RESTART 0
 #endif
-// Direct scanout on ESP-IDF 6.2's AXI-GDMA targets with TX link switch (the
+// Direct scanout on ESP-IDF 6.1's AXI-GDMA targets with TX link switch (the
 // ESP32-S31): the driver raises on_frame_buf_complete from the link-switch
 // event, once per relink, not at every frame end (esp_lcd_panel_rgb.c,
 // RGB_LCD_USE_GDMA_LINK_SWITCH_EVENT).
-#if !GEA_EMBEDDED_DISPLAY_RGB_BOUNCE && CONFIG_IDF_TARGET_ESP32S31 && ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 2, 0)
+#if !GEA_EMBEDDED_DISPLAY_RGB_BOUNCE && CONFIG_IDF_TARGET_ESP32S31 && ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 1, 0)
 #define GEA_RGB_LINK_SWITCH_COMPLETE 1
 #else
 #define GEA_RGB_LINK_SWITCH_COMPLETE 0

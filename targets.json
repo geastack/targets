@@ -1197,7 +1197,6 @@
     "appPlatform": "esp32",
     "idfTarget": "esp32s31",
     "esptoolChip": "esp32s31",
-    "idfVersion": "6.2",
     "ipcTaskStackSize": "4096",
     "manualBoot": true,
     "usbAppUpdate": "geadev-ota",
@@ -1233,7 +1232,6 @@
     "appPlatform": "esp32",
     "idfTarget": "esp32s31",
     "esptoolChip": "esp32s31",
-    "idfVersion": "6.2",
     "ipcTaskStackSize": "4096",
     "composable": true
   },
@@ -1246,7 +1244,6 @@
     "appPlatform": "esp32",
     "idfTarget": "esp32s31",
     "esptoolChip": "esp32s31",
-    "idfVersion": "6.2",
     "ipcTaskStackSize": "4096",
     "board": {
       "label": "VIEWE DesKnob (ESP32-S31)",
@@ -1285,7 +1282,6 @@
     "appPlatform": "esp32",
     "idfTarget": "esp32s31",
     "esptoolChip": "esp32s31",
-    "idfVersion": "6.2",
     "ipcTaskStackSize": "4096",
     "board": {
       "label": "Waveshare ESP32-S31 Touch LCD 4.3C",

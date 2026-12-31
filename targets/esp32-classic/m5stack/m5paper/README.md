@@ -24,7 +24,7 @@ installed for you by `gea setup`.
 
 2. Plug in the M5Paper and register it. Pick **M5Stack M5Paper (v1.1)**, keep
    the alias `m5paper`, and choose the detected USB device. The first run also
-   installs ESP-IDF v6.0.2.
+   installs ESP-IDF v6.1.1.
 
    ```sh
    npx gea setup

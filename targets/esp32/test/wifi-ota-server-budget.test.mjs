@@ -9,9 +9,9 @@ const ota = readFileSync(`${repoRoot}/targets/esp32/services/ota.cpp`, 'utf8').r
 const otaImage = readFileSync(`${repoRoot}/targets/esp32/services/ota_image.cpp`, 'utf8').replace(/\r\n/g, '\n')
 const deviceControl = readFileSync(`${repoRoot}/targets/esp32/services/device_control.cpp`, 'utf8').replace(/\r\n/g, '\n')
 
-// 8 KiB, not 4: /screenshot runs on this task and replays the retained UI tree,
-// the same call the serial device-control task sizes itself at 8 KiB for.
-assert.match(ota, /constexpr int kServerStackSize = 8192;/)
+// The Wi-Fi package installer hit stack protection with the old 8 KiB budget.
+assert.match(ota, /constexpr int kServerStackSize = 16384;/)
+assert.match(ota, /config\.stack_size = kServerStackSize;/)
 // Screenshots must not require the USB cable.
 assert.match(ota, /screenshotUri\.uri = "\/screenshot";/)
 assert.match(ota, /received == HTTPD_SOCK_ERR_TIMEOUT/)

@@ -23,7 +23,7 @@ installed for you by `gea setup`.
 
 2. Plug in the PaperS3 and register it. Pick **M5Stack PaperS3 (C139)**, keep
    the alias `papers3`, and choose the detected USB device. The first run
-   also installs ESP-IDF v6.0.2.
+   also installs ESP-IDF v6.1.1.
 
    ```sh
    npx gea setup
