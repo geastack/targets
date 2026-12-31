@@ -6,6 +6,7 @@
 #include "nvs.h"
 #include "nvs_flash.h"
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdio>
 #include <string>
@@ -209,6 +210,55 @@ void StorageService::saveKv(const std::string &blob) {
   nvs_close(handle);
   if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND)
     ESP_LOGW(kTag, "saveKv failed: %s", esp_err_to_name(err));
+}
+
+bool StorageService::factoryReset(bool formatStorage) {
+  // This also deinitializes NVS, and nothing opens it again before a restart.
+  esp_err_t err = nvs_flash_erase();
+  bool ok = err == ESP_OK;
+  if (!ok)
+    ESP_LOGE(kTag, "factory reset: NVS erase failed: %s", esp_err_to_name(err));
+#if defined(GEA_STORAGE_SPIFFS)
+  const esp_partition_t *partition = esp_partition_find_first(
+      ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, kStoragePartition);
+  const bool spiffs =
+      partition && partition->subtype == ESP_PARTITION_SUBTYPE_DATA_SPIFFS;
+#if defined(GEA_STORAGE_HAS_LITTLEFS)
+  const bool littlefs =
+      partition && partition->subtype == ESP_PARTITION_SUBTYPE_DATA_LITTLEFS;
+#else
+  constexpr bool littlefs = false;
+#endif
+  if (spiffs || littlefs) {
+    // When the partition could not be mounted, localStorage's file from an
+    // earlier boot may still be on it.
+    bool erased =
+        g_storage_ok && (std::remove(kKvPath) == 0 || errno == ENOENT);
+    if (formatStorage) {
+      // Unmount first. A format that fails on a mounted partition leaves
+      // /storage on memory that is already freed.
+      g_storage_ok = false;
+#if defined(GEA_STORAGE_HAS_LITTLEFS)
+      if (littlefs) {
+        esp_vfs_littlefs_unregister(kStoragePartition);
+        err = esp_littlefs_format(kStoragePartition);
+      }
+#endif
+      if (spiffs) {
+        esp_vfs_spiffs_unregister(kStoragePartition);
+        err = esp_spiffs_format(kStoragePartition);
+      }
+      erased = err == ESP_OK;
+    }
+    if (!erased) {
+      ESP_LOGE(kTag, "factory reset: files may remain in %s", kStorageBase);
+      ok = false;
+    }
+  }
+#else
+  (void)formatStorage;
+#endif
+  return ok;
 }
 
 } // namespace gea::framework::services
