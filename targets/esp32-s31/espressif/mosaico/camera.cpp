@@ -65,12 +65,14 @@ public:
   SemaphoreHandle_t ready = nullptr;
   bool single = false;
   std::atomic<unsigned> previewCopies{0};
+  std::atomic<bool> previewRequested{true};
   std::atomic<bool> running{false};
   std::atomic<bool> mirror{false};
   SemaphoreHandle_t exited = nullptr;
   std::mutex operations;
   std::mutex lock;
   std::string latest;
+  std::int64_t publishedAt = 0;
   std::shared_ptr<Preview> current;
   std::atomic<unsigned> freshCopies{0}, ppaCopies{0};
 
@@ -143,7 +145,8 @@ public:
       std::remove(path.c_str());
       return false;
     }
-    started = nextFrame = esp_timer_get_time();
+    started = esp_timer_get_time();
+    nextFrame = started;
     period = std::int64_t(1'000'000 / (fps > 0 ? std::clamp(fps, 1.0, 15.0) : 15.0));
     written = 0;
     ESP_LOGI(kTag, "Recording %s", path.c_str());
@@ -270,7 +273,10 @@ public:
     std::lock_guard guard(clipLock);
     if (!clip || now < started || now + period / 2 < nextFrame) return;
     const auto bytes = sensor.width * sensor.height * 2;
-    nextFrame += ((now + period / 2 - nextFrame) / period + 1) * period;
+    // Anchor deadlines to the first actual sensor frame. A delayed frame
+    // must not discard the next period when the sensor can catch up.
+    if (!written || now - nextFrame >= period * 2) nextFrame = now;
+    nextFrame += period;
     jpeg_encode_cfg_t config{};
     config.width = sensor.width;
     config.height = sensor.height;
@@ -306,6 +312,7 @@ public:
     if (!guard.owns_lock()) return {};
     std::string result;
     result.swap(latest);
+    if (esp_timer_get_time() - publishedAt > kFrameIntervalUs) return {};
     return result;
   }
 
@@ -344,7 +351,10 @@ public:
       const int ch = int(source.height) * 100 / zoom;
       const int left = ((int(source.width) - cw) / 2) & ~1;
       const int top = (int(source.height) - ch) / 2;
-      if (valid) {
+      // A hidden camera only drains DVP. Keep its sensor lease stable while
+      // the gallery uses the hardware decoder and PSRAM bandwidth.
+      const bool render = valid && self.previewRequested.exchange(false);
+      if (render) {
         if (!next || next.use_count() != 1) next = std::make_shared<Preview>();
         next->copied = false;
         const int w = next->width = self.previewSize.width;
@@ -373,6 +383,12 @@ public:
         }
       }
       if (valid && now >= nextEncode) {
+        // There is only one upload slot. Avoid repeatedly encoding a JPEG
+        // nobody consumes, including during local recording and playback.
+        std::lock_guard guard(self.lock);
+        if (!self.latest.empty()) nextEncode = now + 65000;
+      }
+      if (valid && now >= nextEncode) {
         nextEncode = now + kFrameIntervalUs;
         converted = frame::uyvyToRgb888Ccw90(
             static_cast<const std::uint8_t *>(source.data) + top * stride + left * 2,
@@ -387,7 +403,7 @@ public:
         self.running.store(false);
         break;
       }
-      if (valid) {
+      if (render) {
         std::lock_guard guard(self.lock);
         self.current.swap(next);
         ++previewFrames;
@@ -436,6 +452,7 @@ public:
     if (url.empty()) return;
     std::lock_guard guard(lock);
     latest.swap(url);
+    publishedAt = esp_timer_get_time();
   }
 
   void closeResources() {
@@ -479,6 +496,7 @@ public:
     previewSize = {};
     sensor = {};
     previewCopies.store(0);
+    previewRequested.store(true);
   }
 
   void close() {
@@ -670,6 +688,7 @@ static void scaleOnCpu(const Preview &src, pixel::native_t *dst, int w, int h, i
 bool Camera::fillPreview(pixel::native_t *dst, int w, int h, int fit, bool mirror) {
   if (!dst || w <= 0 || h <= 0) return false;
   auto &state = driver();
+  state.previewRequested.store(true);
   std::shared_ptr<Preview> src;
   {
     std::lock_guard guard(state.lock);

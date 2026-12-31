@@ -104,16 +104,21 @@ missing. Neither patch modifies the shared SDK.
 streams 1280 × 720 at 15 fps. The two stream buffers and DVP backup buffer
 each use 1,843,200 bytes. The capture worker reuses one aligned RGB buffer
 for preview conversion and uploads. Its S31 PPA client rotates
-the upside-down UYVY sensor image 180° and converts it to RGB565. The module
+the upside-down UYVY sensor image 180°. Video at 1× and default brightness
+uses PPA YUV420 output directly as input to the JPEG encoder. Preview, stills
+and digitally adjusted video use RGB565. The module
 has no hinge sensor, so folding the module does not change this rotation.
 
 At 1× the 320 × 180 live preview contains the entire field of view. A separate
 PPA client scales it to 480 × 270 on the square display with 105 pixels above
-and below. The worker publishes each preview without waiting for the UI.
+and below. While Gallery is visible, the worker drains DVP and skips preview conversion
+until the UI requests the next frame.
 The still and recording paths convert the original sensor buffer independently.
 Only the optional network upload uses a 90° counter-clockwise portrait rotation
 and a small JPEG at quality 70. `Camera.captureFrame()` takes the latest such
-data URL without blocking, returning an empty string if none is available.
+data URL without blocking. It returns an empty string if the slot is empty
+or older than two seconds. A full slot suppresses further upload encoding
+until consumed.
 The preview log distinguishes received frames, rejected reads, distinct
 frames copied to the UI, and redraws of the same frame. The camera supplies
 about 15 distinct frames per second even when the UI repaints at 30 Hz.
@@ -131,13 +136,13 @@ JPEG quality, no audio). Both save 1280 × 720 on the SC101IOT. A separate
 writer drains a 512 KiB queue into NAND. The encoder adjusts JPEG quality
 based on frame size and queued bytes. The recording plane and queue are
 released on stop so Gallery has room to decode a full 720p frame.
-Each video frame carries
-an APP15 marker with the four bytes GEA1 followed by little-endian uint32
+Each video frame carries an APP15 marker with the four bytes GEA1 followed by little-endian uint32
 frame length (including the marker) and capture time in milliseconds since
 start. Gallery shows four thumbnails per page in newest-first order.
 Video badges show the duration estimated from frame timestamps or the
-legacy frame count. Playback reads one frame at a time, uses the timestamps for playback,
-and also accepts older untimed preview clips at 15 fps.
+legacy frame count. Playback follows the recorded timestamps and accepts older
+untimed preview clips at 15 fps. It retries the same frame up to twice on
+a decode failure.
 
 `Camera.close()` stops the worker, releases the module lease and capture
 buffers, deletes the JPEG encoder and clears the pending image. Sensor reads
