@@ -2561,6 +2561,16 @@ std::string WifiBackend::ssid() { return {}; }
 std::string WifiBackend::ip() { return {}; }
 std::string WifiBackend::mac() { return {}; }
 void WifiBackend::configure(const std::string &, const std::string &) {}
+void WifiBackend::join(const std::string &, const std::string &, bool, double) {}
+void WifiBackend::forget() {}
+bool WifiBackend::hasStoredNetwork() { return false; }
+std::string WifiBackend::status() { return "off"; }
+std::string WifiBackend::lastError() { return {}; }
+bool WifiBackend::startAccessPoint(const std::string &, const std::string &) { return false; }
+void WifiBackend::stopAccessPoint() {}
+std::string WifiBackend::accessPointMac() { return {}; }
+bool WifiBackend::startCaptivePortal() { return false; }
+void WifiBackend::stopCaptivePortal() {}
 bool WifiBackend::waitForConnection(double) { return false; }
 void WifiBackend::startScan() {}
 bool WifiBackend::scanning() { return false; }

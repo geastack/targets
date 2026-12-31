@@ -32,6 +32,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 
 #include "esp_event.h"
@@ -42,6 +43,7 @@
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "esp_wifi_default.h"
+#include "nvs.h"
 #if GEA_EMBEDDED_EXTCONN_WIRELESS
 // The board's radio is a plain ESP32 on SDIO driven by esp-extconn: the host
 // runs the whole WiFi stack (ESP_HOST_WIFI_ENABLED) and the coprocessor is
@@ -67,12 +69,51 @@ namespace gea::targets::esp32::wifi {
 
 namespace {
 
-constexpr const char *kTag = "wifi";
+// Not "wifi", which is the driver's own tag and only logs warnings here.
+constexpr const char *kTag = "gea_wifi";
 constexpr int kScanMax = 20;
 constexpr EventBits_t kConnectedBit = BIT0;
 constexpr EventBits_t kFailBit = BIT1;
 constexpr EventBits_t kStoppedBit = BIT2;
 constexpr EventBits_t kDisconnectedBit = BIT3;
+
+// NVS keys of the network an app stored with join(). The driver's own storage
+// (WIFI_STORAGE_FLASH) can't hold it: esp_wifi_set_config writes nothing, and
+// still returns ESP_OK, if the station already runs that configuration.
+constexpr const char *kStoreNamespace = "gea";
+constexpr const char *kStoredKey = "wifi_stored";
+constexpr const char *kStoredSsidKey = "wifi_ssid";
+constexpr const char *kStoredPasswordKey = "wifi_password";
+// A join fails after this many refusals in a row for the same reason.
+constexpr int kJoinRefusals = 3;
+// How long disconnectStation() waits for its disconnect event. The driver
+// normally posts it at once.
+constexpr std::int64_t kOwnDisconnectUs = 5 * 1000 * 1000;
+
+enum class JoinRefusal : std::uint8_t { None, WrongPassword, NoAccessPoint, Other };
+
+// Groups the driver's disconnect reasons by the error an app sees. A wrong
+// password often shows up only as a handshake timeout.
+JoinRefusal refusalFor(std::uint8_t reason) {
+  switch (reason) {
+  case WIFI_REASON_MIC_FAILURE:
+  case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:
+  case WIFI_REASON_802_1X_AUTH_FAILED:
+  case WIFI_REASON_AUTH_FAIL:
+  case WIFI_REASON_HANDSHAKE_TIMEOUT:
+    return JoinRefusal::WrongPassword;
+  case WIFI_REASON_NO_AP_FOUND:
+  case WIFI_REASON_NO_AP_FOUND_W_COMPATIBLE_SECURITY:
+  case WIFI_REASON_NO_AP_FOUND_IN_AUTHMODE_THRESHOLD:
+  case WIFI_REASON_NO_AP_FOUND_IN_RSSI_THRESHOLD:
+    return JoinRefusal::NoAccessPoint;
+  case WIFI_REASON_ASSOC_LEAVE:
+    // The station left, or the access point let it go. Neither is a refusal.
+    return JoinRefusal::None;
+  default:
+    return JoinRefusal::Other;
+  }
+}
 
 } // namespace
 
@@ -88,13 +129,6 @@ public:
       eventGroup_ = xEventGroupCreate();
     if (!eventGroup_)
       return startupFailed("event group", ESP_ERR_NO_MEM);
-    // Keep credentials set via configure(); fall back to the build-time
-    // defaults only when none were provided before this (deferred) bring-up.
-    if (ssid_[0] == '\0') {
-      std::snprintf(ssid_, sizeof(ssid_), "%s", GEA_EMBEDDED_WIFI_SSID);
-      std::snprintf(password_, sizeof(password_), "%s",
-                    GEA_EMBEDDED_WIFI_PASSWORD);
-    }
 
     esp_err_t err = esp_netif_init();
     if (err != ESP_OK)
@@ -120,6 +154,13 @@ public:
 
     if (!initializeRadio())
       return startupFailed("radio", static_cast<esp_err_t>(debugLastError_.load()));
+    // Keep credentials set via configure() or join(). Without them, use the
+    // stored network, and then the build-time defaults, which may be empty.
+    if (ssid_[0] == '\0' && !loadStoredNetwork()) {
+      std::snprintf(ssid_, sizeof(ssid_), "%s", GEA_EMBEDDED_WIFI_SSID);
+      std::snprintf(password_, sizeof(password_), "%s",
+                    GEA_EMBEDDED_WIFI_PASSWORD);
+    }
 
     err = esp_event_handler_instance_register(
         WIFI_EVENT, ESP_EVENT_ANY_ID, &WifiStation::eventHandler, this,
@@ -173,6 +214,7 @@ public:
     if (!enabled_) {
       scanPending_ = false;
       connectAfterScan_ = false;
+      clearJoin(true);
       if (apNetif_ || apOwnsRadio_)
         stopAccessPoint();
       if (!initialized_)
@@ -416,6 +458,7 @@ public:
     if (apOwnsRadio_) {
       stopAccessPoint();
     }
+    clearJoin();
     const bool unchanged = ssid == ssid_ && password == password_;
     if (unchanged && initialized_ && connected_) {
       enabled_ = true;
@@ -440,10 +483,114 @@ public:
     setCredentials(&wifiConfig, ssid.c_str(), password.c_str());
     if (!started_ && esp_wifi_start() == ESP_OK)
       started_ = true;
-    ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_disconnect());
+    disconnectStation();
     ESP_ERROR_CHECK_WITHOUT_ABORT(
         esp_wifi_set_config(WIFI_IF_STA, &wifiConfig));
     ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_connect());
+  }
+
+  void join(const std::string &ssid, const std::string &password, bool store,
+            double timeoutMs) override {
+#ifdef GEA_EMBEDDED_WIFI_DISABLED
+    (void)ssid;
+    (void)password;
+    (void)store;
+    (void)timeoutMs;
+    recordFailure("unavailable");
+    return;
+#endif
+    // Empty, or longer than the driver accepts. The connection stays as it is.
+    if (ssid.empty() || ssid.size() > 32 || password.size() > 64) {
+      recordFailure("no-ap-found");
+      return;
+    }
+    if (apOwnsRadio_)
+      stopAccessPoint();
+    {
+      std::lock_guard<std::mutex> lock(joinMutex_);
+      // The network to go back to if this join fails. During another join,
+      // ssid_ is that join's network, so keep the one saved before it.
+      if (!joinActive_) {
+        std::snprintf(previousSsid_, sizeof(previousSsid_), "%s", ssid_);
+        std::snprintf(previousPassword_, sizeof(previousPassword_), "%s",
+                      password_);
+      }
+      joinActive_ = true;
+      joinStore_ = store;
+      joinAssociated_ = false;
+      joinRefusal_ = JoinRefusal::None;
+      joinRefusals_ = 0;
+      failed_ = false;
+      lastError_.store("", std::memory_order_relaxed);
+    }
+    debugState_.store(1, std::memory_order_relaxed);
+    std::snprintf(ssid_, sizeof(ssid_), "%s", ssid.c_str());
+    std::snprintf(password_, sizeof(password_), "%s", password.c_str());
+    resetConnection();
+    enabled_ = true;
+    startJoinTimer(timeoutMs);
+
+    if (!initialized_) {
+      ensureBringUp();
+      if (!initialized_ && !bringingUp_ && !bringUpDeferred_)
+        failJoin("unavailable");
+      return;
+    }
+    // If the driver refuses the configuration, the station is still set up for
+    // the old network, so the join can't succeed.
+    if (!applyCredentials(true))
+      failJoin("unavailable");
+  }
+
+  void forget() override {
+    clearJoin();
+    gea::platform::onInternalStack([&] {
+      eraseStoredNetwork();
+      // Also clear the driver's own storage, which loadStoredNetwork() reads.
+      if (initialized_) {
+        wifi_config_t empty = {};
+        disconnectStation();
+        esp_wifi_set_storage(WIFI_STORAGE_FLASH);
+        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_set_config(WIFI_IF_STA, &empty));
+        esp_wifi_set_storage(WIFI_STORAGE_RAM);
+      } else {
+        // The driver isn't running, so its namespace can be erased directly.
+        // The next esp_wifi_init starts from its defaults.
+        nvs_handle_t handle;
+        if (nvs_open("nvs.net80211", NVS_READWRITE, &handle) == ESP_OK) {
+          nvs_erase_all(handle);
+          nvs_commit(handle);
+          nvs_close(handle);
+        }
+      }
+    });
+    ssid_[0] = '\0';
+    password_[0] = '\0';
+    resetConnection();
+  }
+
+  bool hasStoredNetwork() override {
+    int stored = storedFlag_.load(std::memory_order_relaxed);
+    if (stored < 0) {
+      gea::platform::onInternalStack([&] { stored = readStoredFlag() ? 1 : 0; });
+      storedFlag_.store(stored, std::memory_order_relaxed);
+    }
+    return stored == 1;
+  }
+
+  std::string status() override {
+    if (connected_)
+      return "connected";
+    if (failed_)
+      return "failed";
+    if (joinActive_ || (enabled_ && (bringingUp_ || bringUpDeferred_ ||
+                                     (started_ && ssid_[0] != '\0'))))
+      return "connecting";
+    return "off";
+  }
+
+  std::string lastError() override {
+    return lastError_.load(std::memory_order_relaxed);
   }
 
   void scan() override {
@@ -490,6 +637,250 @@ public:
   }
 
 private:
+  // Gives ssid_ and password_ to the running driver and connects. Returns false,
+  // without connecting, if the driver refuses the configuration.
+  bool applyCredentials(bool reconnect) {
+    wifi_config_t wifiConfig = {};
+    setCredentials(&wifiConfig, ssid_, password_);
+    // A join can fail just as the app turns Wi-Fi off. The radio stays off then.
+    if (!started_ && enabled_ && esp_wifi_start() == ESP_OK)
+      started_ = true;
+    if (reconnect)
+      disconnectStation();
+    esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &wifiConfig);
+    // A lost connection the event loop handled in between can have started a
+    // new attempt. Stop it and try once more.
+    if (err == ESP_ERR_WIFI_STATE && reconnect) {
+      disconnectStation();
+      err = esp_wifi_set_config(WIFI_IF_STA, &wifiConfig);
+    }
+    if (err != ESP_OK) {
+      ESP_LOGW(kTag, "the driver refused the station config: %s",
+               esp_err_to_name(err));
+      return false;
+    }
+    if (ssid_[0] != '\0')
+      ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_connect());
+    return true;
+  }
+
+  // Disconnects for a caller that then sets the station up itself. The event
+  // this causes must not reconnect (see takeOwnDisconnect()).
+  void disconnectStation() {
+    {
+      std::lock_guard<std::mutex> lock(ownDisconnectMutex_);
+      ownDisconnects_++;
+      ownDisconnectAtUs_ = esp_timer_get_time();
+    }
+    if (esp_wifi_disconnect() != ESP_OK) {
+      // The station isn't started, so no event comes.
+      std::lock_guard<std::mutex> lock(ownDisconnectMutex_);
+      if (ownDisconnects_ > 0)
+        ownDisconnects_--;
+    }
+  }
+
+  // Whether a disconnect event comes from disconnectStation(). Reconnecting on
+  // it would race the caller: the station would start connecting to the old
+  // network, and the caller's esp_wifi_set_config would fail. An access point
+  // that drops the station can cause the same reason, ASSOC_LEAVE, and then the
+  // station does have to reconnect. Disconnecting an idle station may cause no
+  // event at all, so a disconnect is only remembered for kOwnDisconnectUs, and
+  // only until the station is connected again.
+  bool takeOwnDisconnect() {
+    std::lock_guard<std::mutex> lock(ownDisconnectMutex_);
+    if (ownDisconnects_ > 0 &&
+        esp_timer_get_time() - ownDisconnectAtUs_ > kOwnDisconnectUs)
+      ownDisconnects_ = 0;
+    if (ownDisconnects_ == 0)
+      return false;
+    ownDisconnects_--;
+    return true;
+  }
+
+  // Whether the station is connected with the join's configuration, so that an
+  // address that arrives now belongs to the join. The previous network's address
+  // event can still be queued when a join starts. Call with joinMutex_ held.
+  bool onJoinNetwork() const {
+    wifi_config_t config = {};
+    wifi_ap_record_t ap = {};
+    if (esp_wifi_get_config(WIFI_IF_STA, &config) != ESP_OK ||
+        esp_wifi_sta_get_ap_info(&ap) != ESP_OK)
+      return false;
+    return std::strncmp(reinterpret_cast<const char *>(config.sta.ssid), ssid_,
+                        sizeof(config.sta.ssid)) == 0 &&
+           std::strncmp(reinterpret_cast<const char *>(config.sta.password),
+                        password_, sizeof(config.sta.password)) == 0;
+  }
+
+  static bool readStoredFlag() {
+    nvs_handle_t handle;
+    if (nvs_open(kStoreNamespace, NVS_READONLY, &handle) != ESP_OK)
+      return false;
+    std::uint8_t value = 0;
+    const esp_err_t err = nvs_get_u8(handle, kStoredKey, &value);
+    nvs_close(handle);
+    return err == ESP_OK && value == 1;
+  }
+
+  // Call from a stack in internal RAM: NVS writes turn off the PSRAM cache.
+  void eraseStoredNetwork() {
+    nvs_handle_t handle;
+    if (nvs_open(kStoreNamespace, NVS_READWRITE, &handle) == ESP_OK) {
+      nvs_erase_key(handle, kStoredKey);
+      nvs_erase_key(handle, kStoredSsidKey);
+      nvs_erase_key(handle, kStoredPasswordKey);
+      nvs_commit(handle);
+      nvs_close(handle);
+    }
+    storedFlag_.store(0, std::memory_order_relaxed);
+  }
+
+  // Reads the stored network into ssid_ and password_. Returns false, and leaves
+  // both empty, if there is none.
+  bool readStoredCredentials() {
+    nvs_handle_t handle;
+    if (nvs_open(kStoreNamespace, NVS_READONLY, &handle) != ESP_OK)
+      return false;
+    std::size_t ssidLength = sizeof(ssid_);
+    std::size_t passwordLength = sizeof(password_);
+    const bool read =
+        nvs_get_str(handle, kStoredSsidKey, ssid_, &ssidLength) == ESP_OK &&
+        nvs_get_str(handle, kStoredPasswordKey, password_, &passwordLength) ==
+            ESP_OK &&
+        ssid_[0] != '\0';
+    nvs_close(handle);
+    if (!read) {
+      ssid_[0] = '\0';
+      password_[0] = '\0';
+    }
+    return read;
+  }
+
+  // Call after esp_wifi_init, which loads the driver's stored configuration.
+  bool loadStoredNetwork() {
+    const bool stored = readStoredFlag();
+    storedFlag_.store(stored ? 1 : 0, std::memory_order_relaxed);
+    if (!stored)
+      return false;
+    if (readStoredCredentials())
+      return true;
+    // The flag is set, but the network's name and password aren't stored next
+    // to it. Use the network in the driver's own storage.
+    wifi_config_t config = {};
+    if (esp_wifi_get_config(WIFI_IF_STA, &config) != ESP_OK ||
+        config.sta.ssid[0] == 0)
+      return false;
+    std::memcpy(ssid_, config.sta.ssid, sizeof(config.sta.ssid));
+    ssid_[sizeof(config.sta.ssid)] = '\0';
+    std::memcpy(password_, config.sta.password, sizeof(config.sta.password));
+    password_[sizeof(config.sta.password)] = '\0';
+    return true;
+  }
+
+  // Runs on the event loop task when a join gets its address.
+  void storeNetwork() {
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(kStoreNamespace, NVS_READWRITE, &handle);
+    if (err == ESP_OK) {
+      err = nvs_set_str(handle, kStoredSsidKey, ssid_);
+      if (err == ESP_OK)
+        err = nvs_set_str(handle, kStoredPasswordKey, password_);
+      if (err == ESP_OK)
+        err = nvs_set_u8(handle, kStoredKey, 1);
+      if (err == ESP_OK)
+        err = nvs_commit(handle);
+      nvs_close(handle);
+    }
+    if (err == ESP_OK)
+      storedFlag_.store(1, std::memory_order_relaxed);
+    else
+      ESP_LOGW(kTag, "storing the network failed: %s", esp_err_to_name(err));
+  }
+
+  void startJoinTimer(double timeoutMs) {
+    if (!joinTimer_) {
+      const esp_timer_create_args_t args = {
+          .callback = &WifiStation::joinTimedOut,
+          .arg = this,
+          .dispatch_method = ESP_TIMER_TASK,
+          .name = "wifi_join",
+          .skip_unhandled_events = true,
+      };
+      if (esp_timer_create(&args, &joinTimer_) != ESP_OK)
+        return;
+    }
+    esp_timer_stop(joinTimer_);
+    const double ms = timeoutMs > 0 ? timeoutMs : 20000;
+    esp_timer_start_once(joinTimer_, static_cast<std::uint64_t>(ms) * 1000);
+  }
+
+  static void joinTimedOut(void *arg) {
+    auto *self = static_cast<WifiStation *>(arg);
+    const char *code = "timeout";
+    {
+      std::lock_guard<std::mutex> lock(self->joinMutex_);
+      if (!self->joinActive_)
+        return;
+      if (self->joinAssociated_)
+        code = "no-ip";
+      else if (self->joinRefusal_ == JoinRefusal::WrongPassword)
+        code = "wrong-password";
+      else if (self->joinRefusal_ == JoinRefusal::NoAccessPoint)
+        code = "no-ap-found";
+    }
+    self->failJoin(code);
+  }
+
+  // Ends a running join without a result. `goBack`: the station's network is
+  // again the one from before the join.
+  void clearJoin(bool goBack = false) {
+    std::lock_guard<std::mutex> lock(joinMutex_);
+    if (goBack && joinActive_)
+      restorePreviousNetwork();
+    joinActive_ = false;
+    failed_ = false;
+    lastError_.store("", std::memory_order_relaxed);
+    if (joinTimer_)
+      esp_timer_stop(joinTimer_);
+  }
+
+  void recordFailure(const char *code) {
+    std::lock_guard<std::mutex> lock(joinMutex_);
+    joinActive_ = false;
+    failed_ = true;
+    lastError_.store(code, std::memory_order_relaxed);
+    if (joinTimer_)
+      esp_timer_stop(joinTimer_);
+  }
+
+  // Call with joinMutex_ held, while a join is running.
+  void restorePreviousNetwork() {
+    std::snprintf(ssid_, sizeof(ssid_), "%s", previousSsid_);
+    std::snprintf(password_, sizeof(password_), "%s", previousPassword_);
+    previousSsid_[0] = '\0';
+    previousPassword_[0] = '\0';
+  }
+
+  // Ends a running join with an error and goes back to the network the station
+  // used before it.
+  void failJoin(const char *code) {
+    {
+      std::lock_guard<std::mutex> lock(joinMutex_);
+      if (!joinActive_)
+        return;
+      joinActive_ = false;
+      failed_ = true;
+      lastError_.store(code, std::memory_order_relaxed);
+      if (joinTimer_)
+        esp_timer_stop(joinTimer_);
+      restorePreviousNetwork();
+    }
+    ESP_LOGW(kTag, "WiFi join failed: %s", code);
+    if (initialized_ && started_)
+      applyCredentials(true);
+  }
+
   static void copyWifiString(std::uint8_t *destination,
                              std::size_t destinationSize, const char *source) {
     std::memset(destination, 0, destinationSize);
@@ -537,16 +928,81 @@ private:
       if (enabled_ && ssid_[0] != '\0')
         esp_wifi_connect();
     } else if (eventBase == WIFI_EVENT &&
+               eventId == WIFI_EVENT_STA_CONNECTED) {
+      // Events come in order, so an own disconnect from before this connection
+      // has had its event or gets none, and the next event is the access
+      // point's. Unless the station has already disconnected itself again.
+      wifi_ap_record_t ap = {};
+      if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+        std::lock_guard<std::mutex> ownLock(ownDisconnectMutex_);
+        ownDisconnects_ = 0;
+      }
+      std::lock_guard<std::mutex> lock(joinMutex_);
+      if (joinActive_)
+        joinAssociated_ = true;
+    } else if (eventBase == WIFI_EVENT &&
                eventId == WIFI_EVENT_STA_DISCONNECTED) {
-      if (enabled_)
-        ESP_LOGW(kTag, "WiFi disconnected, retrying...");
+      const auto *event =
+          static_cast<const wifi_event_sta_disconnected_t *>(eventData);
+      const std::uint8_t reason = event ? event->reason : 0;
       resetConnection();
       xEventGroupSetBits(eventGroup_, kDisconnectedBit);
+      // The callers of disconnectStation() connect themselves or stay off. Its
+      // disconnect has the reason ASSOC_LEAVE if the station was associated, and
+      // STA_LEAVING if it was still connecting.
+      if ((reason == WIFI_REASON_ASSOC_LEAVE ||
+           reason == WIFI_REASON_STA_LEAVING) &&
+          takeOwnDisconnect())
+        return;
+      if (enabled_)
+        ESP_LOGW(kTag, "WiFi disconnected (reason %u), retrying...",
+                 static_cast<unsigned>(reason));
+      const char *refused = nullptr;
+      {
+        std::lock_guard<std::mutex> lock(joinMutex_);
+        const JoinRefusal refusal = refusalFor(reason);
+        if (joinActive_ && refusal != JoinRefusal::None) {
+          joinAssociated_ = false;
+          joinRefusals_ = refusal == joinRefusal_ ? joinRefusals_ + 1 : 1;
+          joinRefusal_ = refusal;
+          if (joinRefusals_ >= kJoinRefusals &&
+              refusal == JoinRefusal::WrongPassword)
+            refused = "wrong-password";
+          else if (joinRefusals_ >= kJoinRefusals &&
+                   refusal == JoinRefusal::NoAccessPoint)
+            refused = "no-ap-found";
+        }
+      }
+      if (refused) {
+        failJoin(refused);
+        return;
+      }
       if (enabled_ && ssid_[0] != '\0')
         esp_wifi_connect();
     } else if (eventBase == IP_EVENT && eventId == IP_EVENT_STA_GOT_IP) {
       auto *event = static_cast<ip_event_got_ip_t *>(eventData);
+      bool store = false;
+      {
+        std::lock_guard<std::mutex> lock(joinMutex_);
+        if (joinActive_) {
+          // The previous network's address. Keep waiting for the join's own.
+          if (!onJoinNetwork()) {
+            ESP_LOGW(kTag, "WiFi: an address from before the join, ignored");
+            return;
+          }
+          joinActive_ = false;
+          store = joinStore_;
+          lastError_.store("", std::memory_order_relaxed);
+          previousSsid_[0] = '\0';
+          previousPassword_[0] = '\0';
+          if (joinTimer_)
+            esp_timer_stop(joinTimer_);
+        }
+        failed_ = false;
+      }
       ESP_LOGI(kTag, "Connected! IP: " IPSTR, IP2STR(&event->ip_info.ip));
+      if (store)
+        storeNetwork();
       debugState_.store(6, std::memory_order_relaxed);
       std::snprintf(ip_, sizeof(ip_), IPSTR, IP2STR(&event->ip_info.ip));
       connected_ = true;
@@ -576,6 +1032,8 @@ private:
     if (initialized_)
       ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_deinit());
     clearStation();
+    // The station is gone, so this only reports the error to a running join.
+    failJoin("unavailable");
     return false;
   }
 
@@ -763,6 +1221,8 @@ private:
       coprocessorUp = true;
     }
 #endif
+    // At info level the driver logs the network's name whenever it connects.
+    esp_log_level_set("wifi", ESP_LOG_WARN);
     const esp_err_t err = esp_wifi_init(&cfg);
     if (err != ESP_OK) {
       debugLastError_.store(static_cast<int>(err), std::memory_order_relaxed);
@@ -772,6 +1232,9 @@ private:
       scanPending_ = false;
       return false;
     }
+    // storeNetwork() stores the networks an app wants to keep, so the driver
+    // doesn't write its configuration to flash.
+    esp_wifi_set_storage(WIFI_STORAGE_RAM);
     initialized_ = true;
     return true;
   }
@@ -893,6 +1356,7 @@ private:
       gea::platform::display::Display::reserveInternal(0);
       ESP_LOGE(kTag, "wifi bring-up worker create failed after staging shrink; "
                      "WiFi unavailable");
+      failJoin("unavailable");
       return;
     }
   }
@@ -952,6 +1416,24 @@ private:
   std::atomic<std::uint32_t> debugDmaLargest_{0};
   bool started_ = false;
   esp_netif_t *netif_ = nullptr;
+  // The running join and the result of the last one.
+  std::mutex joinMutex_;
+  bool joinActive_ = false;
+  bool joinStore_ = false;
+  bool joinAssociated_ = false;
+  JoinRefusal joinRefusal_ = JoinRefusal::None;
+  int joinRefusals_ = 0;
+  bool failed_ = false;
+  std::atomic<const char *> lastError_{""};
+  std::atomic<int> storedFlag_{-1};
+  esp_timer_handle_t joinTimer_ = nullptr;
+  char previousSsid_[33] = "";
+  char previousPassword_[65] = "";
+  // Own disconnects whose event has not come yet, and the time of the last one
+  // (takeOwnDisconnect()).
+  std::mutex ownDisconnectMutex_;
+  int ownDisconnects_ = 0;
+  std::int64_t ownDisconnectAtUs_ = 0;
   // DNS uses one lwIP UDP PCB on the existing tcpip thread: no socket slot,
   // worker task, permanent packet buffer, or extra task stack.
   udp_pcb *dnsPcb_ = nullptr;
