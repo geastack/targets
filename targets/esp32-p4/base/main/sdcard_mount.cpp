@@ -13,6 +13,7 @@
 #include "platform/file_cache.h"
 
 #include <cstdlib>
+#include <mutex>
 #include <sys/stat.h>
 
 #include "diskio_impl.h"
@@ -35,8 +36,14 @@ bool g_mounted = false;
 sdmmc_card_t *g_card = nullptr;
 sd_pwr_ctrl_handle_t g_pwr = nullptr;
 
+std::mutex g_lock;
+bool g_lent = false;
+
+bool mountFat();
+
 bool mountSdCard()
 {
+	if (g_lent) return false;
 	if (g_attempted) return g_mounted;
 	g_attempted = true;
 #if !GEA_BOARD_HAS_MICROSD
@@ -89,6 +96,11 @@ bool mountSdCard()
 		return false;
 	}
 
+	return mountFat();
+}
+
+bool mountFat()
+{
 	// Mount FATFS manually (esp_vfs_fat_sdmmc_mount would try to re-init the host).
 	BYTE pdrv = FF_DRV_NOT_USED;
 	if (ff_diskio_get_drive(&pdrv) != ESP_OK || pdrv == FF_DRV_NOT_USED) {
@@ -103,17 +115,20 @@ bool mountSdCard()
 		.max_files = 4,
 	};
 	static FATFS *fs = nullptr;
-	err = esp_vfs_fat_register_cfg(&conf, &fs);
+	const esp_err_t err = esp_vfs_fat_register_cfg(&conf, &fs);
 	if (err != ESP_OK) {
 		ESP_LOGW(kTag, "vfs_fat register failed (%s); file cache disabled", esp_err_to_name(err));
 		ff_diskio_register_sdmmc(pdrv, nullptr);
+		ff_diskio_unregister(pdrv);
 		return false;
 	}
 	const FRESULT fr = f_mount(fs, drive, 1);
 	if (fr != FR_OK) {
 		ESP_LOGW(kTag, "f_mount failed (%d); file cache disabled", static_cast<int>(fr));
+		f_mount(nullptr, drive, 0);
 		esp_vfs_fat_unregister_path("/sdcard");
 		ff_diskio_register_sdmmc(pdrv, nullptr);
+		ff_diskio_unregister(pdrv);
 		return false;
 	}
 
@@ -128,11 +143,43 @@ bool mountSdCard()
 // that. A build without the partition keeps the card as its only store.
 bool mountFileStore()
 {
+	std::lock_guard<std::mutex> lock(g_lock);
 	if (mountSdCard()) return true;
 	return esp_spiffs_mounted("storage");
 }
 
 }  // namespace
+
+// Only detach the filesystem. The shared controller must keep serving
+// the C6 on slot 1 while the computer owns the card on slot 0.
+bool lendSdCard(sdmmc_card_t &card)
+{
+	std::lock_guard<std::mutex> lock(g_lock);
+	if (!mountSdCard() || !g_card) return false;
+	const BYTE pdrv = ff_diskio_get_pdrv_card(g_card);
+	if (pdrv == FF_DRV_NOT_USED) return false;
+	const char drive[] = {static_cast<char>('0' + pdrv), ':', 0};
+	if (f_mount(nullptr, drive, 0) != FR_OK) return false;
+	if (esp_vfs_fat_unregister_path("/sdcard") != ESP_OK) {
+		ESP_LOGE(kTag, "cannot detach /sdcard");
+		g_mounted = false;
+		return false;
+	}
+	ff_diskio_register_sdmmc(pdrv, nullptr);
+	ff_diskio_unregister(pdrv);
+	g_mounted = false;
+	g_lent = true;
+	card = *g_card;
+	return true;
+}
+
+void takeSdCardBack(const sdmmc_card_t &)
+{
+	std::lock_guard<std::mutex> lock(g_lock);
+	if (!g_lent) return;
+	g_lent = false;
+	mountFat();
+}
 
 // Wire the microSD card as the persistent file-cache backend. Called once from
 // app_main at startup — that reference is what guarantees this translation unit

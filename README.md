@@ -104,6 +104,7 @@ where that definition names the display.
 | `esp32-p4-waveshare-touch-lcd-3.5` | ESP32-P4 | `esp32-p4-waveshare-touch-lcd-3.5` |  |  |
 | `esp32-p4` | ESP32-P4 | `esp32-p4` |  | composable base |
 | `esp32-p4-viewe-uep4s070h1024v600c-wba` | ESP32-P4 | `esp32-p4/base` | JD9165 MIPI-DSI 1024×600 | [VIEWE](targets/esp32-p4/viewe/README.md) |
+| `esp32-p4-elecrow-crowpanel-advanced-7.0` | ESP32-P4 | `esp32-p4/base` | EK79007 MIPI-DSI 1024×600 | [PCB V1.2](targets/esp32-p4/elecrow/crowpanel-advanced-7.0.json) |
 | `esp32-p4-elecrow-crowpanel-advanced-5.0` | ESP32-P4 | `esp32-p4` | rgb_panel RGB 800×480 |  |
 | `esp32-p4-waveshare-knob-touch-amoled-1.75` | ESP32-P4 | `esp32-p4` | co5300 MIPI-DSI 466×466 |  |
 | `rp2350-waveshare-touch-amoled-2.41` | RP2350 | `rp2350-waveshare-touch-amoled-2.41` |  | [README](targets/rp2350/waveshare/touch-amoled-2.41/README.md) |

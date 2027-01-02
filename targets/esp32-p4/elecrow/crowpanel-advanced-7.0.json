@@ -1,0 +1,235 @@
+{
+  "id": "esp32-p4-elecrow-crowpanel-advanced-7.0",
+  "extends": "esp32-p4",
+  "adapter": "esp32-idf",
+  "mcu": "esp32p4",
+  "flashSize": "16MB",
+  "flashMode": "dio",
+  "flashFreq": 80,
+  "psramMallocAlwaysInternal": 512,
+  "psramMallocReserveInternal": 65536,
+  "console": {
+    "transport": "uart",
+    "uart": 0,
+    "baud": 460800
+  },
+  "buses": {
+    "i2c": {
+      "sda": 45,
+      "scl": 46
+    }
+  },
+  "chips": {
+    "display": {
+      "driver": "ek79007",
+      "interface": "mipi-dsi",
+      "width": 1024,
+      "height": 600,
+      "_timing": "48 MHz divided by 1240 pixels and 645 lines gives 60.015 Hz without DPI clock compensation.",
+      "pclkHz": 48000000,
+      "backlightHz": 30000,
+      "hsyncPulseWidth": 40,
+      "hsyncBackPorch": 100,
+      "hsyncFrontPorch": 76,
+      "vsyncPulseWidth": 10,
+      "vsyncBackPorch": 23,
+      "vsyncFrontPorch": 12,
+      "scanFramebuffers": 3,
+      "lanes": 2,
+      "laneBitRateMbps": 900,
+      "phyLdo": {
+        "channel": 3,
+        "voltageMv": 2500
+      },
+      "panelLdo": {
+        "channel": 4,
+        "voltageMv": 3300
+      },
+      "pins": {
+        "reset": 41,
+        "backlight": 31
+      },
+      "initCommands": [
+        {
+          "command": 178,
+          "data": [
+            16
+          ]
+        },
+        {
+          "command": 128,
+          "data": [
+            139
+          ]
+        },
+        {
+          "command": 129,
+          "data": [
+            120
+          ]
+        },
+        {
+          "command": 130,
+          "data": [
+            132
+          ]
+        },
+        {
+          "command": 131,
+          "data": [
+            136
+          ]
+        },
+        {
+          "command": 132,
+          "data": [
+            168
+          ]
+        },
+        {
+          "command": 133,
+          "data": [
+            227
+          ]
+        },
+        {
+          "command": 134,
+          "data": [
+            136
+          ]
+        },
+        {
+          "command": 17,
+          "data": [],
+          "delayMs": 120
+        }
+      ]
+    },
+    "touch": {
+      "driver": "gt911",
+      "interface": "i2c",
+      "pins": {
+        "reset": 40,
+        "interrupt": 42
+      }
+    },
+    "audio": {
+      "driver": "ns4168",
+      "interface": "i2s",
+      "pins": {
+        "bclk": 22,
+        "ws": 21,
+        "dout": 23,
+        "micBclk": 24,
+        "micDin": 26,
+        "powerAmplifier": 30
+      },
+      "powerAmplifierActiveLow": true,
+      "microphone": "pdm"
+    },
+    "power": {
+      "driver": "elecrow_stc8h1k17_battery",
+      "_battery": "R17 biases empty J3 to VCC5V_IN. Set batteryFitted to true for a populated connector.",
+      "batteryFitted": false,
+      "interface": "i2c"
+    },
+    "expander": {
+      "driver": "elecrow_stc8h1k17",
+      "interface": "i2c",
+      "address": 47,
+      "initialDirections": 0,
+      "initialOutputs": 0,
+      "outputs": {},
+      "_usage": "STC8H1K08 at 0x2F uses the STC8H1K17 battery register protocol. Reset, amplifier and PWM use direct GPIOs."
+    }
+  },
+  "wireless": {
+    "coprocessor": "esp32c6",
+    "ble": true,
+    "transport": "sdio",
+    "slot": 1,
+    "busWidth": 1,
+    "clockKhz": 20000,
+    "resetActiveHigh": true,
+    "pins": {
+      "clk": 18,
+      "cmd": 19,
+      "d0": 17,
+      "d1": 16,
+      "d2": 15,
+      "d3": 14,
+      "reset": 32
+    },
+    "_reset": "V1.2 schematic C6_EN is GPIO32. GPIO54 belongs to the optional radio socket."
+  },
+  "camera": {
+    "interface": "mipi-csi",
+    "sensor": "sc2336",
+    "mode": "MIPI_RAW8_1024x600_30FPS",
+    "width": 1024,
+    "height": 600,
+    "sccb": {
+      "sda": 12,
+      "scl": 13
+    },
+    "reset": {
+      "pin": 11
+    }
+  },
+  "usb": { "device": "high-speed" },
+  "storage": {
+    "microSD": {
+      "interface": "sdmmc-1bit",
+      "pins": {
+        "clk": 43,
+        "cmd": 44,
+        "data0": 39
+      }
+    }
+  },
+  "controls": {
+    "launcherButton": {
+      "pin": 35,
+      "activeLevel": 0
+    }
+  },
+  "partitions": {
+    "nvs": {
+      "type": "data",
+      "subtype": "nvs",
+      "offset": "0x9000",
+      "size": "0x6000"
+    },
+    "otadata": {
+      "type": "data",
+      "subtype": "ota",
+      "offset": "0xf000",
+      "size": "0x2000"
+    },
+    "phy_init": {
+      "type": "data",
+      "subtype": "phy",
+      "offset": "0x11000",
+      "size": "0x1000"
+    },
+    "ota_0": {
+      "type": "app",
+      "subtype": "ota_0",
+      "offset": "0x20000",
+      "size": "0x7f0000"
+    },
+    "ota_1": {
+      "type": "app",
+      "subtype": "ota_1",
+      "offset": "0x810000",
+      "size": "0x7f0000"
+    }
+  },
+  "chipRevision": 1,
+  "_cache": "ESP-Hosted SDIO pools align PSRAM buffers to 64 bytes. SDMMC requires a full L2 line alignment.",
+  "cache": {
+    "l2SizeKb": 256,
+    "l2LineBytes": 64
+  },
+  "_source": "Elecrow-RD CrowPanel Advanced 7inch ESP32-P4 at 830103b. PCB V1.2 schematic and ESP-IDF lessons 05/07/08/11/13/17. Physical flash 16 MiB, P4 rev 1.3. UART0 via CH340K."
+}

@@ -1,4 +1,5 @@
 #include "power.h"
+#include "board.h"
 
 #include "chip_bindings/expanders/elecrow_stc8h1k17.h"
 
@@ -19,6 +20,11 @@ bool Power::init()
 
 int Power::batteryPercent()
 {
+	// On the 7" V1.2 the charger input pulls up the empty connector via
+	// R17. The STC has no presence bit and can report 100% indefinitely.
+#ifdef GEA_BOARD_EXTERNAL_POWER_ONLY
+	return -1;
+#endif
 	board_control::Stc8h1k17Battery battery;
 	if (!board_control::stc8h1k17Battery(battery)) return -1;
 	// No cell fitted reads as (almost) no voltage: report "no battery".
@@ -28,6 +34,9 @@ int Power::batteryPercent()
 
 bool Power::charging()
 {
+#ifdef GEA_BOARD_EXTERNAL_POWER_ONLY
+	return false;
+#endif
 	board_control::Stc8h1k17Battery battery;
 	return board_control::stc8h1k17Battery(battery) && battery.chargeState == 1;
 }

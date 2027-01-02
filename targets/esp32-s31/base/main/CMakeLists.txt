@@ -421,7 +421,7 @@ if(GEA_EMBEDDED_CAPABILITY_IEEE802154)
     list(APPEND GEA_S31_NETWORK_REQUIRES ieee802154 esp_coex)
 endif()
 if(GEA_EMBEDDED_CAPABILITY_USB_DRIVE)
-    list(APPEND GEA_S31_BOARD_SOURCES "usb_drive.cpp")
+    list(APPEND GEA_S31_BOARD_SOURCES "${GEA_EMBEDDED_ROOT}/targets/esp32/usb_drive.cpp")
     list(APPEND GEA_S31_BOARD_REQUIRES esp_tinyusb)
 endif()
 # No camera on a composed S31 board: host/camera.cpp links against the absent backend.

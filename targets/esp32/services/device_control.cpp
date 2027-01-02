@@ -3802,6 +3802,9 @@ public:
 			// P4 3.5's UART bridge lost a few hundred bytes per megabyte to
 			// ordinary interrupt latency. Drain at a quarter full instead.
 			uart_set_rx_full_threshold(consoleUart, 32);
+			// A short command must reach the reader even when the FIFO
+			// never reaches the full threshold between requests.
+			uart_set_rx_timeout(consoleUart, 2);
 			uart_vfs_dev_use_driver(consoleUart);
 		} else ESP_LOGE(kTag, "Console UART driver installation failed; logs busy-wait on the FIFO");
 #endif

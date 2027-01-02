@@ -1,6 +1,6 @@
 // UsbDrive: the microSD card as a mass-storage drive on the chip's high-speed USB
 // device port. That port has pads and a transceiver of its own, apart from the
-// USB Serial/JTAG one that flashes the board and carries the console, so both can
+// console port used for flashing (USB Serial/JTAG or UART), so both can
 // run at once. Card, descriptors and endpoint sizes follow VIEWE's DesKnob code
 // (viewe_desknob 0.1.2, bsp_usb.c).
 #include "platform/usb_drive.h"
@@ -16,7 +16,9 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "sdmmc_cmd.h"
+#if CONFIG_IDF_TARGET_ESP32S31
 #include "soc/hp_alive_sys_reg.h"
+#endif
 #include "soc/soc.h"
 #include "tinyusb.h"
 #include "tinyusb_default_config.h"
@@ -117,6 +119,7 @@ extern "C" uint32_t tud_msc_inquiry2_cb(uint8_t, scsi_inquiry_resp_t *disk, uint
 	return sizeof(*disk);
 }
 
+#if CONFIG_IDF_TARGET_ESP32S31
 // IDF hands the transceiver's PLL and suspend to the USB controller. On this chip
 // that leaves it asleep after a power-on, and nothing enumerates unless the ROM
 // downloader ran first and forced it awake. Force it awake the way the ROM does.
@@ -130,6 +133,8 @@ extern "C" void __wrap__usb_utmi_hal_init(void *hal)
 		HP_ALIVE_SYS_REG_USB_OTGHS_PHY_PLL_FORCE_EN | HP_ALIVE_SYS_REG_USB_OTGHS_PHY_SUSPENDM_FORCE_EN);
 	esp_rom_delay_us(1000);  // PLL lock before the controller's core reset
 }
+
+#endif
 
 extern "C" bool gea_usb_drive_start()
 {
@@ -183,8 +188,10 @@ extern "C" void gea_usb_drive_stop()
 	deleteStorage();
 	tinyusb_driver_uninstall();
 	tinyusb_msc_uninstall_driver();
+#if CONFIG_IDF_TARGET_ESP32S31
 	REG_CLR_BIT(HP_ALIVE_SYS_USB_OTGHS_CTRL_REG,
 		HP_ALIVE_SYS_REG_USB_OTGHS_PHY_PLL_FORCE_EN | HP_ALIVE_SYS_REG_USB_OTGHS_PHY_SUSPENDM_FORCE_EN);
+#endif
 	gea::platform::storage::takeSdCardBack(card);
 	running = false;
 	ESP_LOGI(kTag, "the app has the card back");

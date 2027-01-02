@@ -13,6 +13,7 @@ endif()
 
 if(TARGET idf::fatfs)
     idf_component_get_property(_GEA_FATFS_LIB fatfs COMPONENT_LIB)
+    # Embedded assets are assembly. FatFs layout only applies to C and C++.
     target_compile_options(${_GEA_FATFS_LIB} PUBLIC
-        "-include${GEA_EMBEDDED_ROOT}/targets/esp32/fatfs_ffconf.h")
+        "$<$<COMPILE_LANGUAGE:C,CXX>:-include${GEA_EMBEDDED_ROOT}/targets/esp32/fatfs_ffconf.h>")
 endif()

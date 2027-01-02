@@ -50,6 +50,14 @@ static_assert(GEA_AUDIO_DMA_FRAMES >= 8 && GEA_AUDIO_DMA_FRAMES <= 511);
 
 namespace gea::platform::esp32::chip_bindings::ns4168 {
 namespace {
+#ifdef GEA_I2S_AMP_ENABLE_PIN
+#ifdef GEA_I2S_AMP_ACTIVE_LOW
+constexpr int kAmpOn = 0;
+#else
+constexpr int kAmpOn = 1;
+#endif
+#endif
+
 
 constexpr char kTag[] = "ns4168";
 constexpr auto &kAudio = gea::platform::board::audio;
@@ -130,7 +138,7 @@ public:
 		}
 #ifdef GEA_I2S_AMP_ENABLE_PIN
 		constexpr auto enable = static_cast<gpio_num_t>(GEA_I2S_AMP_ENABLE_PIN);
-		if (gpio_set_direction(enable, GPIO_MODE_OUTPUT) != ESP_OK || gpio_set_level(enable, 1) != ESP_OK) {
+		if (gpio_set_direction(enable, GPIO_MODE_OUTPUT) != ESP_OK || gpio_set_level(enable, kAmpOn) != ESP_OK) {
 			closeLocked();
 			return false;
 		}
@@ -212,7 +220,7 @@ private:
 	void closeLocked() {
 		if (!tx_) return;
 #ifdef GEA_I2S_AMP_ENABLE_PIN
-		gpio_set_level(static_cast<gpio_num_t>(GEA_I2S_AMP_ENABLE_PIN), 0);
+		gpio_set_level(static_cast<gpio_num_t>(GEA_I2S_AMP_ENABLE_PIN), !kAmpOn);
 #endif
 		setExpanderLine(kAudio.expanderShutdown, true);
 		i2s_channel_disable(tx_);

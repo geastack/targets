@@ -31,13 +31,16 @@ test('IDF 6.1 S31 direct RGB frees a buffer on one link switch and never restart
 ${policy}
 static_assert(GEA_RGB_PANEL_RESTART == ${restart});
 static_assert(GEA_RGB_LINK_SWITCH_COMPLETE == ${linkSwitch});
-constexpr int freeSequence(bool relinkedEarly) {
+constexpr int freeSequence(bool relinkedEarly, int g_scanFbCount = 2) {
   int seq = 0, seqBefore = 10, g_frameSeq = 11;
   ${swap}
   return seq;
 }
 static_assert(freeSequence(false) == ${linkSwitch ? 11 : 13});
 static_assert(freeSequence(true) == ${linkSwitch ? 11 : 12});
+// On triple-buffered DSI the spare lets both in-flight scans finish.
+static_assert(freeSequence(false, 3) == ${linkSwitch ? 11 : 13});
+static_assert(freeSequence(true, 3) == ${linkSwitch ? 11 : dsi ? 13 : 12});
 `
     const result = spawnSync(process.env.CXX || 'clang++', ['-std=c++20', '-fsyntax-only', '-x', 'c++', '-'], { input, encoding: 'utf8' })
     assert.equal(result.status, 0, `${chip} 6.${minor}.1: ${result.stderr}`)

@@ -494,6 +494,11 @@ int g_drawIndex = 1;
 StaleList g_stale[kMaxScanFbs];
 // New pixels reached the back buffer since the last swap.
 bool g_publishPending = false;
+#if GEA_EMBEDDED_DISPLAY_DSI
+// Describes the front buffer only until the next swap. Never retain a row
+// painter: its callback and context may belong to a program being unloaded.
+present::Frame g_presented;
+#endif
 // g_backReady (declared above replayCanvas): the back buffer is released by the
 // panel and patched up to date, so drawing into it is safe. Cleared by every swap.
 // Serializes readying, in case a draw on another task races the frame task.
@@ -695,6 +700,7 @@ DRAM_ATTR std::uint32_t g_lcdFifoFrames = 0;
 IRAM_ATTR bool onPanelVsync(esp_lcd_panel_handle_t panel, const esp_lcd_rgb_panel_event_data_t *, void *)
 {
 	const std::int64_t now = esp_timer_get_time();
+#if !GEA_EMBEDDED_DISPLAY_DSI
 #if CONFIG_IDF_TARGET_ESP32P4
 	for (int i = 0; i < 3; ++i) {
 		if (AXI_DMA.out[i].conf.out_peri_sel.peri_out_sel_chn != 0) continue;  // 0: LCD_CAM
@@ -865,6 +871,7 @@ IRAM_ATTR bool onPanelVsync(esp_lcd_panel_handle_t panel, const esp_lcd_rgb_pane
 		}
 #endif
 	}
+#endif  // RGB DMA diagnostics and restart do not apply to DPI.
 	if (g_vsyncUs != 0) {
 		const auto &d = gea::platform::board::display;
 		const std::int64_t frameUs = static_cast<std::int64_t>(kWidth + d.hsyncPulseWidth + d.hsyncBackPorch + d.hsyncFrontPorch) *
@@ -1188,6 +1195,9 @@ void waitBackBufferFree()
 // core the ISR may be mid-wrap with the old index, so one more frame is required.
 void commitSwap(int back)
 {
+#if GEA_EMBEDDED_DISPLAY_DSI
+	g_presented.clear();
+#endif
 	std::uint32_t seq;
 #if GEA_EMBEDDED_DISPLAY_RGB_BOUNCE
 	// The bounce fill reads g_scanFb[g_scanIndex], which the frame-complete ISR
@@ -1248,7 +1258,11 @@ void commitSwap(int back)
 	(void)relinkedEarly;
 	seq = seqBefore + 1;
 #else
-	seq = g_frameSeq + (relinkedEarly ? 1 : 2);
+	// The DPI ISR reads the selected buffer before notifying us. A callback
+	// already in flight at submission may still refer to the old selection.
+	// With three buffers we can render into the spare while both scans retire.
+	const bool spare = GEA_EMBEDDED_DISPLAY_DSI && g_scanFbCount >= 3;
+	seq = g_frameSeq + (relinkedEarly && !spare ? 1 : 2);
 #endif
 #endif
 	g_freeSeq[g_frontIndex] = seq;
@@ -1778,7 +1792,11 @@ esp_err_t initBacklight()
 		timerConfig.speed_mode = kBacklightLedcMode;
 		timerConfig.timer_num = kBacklightLedcTimer;
 		timerConfig.duty_resolution = kBacklightLedcDutyResolution;
+#ifdef GEA_BACKLIGHT_PWM_HZ
+		timerConfig.freq_hz = GEA_BACKLIGHT_PWM_HZ;
+#else
 		timerConfig.freq_hz = 5000;
+#endif
 		timerConfig.clk_cfg = LEDC_AUTO_CLK;
 		esp_err_t err = ledc_timer_config(&timerConfig);
 		if (err != ESP_OK) {
@@ -1915,6 +1933,20 @@ esp_err_t createDsiPanel()
 		}
 	}
 
+#ifdef GEA_DSI_PANEL_LDO
+	// Some boards supply the panel IO domain separately from the DSI PHY.
+	static esp_ldo_channel_handle_t panelSupply = nullptr;
+	if (!panelSupply) {
+		esp_ldo_channel_config_t supply = {};
+		supply.chan_id = GEA_DSI_PANEL_LDO;
+		supply.voltage_mv = GEA_DSI_PANEL_MV;
+		err = esp_ldo_acquire_channel(&supply, &panelSupply);
+		if (err != ESP_OK) {
+			ESP_LOGE(kTag, "Panel LDO%d enable failed: %s", supply.chan_id, esp_err_to_name(err));
+			return err;
+		}
+	}
+#endif
 	esp_lcd_dsi_bus_config_t bus = {};
 	bus.bus_id = 0;
 	bus.num_data_lanes = static_cast<std::uint8_t>(display.lanes);
@@ -2009,7 +2041,7 @@ esp_err_t createDsiPanel()
 	};
 	const auto startVideo = []() -> esp_err_t {
 		esp_lcd_dpi_panel_event_callbacks_t callbacks = {};
-		callbacks.on_refresh_done = onDsiRefreshDone;
+		callbacks.on_frame_buf_complete = onDsiRefreshDone;
 		esp_err_t started = esp_lcd_dpi_panel_register_event_callbacks(g_panel, &callbacks, nullptr);
 		if (started != ESP_OK) {
 			ESP_LOGE(kTag, "failed to register DPI refresh callback: %s", esp_err_to_name(started));
@@ -3886,6 +3918,9 @@ void Display::clear()
 
 void Display::clearNoFlush()
 {
+#if GEA_EMBEDDED_DISPLAY_DSI
+	g_presented.clear();
+#endif
 	ensureBackReady();
 	g_canvas.clear(0x0000);
 }
@@ -4274,6 +4309,57 @@ bool Display::present(const DisplayPresentCommand *commands, int commandCount)
 	// Fast path: full-screen-redraw frames compose in SRAM strips and publish
 	// straight to scanout. Anything without a full-screen opaque base needs the
 	// persistent back buffer, so it falls through.
+#if GEA_EMBEDDED_DISPLAY_DSI
+	if (g_swapFbs && !kFlipRows && !g_regionH && !g_publishPending && !g_nativeFrameAcquired) {
+		present::Frame next;
+		if (present::extractFrame(commands, commandCount, next) &&
+		    present::frameHasOpaqueBase(next, kWidth, kHeight) &&
+		    std::none_of(next.commands.begin(), next.commands.end(), [](const auto &c) { return bool(c.painter); })) {
+			// Compare with the front, then patch the spare from the front
+			// everywhere except the rectangles we will fully reconstruct.
+			constexpr int capacity = 24;
+			present::Rect damage[capacity];
+			const int count = present::dirtyRects(&g_presented, next, damage, capacity, kWidth, kHeight);
+			if (!count) return true;
+			DisplayFlushRect rects[capacity];
+			for (int i = 0; i < count; ++i) {
+				const auto &r = damage[i];
+				rects[i] = {r.x0, r.y0, r.x1, r.y1};
+			}
+			ensureBackReady(rects, count);
+			const auto start = esp_timer_get_time();
+			// Split only large batches. Both cores write disjoint rows and
+			// read the same immutable commands until the worker joins.
+			struct Batch { const present::Frame &frame; const present::Rect *rects; int count; };
+			Batch batch{next, damage, count};
+			auto draw = +[](void *ctx, int first, int end) {
+				const auto &b = *static_cast<const Batch *>(ctx);
+				for (int i = 0; i < b.count; ++i) {
+					const auto &r = b.rects[i];
+					const int y = std::max(first, r.y0), bottom = std::min(end, r.y1 + 1);
+					if (y < bottom)
+						present::rasterFrameRowsStrided(g_drawFramebuffer + y * kWidth + r.x0,
+						    kWidth, r.x0, r.x1 - r.x0 + 1, y, bottom - y, kHeight, b.frame);
+				}
+			};
+			int pixels = 0, top = kHeight, bottom = 0;
+			for (int i = 0; i < count; ++i) {
+				pixels += present::area(damage[i]);
+				top = std::min(top, damage[i].y0);
+				bottom = std::max(bottom, damage[i].y1 + 1);
+			}
+			const int mid = (top + bottom) / 2;
+			const bool split = pixels >= 32000 && gea_render_parallel_submit(draw, &batch, mid, bottom);
+			draw(&batch, top, split ? mid : bottom);
+			if (split) gea_render_parallel_wait();
+			g_swapDiag.rasterUs += esp_timer_get_time() - start;
+			g_drawBufferStale = false;
+			flushRects(rects, count, false);
+			g_presented = std::move(next);
+			return true;
+		}
+	}
+#endif
 	if (g_stripBuffer && g_stripHalves == 2) {
 		present::Frame frame;
 		if (present::extractFrame(commands, commandCount, frame) &&

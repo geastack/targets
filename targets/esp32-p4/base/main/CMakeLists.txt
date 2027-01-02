@@ -313,6 +313,19 @@ else()
     list(APPEND GEA_P4_BOARD_DEFINITIONS GEA_EMBEDDED_AUDIO_UNUSED=1)
 endif()
 
+if(GEA_EMBEDDED_CAPABILITY_USB_DRIVE)
+    list(APPEND GEA_P4_BOARD_SOURCES "${GEA_EMBEDDED_ROOT}/targets/esp32/usb_drive.cpp")
+    list(APPEND GEA_P4_BOARD_REQUIRES esp_tinyusb)
+endif()
+
+if(CONFIG_ESP_HOSTED_ENABLE_BT_NIMBLE)
+    list(APPEND GEA_P4_BOARD_SOURCES
+        "${GEA_EMBEDDED_ROOT}/targets/esp32/connectivity/ble_hid.cpp"
+        "${GEA_EMBEDDED_ROOT}/targets/esp32/connectivity/phone_link.cpp")
+else()
+    list(APPEND GEA_P4_BOARD_DEFINITIONS GEA_EMBEDDED_BLE_DISABLED=1)
+endif()
+
 # The BOOT button reports to a system shell when one is installed (host/system.h).
 set(GEA_BOARD_LAUNCHER_BUTTON_SOURCES "launcher_button.cpp")
 idf_component_register(
@@ -379,6 +392,7 @@ idf_component_register(
         esp_wifi
         esp_wifi_remote
         esp_hosted
+        bt
         nvs_flash
         esp_lcd
         driver
@@ -425,6 +439,11 @@ if(DEFINED ENV{GEA_EMBEDDED_HEAP_DIAGNOSTICS_LOG})
     set(GEA_EMBEDDED_HEAP_DIAGNOSTICS_LOG_VALUE "$ENV{GEA_EMBEDDED_HEAP_DIAGNOSTICS_LOG}")
 endif()
 
+if(GEA_EMBEDDED_CAPABILITY_USB_DRIVE)
+    target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,-u,gea_usb_drive_start"
+        "-Wl,--wrap=tud_msc_write10_cb" "-Wl,--wrap=tud_msc_read10_cb")
+endif()
+
 # The framework's Ethernet adapter is real only on a board with a wired port;
 # on every other board it is a constant and its callers' wired branches are
 # not built.
@@ -447,7 +466,6 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE
     # task-stack bump in wifi.cpp. Re-add `GEA_EMBEDDED_WIFI_DISABLED=1` here if
     # WiFi DMA/ISR traffic regresses the display flush. (#ifdef/#ifndef key on
     # defined-ness, so this must be ABSENT — not =0 — to enable WiFi.)
-    GEA_EMBEDDED_BLE_DISABLED=1
     GEA_EMBEDDED_AUDIO_DISABLED=0
     GEA_EMBEDDED_DEFAULT_FRAME_INTERVAL_US=16000
     GEA_EMBEDDED_FRAME_SCHEDULER_USE_ESP_TIMER=1

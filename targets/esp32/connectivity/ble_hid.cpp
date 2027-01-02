@@ -14,7 +14,11 @@
 #include <cstdio>
 #include <cstring>
 
+#if CONFIG_ESP_HOSTED_ENABLE_BT_NIMBLE
+#include "esp_hosted.h"
+#else
 #include "esp_bt.h"
+#endif
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_random.h"
@@ -3727,6 +3731,18 @@ void HidServer::preinit()
 		}
 	}
 
+#if CONFIG_ESP_HOSTED_ENABLE_BT_NIMBLE
+	// ESP32-P4 has no local radio. Share the existing link with hosted Wi-Fi.
+	if (esp_hosted_connect_to_slave() != ESP_OK || esp_hosted_bt_controller_init() != ESP_OK) {
+		ESP_LOGE(kTag, "Hosted BLE controller unavailable");
+		return;
+	}
+	if (esp_hosted_bt_controller_enable() != ESP_OK) {
+		ESP_LOGE(kTag, "Hosted BLE controller enable failed");
+		esp_hosted_bt_controller_deinit(false);
+		return;
+	}
+#else
 	esp_bt_controller_config_t cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
 	esp_err_t err = esp_bt_controller_init(&cfg);
 	if (err != ESP_OK) {
@@ -3741,6 +3757,7 @@ void HidServer::preinit()
 		return;
 	}
 
+#endif
 	controllerInited_ = true;
 }
 

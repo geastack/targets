@@ -184,13 +184,24 @@ esp_err_t TouchController::resetChip() {
 
 esp_err_t TouchController::attachI2cDevice() {
 	const std::uint8_t addresses[] = {gea::chips::gt911::kI2cAddressPrimary, gea::chips::gt911::kI2cAddressSecondary};
-	for (std::uint8_t address : addresses) {
-		if (!device_.attach(bus_, address)) continue;
-		if (core_.configure(device_)) {
-			ESP_LOGI(kTag, "GT911 found at 0x%02x", address);
-			return ESP_OK;
+	// The panel can still be settling after a warm MCU reset. Retry
+	// both strap addresses before allowing startup to fail, then pulse
+	// reset once more if the controller has not started responding.
+	for (int attempt = 0; attempt < 4; ++attempt) {
+		if (attempt == 2 && (kResetPin >= 0 || kExpanderResetPin >= 0)) {
+			const auto err = resetChip();
+			if (err != ESP_OK) return err;
+		} else if (attempt) {
+			vTaskDelay(pdMS_TO_TICKS(50));
 		}
-		device_.detach();
+		for (std::uint8_t address : addresses) {
+			if (!device_.attach(bus_, address)) continue;
+			if (core_.configure(device_)) {
+				ESP_LOGI(kTag, "GT911 found at 0x%02x (attempt %d)", address, attempt + 1);
+				return ESP_OK;
+			}
+			device_.detach();
+		}
 	}
 	ESP_LOGE(kTag, "GT911 not found at 0x%02x or 0x%02x", gea::chips::gt911::kI2cAddressPrimary,
 	         gea::chips::gt911::kI2cAddressSecondary);
