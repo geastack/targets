@@ -57,7 +57,13 @@ idf_component_register(
         ${GEA_FW_CXX_SOURCES}
         ${GEA_FW_C_SOURCES}
         "../../i2c_transaction.c"
-    PRIV_REQUIRES esp_pm esp_ringbuf ${GEA_EMBEDDED_FRAMEWORK_CODE_REQUIRES}
+    PRIV_REQUIRES
+        esp_pm
+        esp_ringbuf
+        ${GEA_EMBEDDED_FRAMEWORK_CODE_REQUIRES}
+        # Cryptography's AES-GCM and P-256 (host/crypto.cpp). An app with network
+        # has it through esp-tls as well.
+        mbedtls
     INCLUDE_DIRS
         ${GEA_FW_INCLUDE_DIRS}
     LDFRAGMENTS
