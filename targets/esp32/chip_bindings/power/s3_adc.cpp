@@ -7,9 +7,6 @@
 #include "esp_adc/adc_cali_scheme.h"
 #include "esp_log.h"
 
-// No PMIC on this board: the battery is read through a divider on ADC1
-// (vendor Examples/ESP-IDF/01_ADC_Test). Charge state is not wired to a GPIO,
-// so Power::charging() keeps the host default.
 namespace gea::platform::power {
 namespace {
 static_assert(board::battery.sense == GPIO_NUM_4, "battery sense is ADC1 channel 3 only on GPIO4");
@@ -36,7 +33,7 @@ bool Power::init() {
   cal.bitwidth = ADC_BITWIDTH_DEFAULT;
   if (adc_cali_create_scheme_curve_fitting(&cal, &calibration) != ESP_OK) {
     calibration = nullptr;
-    ESP_LOGW("lcd349_power", "ADC calibration unavailable; battery percentage unknown");
+    ESP_LOGW("s3_adc", "ADC calibration unavailable; battery percentage unknown");
   }
   ready = true;
   return true;
@@ -53,8 +50,7 @@ int Power::batteryPercent() {
   }
   int mv = 0;
   if (adc_cali_raw_to_voltage(calibration, total / 8, &mv) != ESP_OK) return -1;
-  // Vendor divider: Vbat = ADC voltage * 3. Percentage is a voltage estimate.
-  mv *= 3;
+  mv *= board::battery.divider;
   return std::clamp((mv - 3300) * 100 / 900, 0, 100);
 }
 }

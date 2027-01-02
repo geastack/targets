@@ -293,6 +293,36 @@
       }
     }
   },
+  "esp32-s3-touch-amoled-1.32": {
+    "adapter": "esp32-idf",
+    "clockProfile": "s3",
+    "targetPath": "targets/esp32-s3/waveshare/touch-amoled-1.32",
+    "flashSize": "8MB",
+    "flashMode": "qio",
+    "appPlatform": "esp32",
+    "idfTarget": "esp32s3",
+    "esptoolChip": "esp32s3",
+    "ipcTaskStackSize": "4096",
+    "buttons": [
+      { "code": "Boot", "pin": 0, "activeLevel": 0, "key": "Escape" },
+      { "code": "Power", "pin": 17, "activeLevel": 0, "key": "Enter" }
+    ],
+    "board": {
+      "id": "waveshare-amoled-132",
+      "label": "Waveshare ESP32-S3 Touch AMOLED 1.32",
+      "alias": "amoled-132",
+      "mcu": "ESP32-S3-PICO-1-N8R8",
+      "capabilities": {
+        "display": "1.32 inch 466x466 round AMOLED (CO5300 QSPI)",
+        "touch": "CST820 capacitive touch",
+        "wireless": ["WiFi", "BLE"],
+        "storage": ["8 MB flash", "8 MB PSRAM"],
+        "audio": ["ES8311 speaker", "ES8311 microphone"],
+        "battery": "ADC voltage",
+        "gps": false
+      }
+    }
+  },
   "esp32-s3-touch-amoled-1.75": {
     "adapter": "esp32-idf",
     "clockProfile": "s3",

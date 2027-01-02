@@ -89,6 +89,7 @@ where that definition names the display.
 | `esp32-s3-touch-amoled-2.06` | ESP32-S3 | `esp32-s3-touch-amoled-2.06` |  |  |
 | `esp32-s3-touch-amoled-1.8` | ESP32-S3 | `esp32-s3-touch-amoled-1.8` |  |  |
 | `esp32-s3-lilygo-t-display-s3-long` | ESP32-S3 | `esp32-s3-lilygo-t-display-s3-long` |  | [README](targets/esp32-s3/lilygo/t-display-s3-long/README.md) |
+| `esp32-s3-touch-amoled-1.32` | ESP32-S3 | `esp32-s3-touch-amoled-1.32` | CO5300 QSPI 466×466 | [Waveshare](https://docs.waveshare.com/ESP32-S3-Touch-AMOLED-1.32) |
 | `esp32-s3-touch-amoled-1.75` | ESP32-S3 | `esp32-s3-touch-amoled-1.75` |  |  |
 | `esp32-s3-touch-amoled-1.75c` | ESP32-S3 | `esp32-s3-touch-amoled-1.75c` |  |  |
 | `esp32-s3-epaper-1.54` | ESP32-S3 | `esp32-s3-epaper-1.54` |  |  |

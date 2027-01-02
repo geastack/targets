@@ -113,7 +113,6 @@ void Touchscreen::setPointerObserver(PointerObserver next) {
 static void readReport();
 
 bool Touchscreen::init() {
-  board::startButtons();
   if (device) {
     return true;
   }

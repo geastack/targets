@@ -70,7 +70,7 @@ set(GEA_BOARD_PLATFORM_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/../../../../esp32/board/launcher_button.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/touch.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/panel_reset.cpp"
-    "${CMAKE_CURRENT_LIST_DIR}/power.cpp"
+    "${GEA_EMBEDDED_ROOT}/targets/esp32/chip_bindings/power/s3_adc.cpp"
     "${GEA_CHIPS}/imu/qmi8658/qmi8658.cpp"
     "${GEA_EMBEDDED_ROOT}/targets/esp32/chip_bindings/imu/qmi8658.cpp"
     "${GEA_EMBEDDED_ROOT}/targets/esp32/chip_bindings/audio/es8311.cpp"
